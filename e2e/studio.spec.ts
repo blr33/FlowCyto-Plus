@@ -18,7 +18,7 @@ const test = base.extend({
       return route.abort();
     });
     await page.goto('/');
-    await expect(page.getByTestId('gate-count')).toHaveText('1,063');
+    await expect(page.getByTestId('gate-count')).toHaveText('1,061');
     await use(page);
     expect(errors).toEqual([]);
   },
@@ -164,7 +164,7 @@ test('computes UMAP and FlowSOM with linked cluster and marker selection', async
   await page.getByTestId('tab-highdim').click();
   await page.getByRole('button', { name: 'UMAP' }).click();
   await page.getByTestId('run-dimred').click();
-  await expect(page.getByRole('heading', { name: /UMAP 1 × 2 · 1,063 events/ })).toBeVisible({
+  await expect(page.getByRole('heading', { name: /UMAP 1 × 2 · 1,061 events/ })).toBeVisible({
     timeout: 15000,
   });
   await expect(page.getByRole('heading', { name: /FlowSOM · Cluster × marker/ })).toBeVisible();
@@ -238,7 +238,7 @@ test('synchronizes live quadrant edits, undo, axes, QC and theme in both directi
   const count = page.getByTestId('gate-count');
   const plot = await pop(page, 'popout-primary');
   await expect(plot).toHaveURL(/view=popout&mode=plot&sample=0.*gate=ai_cd4_cm/);
-  await expect(plot.getByTestId('gate-count')).toHaveText('1,063');
+  await expect(plot.getByTestId('gate-count')).toHaveText('1,061');
   await expectPainted(plot.locator('canvas'), 1);
   await plot.setViewportSize({ width: 520, height: 440 });
   await expect(plot.getByTestId('primary-plot')).toBeInViewport({ ratio: 1 });
@@ -251,22 +251,22 @@ test('synchronizes live quadrant edits, undo, axes, QC and theme in both directi
   const rect = (await handle.boundingBox())!;
   await plot.mouse.down();
   await plot.mouse.move(rect.x + 112, rect.y - 110, { steps: 8 });
-  await expect(count).not.toHaveText('1,063');
+  await expect(count).not.toHaveText('1,061');
   await expect
     .poll(async () => (await plot.getByTestId('gate-count').innerText()) === (await count.innerText()))
     .toBe(true);
   await plot.mouse.up();
   await plot.getByRole('button', { name: 'Undo' }).click();
-  await expect(count).toHaveText('1,063');
+  await expect(count).toHaveText('1,061');
   const mainHandle = page.getByTestId('gate-handle');
   await mainHandle.hover();
   const mainRect = (await mainHandle.boundingBox())!;
   await page.mouse.down();
   await page.mouse.move(mainRect.x - 120, mainRect.y - 135, { steps: 8 });
-  await expect(plot.getByTestId('gate-count')).not.toHaveText('1,063');
+  await expect(plot.getByTestId('gate-count')).not.toHaveText('1,061');
   await page.mouse.up();
   await page.getByRole('button', { name: 'Undo' }).click();
-  await expect(plot.getByTestId('gate-count')).toHaveText('1,063');
+  await expect(plot.getByTestId('gate-count')).toHaveText('1,061');
   await page.getByTestId('theme-toggle').click();
   await expect(plot.locator('.app')).toHaveAttribute('data-theme', 'dark');
   await plot.getByTestId('exclude-qc').check();
@@ -321,7 +321,7 @@ test('hydrates custom gates and propagates deletes and Auto-Gate from a tree pop
   await expect(graph.getByTestId('gate-count')).toHaveText(await page.getByTestId('gate-count').innerText());
   await graph.getByTestId('delete-gate').click();
   await expect(page.getByTestId(hook)).toHaveCount(0);
-  await expect(page.getByTestId('gate-count')).toHaveText('1,063');
+  await expect(page.getByTestId('gate-count')).toHaveText('1,061');
   await graph.getByTestId('delete-gate').click();
   await expect(page.getByTestId('gate-ai_cd4_cm')).toHaveCount(0);
   await graph.getByTestId('ai-propose-gates').click();
@@ -372,7 +372,7 @@ test('uses Tauri commands, ignores duplicate events and never echoes received ed
     });
   });
   await page.reload();
-  await expect(page.getByTestId('gate-count')).toHaveText('1,063');
+  await expect(page.getByTestId('gate-count')).toHaveText('1,061');
   await page.getByTestId('popout-primary').click();
   await page.getByTestId('popout-strategy').click();
   const calls = await page.evaluate(() => {
@@ -414,7 +414,7 @@ test('uses Tauri commands, ignores duplicate events and never echoes received ed
 test('drags the interior body of rectangle and polygon gates FlowJo-style and restores with Undo', async ({ page }) => {
   // Test rectangle gate body drag (T Cells)
   await page.getByTestId('gate-ai_t_cells').click();
-  await expect(page.getByTestId('gate-count')).toHaveText('5,508');
+  await expect(page.getByTestId('gate-count')).toHaveText('5,495');
   const overlay = page.getByTestId('primary-plot').locator('.gateOverlay');
   const handles = page.getByTestId('primary-plot').getByTestId('gate-handle');
   await expect(handles).toHaveCount(4);
@@ -431,7 +431,7 @@ test('drags the interior body of rectangle and polygon gates FlowJo-style and re
   await page.mouse.down();
   await page.mouse.move(midX - 160, midY - 110, { steps: 8 });
   await page.mouse.up();
-  await expect(page.getByTestId('gate-count')).not.toHaveText('5,508');
+  await expect(page.getByTestId('gate-count')).not.toHaveText('5,495');
 
   const after0 = (await handles.nth(0).boundingBox())!;
   const after2 = (await handles.nth(2).boundingBox())!;
@@ -439,11 +439,11 @@ test('drags the interior body of rectangle and polygon gates FlowJo-style and re
   expect(Math.abs(Math.abs(after2.y - after0.y) - initialH)).toBeLessThan(3);
 
   await page.getByRole('button', { name: 'Undo' }).click();
-  await expect(page.getByTestId('gate-count')).toHaveText('5,508');
+  await expect(page.getByTestId('gate-count')).toHaveText('5,495');
 
   // Test polygon gate body drag (Singlets)
   await page.getByTestId('gate-ai_singlets').click();
-  await expect(page.getByTestId('gate-count')).toHaveText('10,454');
+  await expect(page.getByTestId('gate-count')).toHaveText('10,428');
   const polyHandles = page.getByTestId('primary-plot').getByTestId('gate-handle');
   const count = await polyHandles.count();
   let cx = 0,
@@ -460,7 +460,7 @@ test('drags the interior body of rectangle and polygon gates FlowJo-style and re
   await page.mouse.down();
   await page.mouse.move(cx + 90, cy - 80, { steps: 8 });
   await page.mouse.up();
-  await expect(page.getByTestId('gate-count')).not.toHaveText('10,454');
+  await expect(page.getByTestId('gate-count')).not.toHaveText('10,428');
   await page.getByRole('button', { name: 'Undo' }).click();
-  await expect(page.getByTestId('gate-count')).toHaveText('10,454');
+  await expect(page.getByTestId('gate-count')).toHaveText('10,428');
 });

@@ -171,10 +171,16 @@ export function detectModality(
     return 'bead';
   }
 
-  // Cell cycle / proliferation detection
-  const hasDna = channels.some((c) => /^(PI|DAPI|DNA-PI)(-A|-H)?$/i.test(c.name) || /dna/i.test(c.stain));
+  // Cell cycle / proliferation detection:
+  // Require explicit DNA stain, a DNA-A/DNA-H pair (not tagged as viability), or a proliferation dye (CFSE/CTV)
+  const hasDnaStain = channels.some((c) => /dna/i.test(c.stain) && !/viab|live|dead/i.test(c.stain));
+  const hasDnaPair =
+    (channels.some((c) => /^PI-A$/i.test(c.name) && !/viab|live|dead/i.test(c.stain)) &&
+      channels.some((c) => /^PI-H$/i.test(c.name))) ||
+    (channels.some((c) => /^DAPI-A$/i.test(c.name) && !/viab|live|dead/i.test(c.stain)) &&
+      channels.some((c) => /^DAPI-H$/i.test(c.name)));
   const hasCfse = channels.some((c) => /cfse|ctv|celltrace/i.test(`${c.name} ${c.stain}`));
-  if ((hasDna || hasCfse) && channels.length <= 8) {
+  if ((hasDnaStain || hasDnaPair || hasCfse) && channels.length <= 8) {
     return 'cell_cycle';
   }
 

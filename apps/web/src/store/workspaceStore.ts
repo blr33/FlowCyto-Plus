@@ -274,7 +274,13 @@ export function useWorkspace() {
   }
   const propose = () =>
     task(async () => {
-      const response = await run('propose', data, study.samples.find((x) => x.role === 'fmo')?.data, root);
+      const response = await run(
+        'propose',
+        data,
+        study.samples.find((x) => x.role === 'fmo')?.data,
+        root,
+        study.samples.find((x) => x.role === 'unstained')?.data,
+      );
       setProposal(response);
       setDialog('ai');
     });

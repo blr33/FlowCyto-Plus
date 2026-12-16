@@ -23,7 +23,7 @@ async function capture(page, url) {
   });
   await page.routeWebSocket('ws://127.0.0.1:47831/**', (socket) => socket.close());
   await page.goto(url);
-  await expect(id('gate-count')).toHaveText('1,063');
+  await expect(id('gate-count')).toHaveText('1,061');
 
   async function fixture(name) {
     await id('fixture-switcher').selectOption(name);
@@ -86,7 +86,7 @@ async function capture(page, url) {
     await page.waitForTimeout(70);
     await shot('drag-' + i, 60, 0, true);
   }
-  await expect(id('gate-count')).not.toHaveText('1,063');
+  await expect(id('gate-count')).not.toHaveText('1,061');
   await page.mouse.up();
   await shot('adjusted', 460);
   await id('exclude-qc').check();
@@ -146,7 +146,7 @@ async function capture(page, url) {
   // 4. Match the two themes on identical axes before opening the publication figure.
   await fixture('pbmc');
   await click('tab-canvas');
-  await expect(id('gate-count')).toHaveText('1,063');
+  await expect(id('gate-count')).toHaveText('1,061');
   await shot('print', 500, 2);
   await click('theme-toggle');
   await expect(page.locator('.app')).toHaveAttribute('data-theme', 'dark');

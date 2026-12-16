@@ -297,8 +297,11 @@ function stats(ds: Data, gates: Gate[], channel: string, rootMask?: Uint8Array) 
     beads: ds.modality === 'bead' ? c.analyzeMultiplexBeads(ds, { mask: rootMask }) : undefined,
   };
 }
-function propose(ds: Data, fmo?: Data, rootMask?: Uint8Array) {
-  const proposals = c.proposeGatingStrategy(ds, { rootMask });
+function propose(ds: Data, fmo?: Data, rootMask?: Uint8Array, unstained?: Data) {
+  const proposals = c.proposeGatingStrategy(ds, {
+    rootMask,
+    unstainedDataset: unstained,
+  });
   const allGates = proposals.map((p) => p.gate);
   const gate = allGates.find((g) => g.type === 'quadrant' && g.region === 'Q2' && g.yChannel === 'BV605-A');
   const check =

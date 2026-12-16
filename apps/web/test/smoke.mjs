@@ -213,7 +213,7 @@ try {
   await page.reload();
   await id('primary-plot').waitFor();
   await page.waitForFunction(
-    () => document.querySelector('[data-testid="gate-count"]').textContent === '1,063',
+    () => document.querySelector('[data-testid="gate-count"]').textContent === '1,061',
   );
   console.log('Worker fallback, imports, downloads, WebSocket messages passed');
   assert.equal(errors.length, 0);
