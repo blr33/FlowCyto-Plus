@@ -669,6 +669,10 @@ main {
   fill: none;
   vector-effect: non-scaling-stroke;
   stroke-linejoin: round;
+  transition: fill 0.1s;
+}
+.gateOverlay.hover-body svg > :not(path):not(polyline) {
+  fill: color-mix(in srgb, var(--gate) 7%, transparent);
 }
 .small .gateOverlay svg > * {
   stroke-width: 1.4;

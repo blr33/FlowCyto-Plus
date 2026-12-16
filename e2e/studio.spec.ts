@@ -410,3 +410,57 @@ test('uses Tauri commands, ignores duplicate events and never echoes received ed
   });
   expect(revisions).toEqual([1, 6]);
 });
+
+test('drags the interior body of rectangle and polygon gates FlowJo-style and restores with Undo', async ({ page }) => {
+  // Test rectangle gate body drag (T Cells)
+  await page.getByTestId('gate-ai_t_cells').click();
+  await expect(page.getByTestId('gate-count')).toHaveText('5,508');
+  const overlay = page.getByTestId('primary-plot').locator('.gateOverlay');
+  const handles = page.getByTestId('primary-plot').getByTestId('gate-handle');
+  await expect(handles).toHaveCount(4);
+  const b0 = (await handles.nth(0).boundingBox())!;
+  const b2 = (await handles.nth(2).boundingBox())!;
+  const midX = (b0.x + b2.x) / 2;
+  const midY = (b0.y + b2.y) / 2;
+  const initialW = Math.abs(b2.x - b0.x);
+  const initialH = Math.abs(b2.y - b0.y);
+
+  // Hovering the interior turns cursor to grab and dragging shifts the whole gate preserving dimensions
+  await page.mouse.move(midX, midY);
+  await expect(overlay).toHaveClass(/hover-body/);
+  await page.mouse.down();
+  await page.mouse.move(midX - 160, midY - 110, { steps: 8 });
+  await page.mouse.up();
+  await expect(page.getByTestId('gate-count')).not.toHaveText('5,508');
+
+  const after0 = (await handles.nth(0).boundingBox())!;
+  const after2 = (await handles.nth(2).boundingBox())!;
+  expect(Math.abs(Math.abs(after2.x - after0.x) - initialW)).toBeLessThan(3);
+  expect(Math.abs(Math.abs(after2.y - after0.y) - initialH)).toBeLessThan(3);
+
+  await page.getByRole('button', { name: 'Undo' }).click();
+  await expect(page.getByTestId('gate-count')).toHaveText('5,508');
+
+  // Test polygon gate body drag (Singlets)
+  await page.getByTestId('gate-ai_singlets').click();
+  await expect(page.getByTestId('gate-count')).toHaveText('10,454');
+  const polyHandles = page.getByTestId('primary-plot').getByTestId('gate-handle');
+  const count = await polyHandles.count();
+  let cx = 0,
+    cy = 0;
+  for (let i = 0; i < count; i++) {
+    const hb = (await polyHandles.nth(i).boundingBox())!;
+    cx += hb.x + hb.width / 2;
+    cy += hb.y + hb.height / 2;
+  }
+  cx /= count;
+  cy /= count;
+  await page.mouse.move(cx, cy);
+  await expect(overlay).toHaveClass(/hover-body/);
+  await page.mouse.down();
+  await page.mouse.move(cx + 90, cy - 80, { steps: 8 });
+  await page.mouse.up();
+  await expect(page.getByTestId('gate-count')).not.toHaveText('10,454');
+  await page.getByRole('button', { name: 'Undo' }).click();
+  await expect(page.getByTestId('gate-count')).toHaveText('10,454');
+});
