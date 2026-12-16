@@ -1,0 +1,461 @@
+import { forwardTransformValue, transformColumn } from './transforms.js';
+import type { TransformSpec } from './types.js';
+
+export type ColormapName = 'viridis' | 'turbo' | 'plasma' | 'magma' | 'jet';
+
+export interface Bin2DResult {
+  width: number;
+  height: number;
+  /** Row-major (row = y from bottom 0 to height-1, col = x from 0 to width-1) */
+  counts: Uint32Array;
+  maxCount: number;
+  totalPlotted: number;
+  xRange: [number, number];
+  yRange: [number, number];
+}
+
+export interface Bin2DOptions {
+  bins?: number;
+  width?: number;
+  height?: number;
+  xTransform?: TransformSpec;
+  yTransform?: TransformSpec;
+  xRange?: [number, number];
+  yRange?: [number, number];
+}
+
+/**
+ * Ultra-fast 2D density histogram binning directly from columnar Float32Array buffers
+ * and optional Uint8Array event mask.
+ */
+export function bin2D(
+  xCol: Float32Array,
+  yCol: Float32Array,
+  mask: Uint8Array | null = null,
+  options: Bin2DOptions = {},
+): Bin2DResult {
+  const width = options.width ?? options.bins ?? 256;
+  const height = options.height ?? options.bins ?? 256;
+  const n = Math.min(xCol.length, yCol.length);
+
+  const tx = options.xTransform ? transformColumn(xCol, options.xTransform) : xCol;
+  const ty = options.yTransform ? transformColumn(yCol, options.yTransform) : yCol;
+
+  let xMin: number;
+  let xMax: number;
+  let yMin: number;
+  let yMax: number;
+
+  if (options.xRange) {
+    [xMin, xMax] = options.xRange;
+  } else if (options.xTransform && options.xTransform.type !== 'arcsinh') {
+    xMin = 0;
+    xMax = 1;
+  } else if (options.xTransform?.type === 'arcsinh' && options.xTransform.min !== undefined && options.xTransform.max !== undefined) {
+    xMin = 0;
+    xMax = 1;
+  } else {
+    xMin = Infinity;
+    xMax = -Infinity;
+    for (let i = 0; i < n; i++) {
+      if (mask && mask[i] === 0) continue;
+      const v = tx[i];
+      if (v < xMin) xMin = v;
+      if (v > xMax) xMax = v;
+    }
+    if (!Number.isFinite(xMin) || xMax <= xMin) {
+      xMin = 0;
+      xMax = 1;
+    }
+  }
+
+  if (options.yRange) {
+    [yMin, yMax] = options.yRange;
+  } else if (options.yTransform && options.yTransform.type !== 'arcsinh') {
+    yMin = 0;
+    yMax = 1;
+  } else if (options.yTransform?.type === 'arcsinh' && options.yTransform.min !== undefined && options.yTransform.max !== undefined) {
+    yMin = 0;
+    yMax = 1;
+  } else {
+    yMin = Infinity;
+    yMax = -Infinity;
+    for (let i = 0; i < n; i++) {
+      if (mask && mask[i] === 0) continue;
+      const v = ty[i];
+      if (v < yMin) yMin = v;
+      if (v > yMax) yMax = v;
+    }
+    if (!Number.isFinite(yMin) || yMax <= yMin) {
+      yMin = 0;
+      yMax = 1;
+    }
+  }
+
+  const counts = new Uint32Array(width * height);
+  const xScale = width / (xMax - xMin);
+  const yScale = height / (yMax - yMin);
+  const wMax = width - 1;
+  const hMax = height - 1;
+  let maxCount = 0;
+  let totalPlotted = 0;
+
+  for (let i = 0; i < n; i++) {
+    if (mask && mask[i] === 0) continue;
+    const vx = tx[i];
+    const vy = ty[i];
+    if (!Number.isFinite(vx) || !Number.isFinite(vy)) continue;
+
+    let bx = Math.floor((vx - xMin) * xScale);
+    let by = Math.floor((vy - yMin) * yScale);
+    if (bx < 0) bx = 0;
+    else if (bx > wMax) bx = wMax;
+    if (by < 0) by = 0;
+    else if (by > hMax) by = hMax;
+
+    const idx = by * width + bx;
+    const next = ++counts[idx];
+    if (next > maxCount) maxCount = next;
+    totalPlotted++;
+  }
+
+  return {
+    width,
+    height,
+    counts,
+    maxCount,
+    totalPlotted,
+    xRange: [xMin, xMax],
+    yRange: [yMin, yMax],
+  };
+}
+
+/** Separable 2D Gaussian blur for KDE contour and zebra plots. */
+export function smoothGrid2D(
+  counts: Uint32Array | Float32Array,
+  width: number,
+  height: number,
+  sigma = 1.6,
+): Float32Array {
+  const radius = Math.max(1, Math.ceil(sigma * 2.5));
+  const kernel = new Float32Array(2 * radius + 1);
+  let kSum = 0;
+  for (let i = -radius; i <= radius; i++) {
+    const w = Math.exp(-0.5 * (i / sigma) ** 2);
+    kernel[i + radius] = w;
+    kSum += w;
+  }
+  for (let i = 0; i < kernel.length; i++) kernel[i] /= kSum;
+
+  const tmp = new Float32Array(width * height);
+  const out = new Float32Array(width * height);
+
+  // Horizontal pass
+  for (let y = 0; y < height; y++) {
+    const rowOff = y * width;
+    for (let x = 0; x < width; x++) {
+      let acc = 0;
+      for (let k = -radius; k <= radius; k++) {
+        const sx = Math.max(0, Math.min(width - 1, x + k));
+        acc += counts[rowOff + sx] * kernel[k + radius];
+      }
+      tmp[rowOff + x] = acc;
+    }
+  }
+
+  // Vertical pass
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      let acc = 0;
+      for (let k = -radius; k <= radius; k++) {
+        const sy = Math.max(0, Math.min(height - 1, y + k));
+        acc += tmp[sy * width + x] * kernel[k + radius];
+      }
+      out[y * width + x] = acc;
+    }
+  }
+
+  return out;
+}
+
+export interface ContourLevelSegments {
+  level: number;
+  quantile: number;
+  /** Line segments in normalized [0, 1] x [0, 1] coordinates: [x1, y1, x2, y2] */
+  segments: Array<[number, number, number, number]>;
+}
+
+/**
+ * Marching-squares iso-contour extraction from a 2D smoothed density grid.
+ * Produces clean vector contour segments for SVG, PDF, and Canvas contour/zebra plots.
+ */
+export function extractContourLevels(
+  density: Float32Array,
+  width: number,
+  height: number,
+  quantiles: readonly number[] = [0.1, 0.25, 0.45, 0.65, 0.85],
+): ContourLevelSegments[] {
+  let maxVal = 0;
+  for (let i = 0; i < density.length; i++) {
+    if (density[i] > maxVal) maxVal = density[i];
+  }
+  if (maxVal <= 0) return [];
+
+  // Use log-spaced thresholds relative to max density for natural cytometry contours
+  const results: ContourLevelSegments[] = [];
+  const invW = 1 / (width - 1 || 1);
+  const invH = 1 / (height - 1 || 1);
+
+  const interp = (a: number, b: number, level: number): number => {
+    const d = b - a;
+    if (Math.abs(d) < 1e-12) return 0.5;
+    return Math.max(0, Math.min(1, (level - a) / d));
+  };
+
+  for (const q of quantiles) {
+    const level = maxVal * Math.pow(q, 2.2);
+    const segments: Array<[number, number, number, number]> = [];
+
+    for (let y = 0; y < height - 1; y++) {
+      const r0 = y * width;
+      const r1 = (y + 1) * width;
+      for (let x = 0; x < width - 1; x++) {
+        const v00 = density[r0 + x];
+        const v10 = density[r0 + x + 1];
+        const v11 = density[r1 + x + 1];
+        const v01 = density[r1 + x];
+
+        const mask =
+          (v00 >= level ? 1 : 0) |
+          (v10 >= level ? 2 : 0) |
+          (v11 >= level ? 4 : 0) |
+          (v01 >= level ? 8 : 0);
+
+        if (mask === 0 || mask === 15) continue;
+
+        // Edge crossing points (0: bottom, 1: right, 2: top, 3: left)
+        const p0: [number, number] = [(x + interp(v00, v10, level)) * invW, y * invH];
+        const p1: [number, number] = [(x + 1) * invW, (y + interp(v10, v11, level)) * invH];
+        const p2: [number, number] = [(x + interp(v01, v11, level)) * invW, (y + 1) * invH];
+        const p3: [number, number] = [x * invW, (y + interp(v00, v01, level)) * invH];
+
+        const addSeg = (a: [number, number], b: [number, number]) => {
+          segments.push([a[0], a[1], b[0], b[1]]);
+        };
+
+        switch (mask) {
+          case 1:
+          case 14:
+            addSeg(p3, p0);
+            break;
+          case 2:
+          case 13:
+            addSeg(p0, p1);
+            break;
+          case 3:
+          case 12:
+            addSeg(p3, p1);
+            break;
+          case 4:
+          case 11:
+            addSeg(p1, p2);
+            break;
+          case 5:
+            addSeg(p3, p2);
+            addSeg(p0, p1);
+            break;
+          case 6:
+          case 9:
+            addSeg(p0, p2);
+            break;
+          case 7:
+          case 8:
+            addSeg(p3, p2);
+            break;
+          case 10:
+            addSeg(p3, p0);
+            addSeg(p1, p2);
+            break;
+        }
+      }
+    }
+
+    results.push({ level, quantile: q, segments });
+  }
+
+  return results;
+}
+
+export interface Bin1DResult {
+  bins: number;
+  counts: Uint32Array;
+  kde: Float32Array;
+  maxCount: number;
+  maxKde: number;
+  range: [number, number];
+  edges: Float32Array;
+}
+
+/**
+ * Fast 1D histogram + Gaussian KDE smoothing for histograms and ridge plots.
+ */
+export function bin1D(
+  col: Float32Array,
+  mask: Uint8Array | null = null,
+  options: {
+    bins?: number;
+    transform?: TransformSpec;
+    range?: [number, number];
+    kdeSigma?: number;
+  } = {},
+): Bin1DResult {
+  const bins = options.bins ?? 256;
+  const n = col.length;
+  const tCol = options.transform ? transformColumn(col, options.transform) : col;
+
+  let min: number;
+  let max: number;
+  if (options.range) {
+    [min, max] = options.range;
+  } else if (options.transform && options.transform.type !== 'arcsinh') {
+    min = 0;
+    max = 1;
+  } else if (options.transform?.type === 'arcsinh' && options.transform.min !== undefined && options.transform.max !== undefined) {
+    min = 0;
+    max = 1;
+  } else {
+    min = Infinity;
+    max = -Infinity;
+    for (let i = 0; i < n; i++) {
+      if (mask && mask[i] === 0) continue;
+      const v = tCol[i];
+      if (v < min) min = v;
+      if (v > max) max = v;
+    }
+    if (!Number.isFinite(min) || max <= min) {
+      min = 0;
+      max = 1;
+    }
+  }
+
+  const counts = new Uint32Array(bins);
+  const scale = bins / (max - min);
+  const maxIdx = bins - 1;
+  let maxCount = 0;
+
+  for (let i = 0; i < n; i++) {
+    if (mask && mask[i] === 0) continue;
+    const v = tCol[i];
+    if (!Number.isFinite(v)) continue;
+    let b = Math.floor((v - min) * scale);
+    if (b < 0) b = 0;
+    else if (b > maxIdx) b = maxIdx;
+    const c = ++counts[b];
+    if (c > maxCount) maxCount = c;
+  }
+
+  // Smooth 1D KDE via Gaussian kernel
+  const sigma = options.kdeSigma ?? Math.max(1.2, bins / 64);
+  const radius = Math.max(1, Math.ceil(sigma * 3));
+  const kernel = new Float32Array(2 * radius + 1);
+  let kSum = 0;
+  for (let k = -radius; k <= radius; k++) {
+    const w = Math.exp(-0.5 * (k / sigma) ** 2);
+    kernel[k + radius] = w;
+    kSum += w;
+  }
+  for (let k = 0; k < kernel.length; k++) kernel[k] /= kSum;
+
+  const kde = new Float32Array(bins);
+  let maxKde = 0;
+  for (let i = 0; i < bins; i++) {
+    let acc = 0;
+    for (let k = -radius; k <= radius; k++) {
+      const idx = Math.max(0, Math.min(maxIdx, i + k));
+      acc += counts[idx] * kernel[k + radius];
+    }
+    kde[i] = acc;
+    if (acc > maxKde) maxKde = acc;
+  }
+
+  const edges = new Float32Array(bins + 1);
+  const step = (max - min) / bins;
+  for (let i = 0; i <= bins; i++) {
+    edges[i] = min + i * step;
+  }
+
+  return { bins, counts, kde, maxCount, maxKde, range: [min, max], edges };
+}
+
+const COLORMAP_STOPS: Record<ColormapName, Array<[number, number, number, number]>> = {
+  viridis: [
+    [0.0, 68, 1, 84],
+    [0.25, 59, 82, 139],
+    [0.5, 33, 145, 140],
+    [0.75, 94, 201, 98],
+    [1.0, 253, 231, 37],
+  ],
+  turbo: [
+    [0.0, 48, 18, 59],
+    [0.2, 65, 118, 240],
+    [0.4, 27, 208, 213],
+    [0.6, 162, 252, 60],
+    [0.8, 251, 126, 33],
+    [1.0, 122, 4, 3],
+  ],
+  plasma: [
+    [0.0, 13, 8, 135],
+    [0.25, 126, 3, 168],
+    [0.5, 204, 71, 120],
+    [0.75, 248, 149, 64],
+    [1.0, 240, 249, 33],
+  ],
+  magma: [
+    [0.0, 0, 0, 4],
+    [0.25, 81, 18, 124],
+    [0.5, 183, 55, 121],
+    [0.75, 252, 137, 97],
+    [1.0, 252, 253, 191],
+  ],
+  jet: [
+    [0.0, 0, 0, 131],
+    [0.25, 0, 128, 255],
+    [0.5, 64, 255, 191],
+    [0.75, 255, 160, 0],
+    [1.0, 160, 0, 0],
+  ],
+};
+
+/** Sample RGB [0..255, 0..255, 0..255] from a named scientific colormap at t in [0, 1]. */
+export function sampleColormap(name: ColormapName, t: number): [number, number, number] {
+  const clamped = Math.max(0, Math.min(1, t));
+  const stops = COLORMAP_STOPS[name] ?? COLORMAP_STOPS.viridis;
+  for (let i = 0; i < stops.length - 1; i++) {
+    const a = stops[i];
+    const b = stops[i + 1];
+    if (clamped >= a[0] && clamped <= b[0]) {
+      const f = (clamped - a[0]) / Math.max(1e-9, b[0] - a[0]);
+      return [
+        Math.round(a[1] + (b[1] - a[1]) * f),
+        Math.round(a[2] + (b[2] - a[2]) * f),
+        Math.round(a[3] + (b[3] - a[3]) * f),
+      ];
+    }
+  }
+  const last = stops[stops.length - 1];
+  return [last[1], last[2], last[3]];
+}
+
+/** Build a 256-entry RGB lookup table (Uint8Array of length 768). */
+export function buildColormapLut(name: ColormapName): Uint8Array {
+  const lut = new Uint8Array(256 * 3);
+  for (let i = 0; i < 256; i++) {
+    const [r, g, b] = sampleColormap(name, i / 255);
+    lut[i * 3] = r;
+    lut[i * 3 + 1] = g;
+    lut[i * 3 + 2] = b;
+  }
+  return lut;
+}
+
+export { forwardTransformValue };

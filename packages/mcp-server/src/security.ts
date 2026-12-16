@@ -1,0 +1,204 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+
+export class SecurityError extends Error {
+  readonly statusCode: number;
+  constructor(message: string, statusCode = 403) {
+    super(message);
+    this.name = 'SecurityError';
+    this.statusCode = statusCode;
+  }
+}
+
+/**
+ * Strictly validate an HTTP/WebSocket `Origin` header.
+ * Allows ONLY:
+ * - Missing Origin (non-browser CLI / MCP / native clients)
+ * - `http://localhost` or `http://localhost:<1..65535>`
+ * - `http://127.0.0.1` or `http://127.0.0.1:<1..65535>`
+ * - `tauri://localhost`
+ * - `https://tauri.localhost`
+ *
+ * Strictly rejects spoofed domains (`http://localhost.evil.com`), `null`,
+ * duplicate Origin headers, userinfo `@`, paths, or arbitrary origins.
+ */
+export function isAllowedOrigin(rawOrigin: string | string[] | undefined): boolean {
+  if (rawOrigin === undefined) return true;
+  if (Array.isArray(rawOrigin)) {
+    if (rawOrigin.length === 0) return true;
+    if (rawOrigin.length > 1) return false;
+    return isAllowedOrigin(rawOrigin[0]);
+  }
+  const trimmed = rawOrigin.trim();
+  if (trimmed === '' || trimmed.toLowerCase() === 'null') return false;
+  // Reject comma-separated duplicate origins or whitespace/userinfo tricks
+  if (/[\s,@\\]/.test(trimmed)) return false;
+
+  if (trimmed === 'tauri://localhost' || trimmed === 'https://tauri.localhost') {
+    return true;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+
+  if (parsed.protocol !== 'http:') return false;
+  if (parsed.username !== '' || parsed.password !== '') return false;
+  if (parsed.pathname !== '/' && parsed.pathname !== '') return false;
+  if (parsed.search !== '' || parsed.hash !== '') return false;
+  // Ensure raw string had no trailing path/slash spoofing beyond origin
+  if (parsed.origin !== trimmed) return false;
+
+  if (parsed.hostname !== 'localhost' && parsed.hostname !== '127.0.0.1') {
+    return false;
+  }
+
+  if (parsed.port !== '') {
+    const portNum = Number(parsed.port);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Strictly validate HTTP `Host` header against localhost / loopback addresses
+ * to prevent DNS rebinding attacks.
+ */
+export function isAllowedHost(rawHost: string | string[] | undefined): boolean {
+  if (rawHost === undefined) return true;
+  if (Array.isArray(rawHost)) {
+    if (rawHost.length !== 1) return false;
+    return isAllowedHost(rawHost[0]);
+  }
+  const host = rawHost.trim().toLowerCase();
+  if (!host) return false;
+  return /^(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/.test(host);
+}
+
+/**
+ * Check raw HTTP headers array (`req.rawHeaders`) for duplicate `Origin` headers
+ * (some HTTP parsers merge them or leave multiple entries).
+ */
+export function hasDuplicateOriginHeader(rawHeaders: readonly string[]): boolean {
+  let count = 0;
+  for (let i = 0; i < rawHeaders.length; i += 2) {
+    if (rawHeaders[i].toLowerCase() === 'origin') {
+      count++;
+      if (count > 1) return true;
+    }
+  }
+  return false;
+}
+
+/** Constant-time bearer token check for Streamable HTTP MCP endpoints. */
+export function verifyBearerToken(
+  authHeader: string | string[] | undefined,
+  expectedToken: string | undefined,
+): boolean {
+  if (!expectedToken) return true;
+  if (!authHeader || Array.isArray(authHeader)) return false;
+  const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+  if (!match) return false;
+  const provided = Buffer.from(match[1], 'utf8');
+  const expected = Buffer.from(expectedToken, 'utf8');
+  if (provided.length !== expected.length) return false;
+  return crypto.timingSafeEqual(provided, expected);
+}
+
+/**
+ * Resolve a user-supplied file path safely inside `rootDir`, preventing directory traversal (`..`),
+ * NUL bytes, external absolute paths, and symlink escapes outside `rootDir`.
+ */
+export function resolveSafeWorkspacePath(rootDir: string, userPath: string): string {
+  if (!userPath || userPath.includes('\0')) {
+    throw new SecurityError('Invalid file path: empty or contains NUL byte', 400);
+  }
+  const canonicalRoot = fs.existsSync(rootDir)
+    ? fs.realpathSync(rootDir)
+    : path.resolve(rootDir);
+
+  const candidate = path.isAbsolute(userPath)
+    ? path.resolve(userPath)
+    : path.resolve(canonicalRoot, userPath);
+
+  const isInside = (target: string): boolean =>
+    target === canonicalRoot || target.startsWith(canonicalRoot + path.sep);
+
+  if (!isInside(candidate)) {
+    throw new SecurityError(
+      `Path traversal blocked: "${userPath}" resolves outside workspace root`,
+      403,
+    );
+  }
+
+  // Check lstat first so dangling symlinks pointing outside rootDir cannot slip past existsSync()
+  let lstat: fs.Stats | null = null;
+  try {
+    lstat = fs.lstatSync(candidate);
+  } catch {
+    lstat = null;
+  }
+
+  if (lstat !== null) {
+    if (lstat.isSymbolicLink() && !fs.existsSync(candidate)) {
+      const linkTarget = fs.readlinkSync(candidate);
+      const resolvedLink = path.resolve(path.dirname(candidate), linkTarget);
+      if (!isInside(resolvedLink)) {
+        throw new SecurityError(
+          `Dangling symlink escape blocked: "${userPath}" points outside workspace root`,
+          403,
+        );
+      }
+      throw new SecurityError(
+        `Dangling symlink blocked: "${userPath}" target does not exist`,
+        403,
+      );
+    }
+    const realTarget = fs.realpathSync(candidate);
+    if (!isInside(realTarget)) {
+      throw new SecurityError(
+        `Symlink escape blocked: "${userPath}" points outside workspace root`,
+        403,
+      );
+    }
+    return realTarget;
+  }
+
+  // For non-existent write targets, resolve nearest existing ancestor to prevent symlink dir escape
+  let cur = path.dirname(candidate);
+  const tail: string[] = [path.basename(candidate)];
+  while (!fs.existsSync(cur)) {
+    // Also reject dangling symlink intermediate directories
+    try {
+      const st = fs.lstatSync(cur);
+      if (st.isSymbolicLink()) {
+        throw new SecurityError(
+          `Dangling symlink ancestor blocked: "${userPath}"`,
+          403,
+        );
+      }
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    tail.unshift(path.basename(cur));
+    cur = parent;
+  }
+  const realAncestor = fs.existsSync(cur) ? fs.realpathSync(cur) : path.resolve(cur);
+  const resolved = path.join(realAncestor, ...tail);
+  if (!isInside(resolved)) {
+    throw new SecurityError(
+      `Path traversal blocked: "${userPath}" ancestor escapes workspace root`,
+      403,
+    );
+  }
+  return resolved;
+}

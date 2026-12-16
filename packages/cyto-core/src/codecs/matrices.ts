@@ -1,0 +1,328 @@
+import type {
+  CompensationMatrix,
+  FlowCytoWorkspace,
+  GateNode,
+  SpilloverMatrixData,
+} from '../types.js';
+import { parseGatingMl } from './gatingml.js';
+import { parseWsp } from './wsp.js';
+import { findChildren, findDescendants, getAttr, parseXml } from './xml.js';
+
+export type MatrixFormat = 'csv' | 'tsv' | 'mtx' | 'flowjo-xml' | 'cytobank-csv' | 'omiq-csv';
+
+/**
+ * Parse a compensation / spillover matrix from CSV, TSV, FlowJo `.mtx`, FlowJo XML,
+ * Cytobank CSV, or OMIQ CSV text.
+ */
+export function parseCompensationMatrixText(
+  content: string,
+  format?: MatrixFormat,
+): SpilloverMatrixData {
+  const trimmed = content.trim();
+  const detected: MatrixFormat =
+    format ??
+    (trimmed.startsWith('<')
+      ? 'flowjo-xml'
+      : trimmed.includes('<') && trimmed.includes('>') && !trimmed.includes(',')
+        ? 'mtx'
+        : trimmed.includes('\t')
+          ? 'tsv'
+          : 'csv');
+
+  if (detected === 'flowjo-xml') {
+    const doc = parseXml(trimmed);
+    const matNodes =
+      doc.localName === 'spilloverMatrix'
+        ? [doc]
+        : findDescendants(doc, 'spilloverMatrix');
+    if (matNodes.length === 0) {
+      throw new Error('No <spilloverMatrix> element found in FlowJo XML');
+    }
+    const rows = findChildren(matNodes[0], 'spillover');
+    const channels = rows.map((r) => getAttr(r, 'parameter') ?? '');
+    const idx = new Map(channels.map((c, i) => [c, i]));
+    const n = channels.length;
+    const matrix: number[][] = Array.from({ length: n }, (_, r) =>
+      Array.from({ length: n }, (_, c) => (r === c ? 1 : 0)),
+    );
+    rows.forEach((row, r) => {
+      for (const coeff of findChildren(row, 'coefficient')) {
+        const p = getAttr(coeff, 'parameter') ?? '';
+        const v = Number.parseFloat(getAttr(coeff, 'value') ?? '0');
+        const c = idx.get(p);
+        if (c !== undefined && Number.isFinite(v)) matrix[r][c] = v;
+      }
+    });
+    return { channels, matrix, sourceKeyword: 'imported' };
+  }
+
+  // FlowJo legacy `.mtx` format:
+  // Line 1: matrix name
+  // Line 2: <delimiter> (e.g. "<>" or tab)
+  // Line 3: channel names separated by delimiter
+  // Lines 4..: numeric rows
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !l.startsWith('#'));
+
+  if (detected === 'mtx' || (lines.length >= 4 && /^<.*>$/.test(lines[1]))) {
+    const delim = lines[1].replace(/^</, '').replace(/>$/, '') || '\t';
+    const channels = lines[2]
+      .split(delim)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    const n = channels.length;
+    const matrix: number[][] = [];
+    for (let r = 0; r < n; r++) {
+      const rowStr = lines[3 + r] ?? '';
+      const vals = rowStr
+        .split(delim)
+        .map((s) => Number.parseFloat(s.trim()))
+        .filter((v) => Number.isFinite(v));
+      if (vals.length < n) {
+        throw new Error(`Invalid .mtx row ${r}: expected ${n} numbers, got ${vals.length}`);
+      }
+      matrix.push(vals.slice(0, n));
+    }
+    return { channels, matrix, sourceKeyword: 'imported' };
+  }
+
+  // CSV / TSV / Cytobank CSV / OMIQ CSV
+  const sep = detected === 'tsv' ? '\t' : ',';
+  const splitLine = (line: string): string[] =>
+    line
+      .split(sep)
+      .map((c) => c.trim().replace(/^"(.*)"$/, '$1'));
+
+  const header = splitLine(lines[0]);
+  // Check if first column is row labels (e.g., Cytobank / OMIQ / labeled CSV)
+  const firstRow = splitLine(lines[1] ?? '');
+  const hasRowLabels =
+    header[0] === '' ||
+    /^(channel|fluorophore|detector|parameter|name|spillover)/i.test(header[0]) ||
+    Number.isNaN(Number.parseFloat(firstRow[0]));
+
+  const channels = hasRowLabels ? header.slice(1) : header;
+  const n = channels.length;
+  if (n === 0) {
+    throw new Error('Empty compensation matrix header');
+  }
+
+  const matrix: number[][] = [];
+  for (let r = 0; r < n; r++) {
+    const cells = splitLine(lines[1 + r] ?? '');
+    const numCells = hasRowLabels ? cells.slice(1) : cells;
+    if (numCells.length < n) {
+      throw new Error(`Compensation matrix row ${r} has ${numCells.length} entries, expected ${n}`);
+    }
+    const row = numCells.slice(0, n).map((s) => {
+      const isPct = s.endsWith('%');
+      const v = Number.parseFloat(isPct ? s.slice(0, -1) : s);
+      if (!Number.isFinite(v)) return 0;
+      return isPct ? v / 100 : v;
+    });
+    matrix.push(row);
+  }
+
+  // Detect percentage-scaled matrices (e.g., Cytobank exports 100 on diagonal instead of 1.0)
+  const diagAvg = matrix.reduce((acc, row, i) => acc + (row[i] ?? 0), 0) / n;
+  if (diagAvg > 50 && diagAvg <= 105) {
+    for (let r = 0; r < n; r++) {
+      for (let c = 0; c < n; c++) {
+        matrix[r][c] = Number((matrix[r][c] / 100).toFixed(6));
+      }
+    }
+  }
+
+  return { channels, matrix, sourceKeyword: 'imported' };
+}
+
+/**
+ * Serialize a spillover matrix to CSV, TSV, FlowJo `.mtx`, FlowJo XML, Cytobank CSV, or OMIQ CSV.
+ */
+export function writeCompensationMatrixText(
+  spill: SpilloverMatrixData,
+  format: MatrixFormat = 'csv',
+  name = 'FlowCyto_Compensation',
+): string {
+  const n = spill.channels.length;
+  if (format === 'flowjo-xml') {
+    const rows = spill.channels.map((ch, r) => {
+      const coeffs = spill.channels
+        .map(
+          (det, c) =>
+            `    <transforms:coefficient data-type:parameter="${det}" transforms:value="${spill.matrix[r][c]}"/>`,
+        )
+        .join('\n');
+      return `  <transforms:spillover data-type:parameter="${ch}">\n${coeffs}\n  </transforms:spillover>`;
+    });
+    return `<?xml version="1.0" encoding="UTF-8"?>
+<transforms:spilloverMatrix xmlns:transforms="http://www.isac-net.org/std/Gating-ML/v2.0/transformations" xmlns:data-type="http://www.isac-net.org/std/Gating-ML/v2.0/datatypes" name="${name}" id="comp_export">
+${rows.join('\n')}
+</transforms:spilloverMatrix>
+`;
+  }
+
+  if (format === 'mtx') {
+    const header = [name, '<\t>', spill.channels.join('\t')];
+    const body = spill.matrix.map((row) => row.map((v) => v.toFixed(6)).join('\t'));
+    return [...header, ...body].join('\n') + '\n';
+  }
+
+  const sep = format === 'tsv' ? '\t' : ',';
+  const scale = format === 'cytobank-csv' ? 100 : 1;
+  const header = ['Channel', ...spill.channels].join(sep);
+  const rows = spill.channels.map((ch, r) => {
+    const vals = spill.matrix[r].map((v) => (v * scale).toFixed(scale === 100 ? 3 : 6));
+    return [ch, ...vals].join(sep);
+  });
+  return [header, ...rows].join('\n') + '\n';
+}
+
+export type MigrationSourceType = 'wsp' | 'gatingml' | 'matrix' | 'cytobank' | 'omiq' | 'fcs-express';
+
+export interface MigrationReport {
+  sourceType: MigrationSourceType;
+  workspace: FlowCytoWorkspace;
+  importedGates: number;
+  importedMatrices: number;
+  importedSamples: number;
+  warnings: string[];
+}
+
+/**
+ * Migration Wizard: unify FlowJo `.wsp`, Gating-ML 2.0, FCS Express XML, Cytobank,
+ * and OMIQ compensation/gating artifacts into a canonical `.flowcyto.json` FlowCytoWorkspace.
+ */
+export function migrateWorkspace(options: {
+  sourceType?: MigrationSourceType;
+  fileName?: string;
+  content: string;
+  workspaceName?: string;
+}): MigrationReport {
+  const { content, fileName = 'imported', workspaceName } = options;
+  const trimmed = content.trim();
+  const warnings: string[] = [];
+
+  let sourceType: MigrationSourceType = options.sourceType ?? 'wsp';
+  if (!options.sourceType) {
+    const lower = fileName.toLowerCase();
+    if (lower.endsWith('.wsp') || trimmed.includes('<Workspace')) {
+      sourceType = 'wsp';
+    } else if (trimmed.includes('Gating-ML')) {
+      sourceType = 'gatingml';
+    } else if (lower.includes('cytobank')) {
+      sourceType = 'cytobank';
+    } else if (lower.includes('omiq')) {
+      sourceType = 'omiq';
+    } else if (lower.endsWith('.fey') || trimmed.includes('<FCSExpress')) {
+      sourceType = 'fcs-express';
+    } else {
+      sourceType = 'matrix';
+    }
+  }
+
+  const now = new Date().toISOString();
+  const workspace: FlowCytoWorkspace = {
+    schemaVersion: '1.0.0',
+    id: `ws_${Date.now().toString(36)}`,
+    name: workspaceName ?? `Migrated from ${fileName}`,
+    createdAt: now,
+    updatedAt: now,
+    description: `Migrated from ${sourceType} (${fileName})`,
+    groups: [
+      { id: 'all_samples', name: 'All Samples', color: '#3b82f6' },
+    ],
+    samples: [],
+    gates: [],
+    compensationMatrices: [],
+    unmixingModels: [],
+    layouts: [],
+    transforms: {},
+    provenance: [
+      {
+        timestamp: now,
+        tool: 'migrate',
+        actor: 'user',
+        summary: `Migrated ${sourceType} artifact "${fileName}" into FlowCyto workspace`,
+      },
+    ],
+  };
+
+  const toCompEntry = (id: string, name: string, spill: SpilloverMatrixData): CompensationMatrix => ({
+    id,
+    name,
+    channels: spill.channels,
+    spillover: spill.matrix,
+    inverse: spill.matrix.map((r, ri) => r.map((_, ci) => (ri === ci ? 1 : 0))),
+    conditionNumber: 1,
+  });
+
+  if (sourceType === 'wsp') {
+    const wsp = parseWsp(trimmed);
+    workspace.gates = wsp.gates;
+    workspace.transforms = wsp.transforms;
+    for (const s of wsp.samples) {
+      workspace.samples.push({
+        id: s.sampleId,
+        name: s.name,
+        filePath: s.uri,
+        groupId: 'all_samples',
+        modality: 'conventional',
+      });
+    }
+    for (const m of wsp.spilloverMatrices) {
+      workspace.compensationMatrices.push(toCompEntry(m.id, m.name, m.spillover));
+    }
+  } else if (sourceType === 'gatingml' || sourceType === 'fcs-express') {
+    if (trimmed.includes('Gating-ML') || trimmed.includes('PolygonGate') || trimmed.includes('RectangleGate')) {
+      const gml = parseGatingMl(trimmed);
+      workspace.gates = gml.gates;
+      workspace.transforms = gml.transforms;
+    } else {
+      // Basic FCS Express XML gate extraction fallback
+      const doc = parseXml(trimmed);
+      const gates: GateNode[] = [];
+      for (const rect of findDescendants(doc, 'RectangleGate')) {
+        const id = getAttr(rect, 'id') ?? `fcsx_${gates.length + 1}`;
+        gates.push({
+          id,
+          name: getAttr(rect, 'name') ?? id,
+          parentId: null,
+          type: 'rectangle',
+          xChannel: getAttr(rect, 'xChannel') ?? 'FSC-A',
+          yChannel: getAttr(rect, 'yChannel') ?? 'SSC-A',
+          xMin: Number.parseFloat(getAttr(rect, 'xMin') ?? '0'),
+          xMax: Number.parseFloat(getAttr(rect, 'xMax') ?? '1'),
+          yMin: Number.parseFloat(getAttr(rect, 'yMin') ?? '0'),
+          yMax: Number.parseFloat(getAttr(rect, 'yMax') ?? '1'),
+        });
+      }
+      workspace.gates = gates;
+      if (gates.length === 0) {
+        warnings.push('No standard Gating-ML or FCS Express gate nodes detected in XML input.');
+      }
+    }
+  } else {
+    const fmt: MatrixFormat =
+      sourceType === 'cytobank'
+        ? 'cytobank-csv'
+        : sourceType === 'omiq'
+          ? 'omiq-csv'
+          : undefined!;
+    const spill = parseCompensationMatrixText(trimmed, fmt);
+    workspace.compensationMatrices.push(
+      toCompEntry('migrated_comp_1', `${fileName} Matrix`, spill),
+    );
+  }
+
+  return {
+    sourceType,
+    workspace,
+    importedGates: workspace.gates.length,
+    importedMatrices: workspace.compensationMatrices.length,
+    importedSamples: workspace.samples.length,
+    warnings,
+  };
+}

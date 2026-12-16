@@ -1,0 +1,133 @@
+<div align="center">
+  <img src="assets/flowcyto-icon.svg" alt="FlowCyto" width="96" height="96" />
+  <h1>FlowCyto</h1>
+  <p><strong>Open-source, local-first, AI-native flow, spectral, and mass cytometry workbench.</strong><br/>
+  A modern MIT-licensed alternative to FlowJo, FCS Express, Cytobank, and OMIQ — built on one deterministic scientific engine across Desktop, Web, CLI, and MCP.</p>
+
+  <p>
+    <a href="https://github.com/jameshyojaelee/FlowCyto/releases/latest"><img src="assets/btn-download.svg" alt="Download Desktop App" height="40" /></a>&nbsp;&nbsp;
+    <a href="#cli--ai-agent-quickstart"><img src="assets/btn-cli.svg" alt="Install CLI & MCP" height="40" /></a>&nbsp;&nbsp;
+    <a href="#development"><img src="assets/btn-web.svg" alt="Launch Web Studio" height="40" /></a>
+  </p>
+
+  <p>
+    <img src="https://img.shields.io/badge/license-MIT-0284c7.svg" alt="MIT License" />
+    <img src="https://img.shields.io/badge/FCS-2.0%20%7C%203.0%20%7C%203.1%20%7C%203.2-0d9488.svg" alt="FCS 2.0-3.2" />
+    <img src="https://img.shields.io/badge/Interop-FlowJo%20.wsp%20%7C%20Gating--ML%202.0%20%7C%20ACS-0f766e.svg" alt="Interop" />
+    <img src="https://img.shields.io/badge/MCP-STDIO%20%2B%20Streamable%20HTTP-d97706.svg" alt="MCP" />
+  </p>
+</div>
+
+---
+
+## Workbench in Action
+
+<div align="center">
+  <img src="assets/flowcyto-launch-reel.webp" alt="FlowCyto Launch Reel — 60fps Density Plots, AI Gating Copilot, UMAP/FlowSOM Explorer, and Publication Figure Export" width="100%" />
+</div>
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="assets/screenshot-light.png" alt="FlowCyto Light Mode" width="100%" /><br/>
+      <sub><strong>Light Mode (Default)</strong> — Native scientific paper canvas, FlowJo-style pop-out windows, vector SVG &amp; PDF 1.4 export</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="assets/screenshot-dark.png" alt="FlowCyto Dark Graphite" width="100%" /><br/>
+      <sub><strong>Dark Graphite</strong> — Neutral high-contrast studio mode with live gating DAG, FMO &amp; PeacoQC ribbon</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Modalities & Lossless Interoperability
+
+| Domain | Capabilities & Supported Standards |
+| :--- | :--- |
+| **Conventional Flow** | BD LSRFortessa, BD FACSymphony A5, Beckman CytoFLEX LX, Thermo Attune NxT, Miltenyi MACSQuant 16; exact Parks/Moore Logicle (`< 1e-12`), auto spillover from single-stain controls, Roederer SSM |
+| **Full-Spectrum Flow** | Cytek Aurora (64-detector), Sony ID7000, BD FACSymphony A5 SE; reference extraction with explicit **Autofluorescence** endmember, **OLS** &amp; **Lawson-Hanson NNLS** unmixing + per-event RMS residuals |
+| **Mass Cytometry (CyTOF)** | Standard BioTools Helios; `Arcsinh(cofactor = 5)`, DNA `Ir191/Ir193` + `Event_length` + `Pt195` Cisplatin cleanup templates |
+| **Specialized Assays** | Watson/Dean-Jett-Fox DNA cell cycle (`%G0/G1`, `%S`, `%G2/M`, `G2/G1`), CFSE/CTV halving proliferation (`Division Index`, `Proliferation Index`, `% Divided`), LEGENDplex/CBA multiplex beads + 4PL curves |
+| **High-Dim Analysis** | Deterministic seeded stratified subsampling, exact Jacobi **PCA**, pure-TS deterministic **UMAP**, **FlowSOM**, **Leiden** clustering, and cluster &times; marker expression heatmaps |
+| **Quality Control &amp; Gating** | PeacoQC/FlowAI time-series flow-rate, signal-drift &amp; margin QC; 6-type hierarchical DAG (`Polygon`, `Rectangle`, `Rotated Ellipse`, `Quadrant`, `Range`, `Boolean`); AI Gating Proposer + FMO leakage validator (`<= 1%`) |
+| **File Formats &amp; Handoff** | Lossless **FCS 2.0 / 3.0 / 3.1 / 3.2** (`F`/`D`/`I`/`A`, LE/BE, `$PnE` log-decade, `$NEXTDATA`), Beckman **.lmd**, ISAC **.acs**, **FlowJo `.wsp`**, **Gating-ML 2.0**, Cytobank/OMIQ/`.mtx` matrices, **GraphPad Prism `.pzfx`**, **Python `AnnData`/`FlowKit`**, **R `flowCore`/`flowWorkspace`**, Vector **SVG** &amp; **PDF 1.4** |
+
+---
+
+## CLI & AI Agent Quickstart
+
+Every scientific operation lives once in `@flowcyto/cyto-core` and runs identically in the Desktop/Web Studio, headless CLI (`flowcyto`), and MCP server (`flowcyto-mcp`).
+
+```bash
+# Inspect headers, channels, modality, embedded $SPILLOVER, and terminal density plot
+flowcyto inspect PBMC_Healthy_Donor1.fcs --ascii --x FSC-A --y SSC-A
+flowcyto inspect PBMC_Healthy_Donor1.fcs --json
+
+# PeacoQC time-series QC (deterministic exit code 3 on failure for CI / Nextflow / Snakemake)
+flowcyto qc *.fcs --min-good 0.85 --json
+
+# Compensate conventional panels or unmix full-spectrum data with Autofluorescence extraction
+flowcyto compensate sample.fcs --controls ./comp_controls --out sample_comp.fcs
+flowcyto unmix aurora.fcs --controls ./spectral_refs --method nnls --autofluorescence --out unmixed.fcs
+
+# AI gating proposal + FMO leakage audit + live sync to Desktop/Web Studio (:47831)
+flowcyto gate sample_comp.fcs --propose --workspace study.flowcyto.json --sync
+flowcyto gate sample_comp.fcs --fmo FMO_CCR7_BV605.fcs --workspace study.flowcyto.json --json
+
+# Headless batch templating, GraphPad Prism export, and FlowJo .wsp migration
+flowcyto apply-template *.fcs --template pbmc-10color-standard --out ./batch_results
+flowcyto stats *.fcs --workspace study.flowcyto.json --format prism > summary.pzfx
+flowcyto migrate legacy.wsp --out study.flowcyto.json
+
+# Git semantic diff driver for .fcs and .flowcyto.json
+flowcyto git-init .
+```
+
+### Connect AI Agents (Claude Code, Claude Desktop, Codex, Antigravity, ChatGPT)
+
+```bash
+# Generate cytometry SKILL.md and AGENTS.md in your study repository
+flowcyto init-agent .
+
+# Non-destructively install FlowCyto MCP config (with automatic timestamped .bak backups)
+flowcyto install-agent --target all
+
+# Run MCP server directly over STDIO or origin-hardened Streamable HTTP (127.0.0.1:47832)
+flowcyto-mcp
+flowcyto-mcp --http --port 47832 --token "$FLOWCYTO_MCP_TOKEN"
+```
+
+When the Desktop or Web Studio is open, CLI (`--sync`) and MCP mutations stream live updates (`workspace:update`, `gate:propose`, `qc:highlight`, `plot:focus`, `sample:load`) over the origin-hardened localhost WebSocket bridge at `ws://127.0.0.1:47831`.
+
+---
+
+## Monorepo Architecture
+
+```text
+FlowCyto/
+├── packages/
+│   ├── cyto-data/        # Fluorophore spectra, instrument presets, marker ontologies, template packs, synthetic FCS fixtures
+│   ├── cyto-core/        # Zero-DOM pure-TS columnar Float32Array engine, codecs, Logicle/Arcsinh, comp/unmix, QC, gating, assays, PCA/UMAP/FlowSOM, 16-tool Zod registry
+│   ├── mcp-server/       # STDIO + Streamable HTTP MCP server (16 tools, 4 resources, 3 prompts) & :47831 WS bridge
+│   └── cli/              # Full-parity headless `flowcyto` CLI (--json, --sync, exit codes 0/1/2/3, git-init, init-agent, install-agent)
+├── apps/
+│   ├── web/              # React 19 + Tailwind v4 60fps Cytometry Studio (Web Workers, Canvas/WebGL2, Dark/Light themes, REPL, Cmd+K)
+│   └── desktop/          # Thin Tauri v2 native desktop shell (`org.flowcyto.desktop`, Rust vault, WS bridge, Rayon FCS/binning accel)
+└── assets/               # Light-surface vector branding, README action buttons, Dark/Light screenshots & 1920x1080 launch reel
+```
+
+## Development
+
+```bash
+npm install
+npm run build        # Builds cyto-data, cyto-core, mcp-server, cli, and web
+npm run typecheck    # Strict TypeScript checks across all 5 TS workspaces
+npm test             # Full Vitest suite (unit, codec roundtrips, numerical accuracy, CLI & MCP E2E)
+npm run test:rust    # Cargo unit & security tests for Tauri desktop vault, WS bridge, and Rayon accel
+npm run dev:web      # Launch local FlowCyto Studio at http://localhost:5173
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

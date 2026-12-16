@@ -1,0 +1,261 @@
+import type { ColormapName, GateNode } from '@flowcyto/cyto-core';
+import { run } from './compute';
+import type { Study, View } from './model';
+
+interface Tauri {
+  core: { invoke(command: string, args: Record<string, unknown>): Promise<unknown> };
+  event: { listen(name: string, fn: (event: { payload: Snapshot }) => void): Promise<() => void> };
+}
+declare global {
+  interface Window {
+    __TAURI__?: Tauri;
+  }
+}
+
+type Settings = {
+  theme: 'light' | 'dark';
+  exclude: boolean;
+  lut: ColormapName;
+  fmo: boolean;
+  disabledComp?: Study['comp'];
+  axes?: { index: number; gateId: string; view: View };
+};
+type State = Settings & { study: Study; syncing?: boolean; syncError?: string };
+type Snapshot = Settings &
+  Pick<Study, 'fixture' | 'comp' | 'model'> & {
+    session: string;
+    senderId: string;
+    rev: number;
+    dataset: string;
+    liveData: boolean;
+    gates: GateNode[][];
+    sampleLists: number[];
+  };
+
+type WindowMessage = Snapshot | { request: string; to: string | null };
+const key = 'flowcyto:live-state-snapshot';
+// Some embedded webviews expose getRandomValues but not randomUUID.
+const uniqueId = () =>
+  Array.from(crypto.getRandomValues(new Uint32Array(4)), (n) => n.toString(36)).join('-');
+const senderId = uniqueId();
+export const query = new URLSearchParams(globalThis.location?.search);
+export const popout =
+  query.get('view') === 'popout' ? (query.get('mode') === 'strategy' ? 'strategy' : 'plot') : null;
+const channel =
+  typeof window !== 'undefined' && typeof BroadcastChannel === 'function'
+    ? new BroadcastChannel('flowcyto-sync-v1')
+    : null;
+const native = globalThis.window?.__TAURI__;
+const listeners = new Set<() => void>();
+let state: State;
+let latest: Snapshot;
+let dataset: string;
+let session: string;
+let loading: Promise<Study> | undefined;
+let loadingId: string | undefined;
+
+export const getState = () => state;
+export function subscribe(fn: () => void) {
+  listeners.add(fn);
+  return () => {
+    listeners.delete(fn);
+  };
+}
+function render(next: State) {
+  state = next;
+  listeners.forEach((fn) => fn());
+}
+function save(payload: Snapshot) {
+  try {
+    localStorage.setItem(key, JSON.stringify(payload));
+  } catch {
+    // A live opener can still answer a request when storage is disabled or full.
+  }
+}
+function broadcast(payload: WindowMessage) {
+  channel?.postMessage(payload);
+  native?.core.invoke('sync_window_state', { payload }).catch(console.error);
+}
+
+// Raw event columns stay out of storage, native JSON messages and the drag path.
+// Imported and derived data are cloned once from a live peer via structured clone.
+const requests = new Map<string, (study: Study) => void>();
+function readStudy(snapshot: Snapshot): Promise<Study> {
+  const { fixture, comp, model, dataset } = snapshot;
+  if (!snapshot.liveData && fixture !== 'local') return run('restore', fixture, comp, model);
+  return new Promise((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      requests.delete(dataset);
+      reject(Error('Open this sample again from its original workspace to load the event data.'));
+    }, 10000);
+    requests.set(dataset, (study) => {
+      clearTimeout(timer);
+      requests.delete(dataset);
+      resolve(study);
+    });
+    const to = (!state && query.get('opener')) || snapshot.senderId;
+    channel?.postMessage({ fetch: dataset, to, from: senderId });
+  });
+}
+async function receive(payload: WindowMessage) {
+  if ('request' in payload) {
+    if (latest && payload.request === session && (payload.to ?? latest.senderId) === senderId)
+      broadcast(latest);
+    return;
+  }
+  if (
+    payload.session !== session ||
+    payload.senderId === senderId ||
+    (latest &&
+      (payload.rev < latest.rev || (payload.rev === latest.rev && payload.senderId <= latest.senderId)))
+  )
+    return;
+  latest = payload;
+  let base = state?.study;
+  if (dataset !== payload.dataset) {
+    if (!loading || loadingId !== payload.dataset) {
+      loadingId = payload.dataset;
+      loading = readStudy(payload);
+    }
+    // Do not let an edit against the previous fixture overwrite an incoming dataset.
+    if (state && !state.syncing) render({ ...state, syncing: true });
+    try {
+      base = await loading;
+    } catch (error) {
+      if (latest !== payload) return;
+      loading = undefined;
+      if (!state) throw error;
+      render({ ...state, syncing: false, syncError: String(error) });
+      return;
+    }
+    if (latest !== payload) return;
+    loading = undefined;
+    dataset = payload.dataset;
+  }
+  const { theme, exclude, lut, fmo, disabledComp, axes, gates, sampleLists } = payload;
+  // Keep identical trees referentially stable. A theme change must not invalidate
+  // the evaluation cache or a local undo stack.
+  const same = new Map<GateNode[], GateNode[]>();
+  const samples = base.samples.map((sample, i) => {
+    const list = gates[sampleLists[i]];
+    if (same.get(sample.gates) === list) return sample;
+    if (JSON.stringify(sample.gates) !== JSON.stringify(list)) return { ...sample, gates: list };
+    same.set(sample.gates, list);
+    return sample;
+  });
+  const study = samples.every((s, i) => s === base.samples[i]) ? base : { ...base, samples };
+  render({ study, theme, exclude, lut, fmo, disabledComp, axes });
+}
+
+export function update(changes: Partial<State>) {
+  if (state?.syncing || state?.syncError) return;
+  const next = { ...state, ...changes };
+  const { study, ...settings } = next;
+  const { samples, fixture, comp, model } = study;
+  if (
+    !state ||
+    samples.length !== state.study.samples.length ||
+    samples.some((s, i) => s.data !== state.study.samples[i].data)
+  ) {
+    dataset = uniqueId();
+  }
+  // Most samples share the same initial gate tree. Send each unique list once.
+  const gates: GateNode[][] = [];
+  const ids = new Map<GateNode[], number>();
+  const sampleLists = samples.map((s) => {
+    if (!ids.has(s.gates)) ids.set(s.gates, gates.push(s.gates) - 1);
+    return ids.get(s.gates)!;
+  });
+  const liveData =
+    fixture === 'local' || samples.some((s) => s.data.channels.some((c) => c.name.startsWith('Cluster_')));
+  latest = {
+    ...settings,
+    fixture,
+    comp,
+    model,
+    session,
+    senderId,
+    rev: (latest?.rev ?? 0) + 1,
+    dataset,
+    liveData,
+    gates,
+    sampleLists,
+  };
+  save(latest);
+  broadcast(latest);
+  render(next);
+}
+
+export async function start() {
+  let saved: Snapshot | undefined;
+  if (popout) {
+    try {
+      saved = JSON.parse(localStorage.getItem(key) ?? 'null');
+    } catch {
+      /* Request a fresh copy below. */
+    }
+  }
+  session = query.get('session') ?? saved?.session ?? uniqueId();
+  const onMessage = (payload: WindowMessage) => {
+    void receive(payload).catch((error) => console.error('Window synchronization failed', error));
+  };
+  if (channel)
+    channel.onmessage = ({ data }) => {
+      if (data.fetch) {
+        if (data.to === senderId && data.fetch === dataset)
+          channel.postMessage({ provide: dataset, to: data.from, study: state.study });
+      } else if (data.provide) {
+        if (data.to === senderId) requests.get(data.provide)?.(data.study);
+      } else onMessage(data);
+    };
+  if (native?.event)
+    await native.event
+      .listen('flowcyto:window-sync', ({ payload }) => onMessage(payload))
+      .catch((error) => console.error('Native event listener unavailable', error));
+  if (saved?.session === session) await receive(saved);
+  else if (popout && query.has('session')) {
+    broadcast({ request: session, to: query.get('opener') });
+  } else {
+    update({ study: await run('fixture', 'pbmc'), theme: 'light', exclude: false, lut: 'turbo', fmo: false });
+  }
+  // A newer revision may have arrived while the worker was rebuilding the dataset.
+  if (!state)
+    await new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        stop();
+        reject(Error('Workspace unavailable. Reopen this window from the studio.'));
+      }, 12000);
+      const stop = subscribe(() => {
+        clearTimeout(timeout);
+        stop();
+        resolve();
+      });
+    });
+}
+
+export async function openWindow(mode: 'plot' | 'strategy', sample: number, gate?: string, view?: View) {
+  save(latest);
+  const label = 'plot-' + uniqueId();
+  const params = new URLSearchParams({
+    view: 'popout',
+    mode,
+    sample: String(sample),
+    session,
+    opener: senderId,
+  });
+  if (gate) params.set('gate', gate);
+  if (view) {
+    params.set('x', view.x);
+    params.set('y', view.y);
+    params.set('type', view.type);
+    params.set('tx', JSON.stringify(view.tx));
+    params.set('ty', JSON.stringify(view.ty));
+  }
+  const query = params.toString().replaceAll('..', '%2E%2E');
+  const width = mode === 'plot' ? 840 : 1120;
+  const height = mode === 'plot' ? 700 : 800;
+  const title = state.study.samples[sample].name + (mode === 'plot' ? ' · Graph' : ' · Gating Strategy');
+  if (native) await native.core.invoke('open_plot_window', { label, title, query, width, height });
+  else if (!window.open('?' + query, label, 'width=' + width + ',height=' + height + ',resizable=yes'))
+    throw Error('Allow pop-up windows for FlowCyto to open the graph.');
+}

@@ -1,0 +1,29 @@
+import { jobs } from './engine';
+import type { FcsDataset } from '@flowcyto/cyto-core';
+
+const datasets = new Map<number, FcsDataset>();
+self.onmessage = ({ data: { id, key, args, ref, drop } }) => {
+  try {
+    if (drop) datasets.delete(drop);
+    if (ref) {
+      if (args[0]) datasets.set(ref, args[0]);
+      args[0] = datasets.get(ref);
+    }
+    const result = (jobs[key as keyof typeof jobs] as (...a: unknown[]) => unknown)(...args);
+    const transfer: ArrayBuffer[] = [];
+    if (key === 'plot' || key === 'dim' || key === 'evaluate') {
+      const collect = (v: unknown) => {
+        if (ArrayBuffer.isView(v)) {
+          transfer.push(v.buffer as ArrayBuffer);
+          return;
+        }
+        if (v instanceof Map) v.forEach(collect);
+        else if (v && typeof v === 'object') Object.values(v).forEach(collect);
+      };
+      collect(result);
+    }
+    self.postMessage({ id, result }, { transfer: [...new Set(transfer)] });
+  } catch (e) {
+    self.postMessage({ id, error: String(e) });
+  }
+};

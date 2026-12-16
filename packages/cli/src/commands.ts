@@ -1,0 +1,995 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  applyCompensation,
+  applyGateTemplate,
+  buildCompensationMatrix,
+  checkFmoBoundary,
+  computePopulationStats,
+  computeSpilloverFromControls,
+  createEmptyWorkspace,
+  diffFcsHeaders,
+  diffWorkspaces,
+  evaluateGateDag,
+  exportEventsCsv,
+  exportPlotPdf,
+  exportPlotSvg,
+  exportPrismPzfx,
+  exportPythonHandoff,
+  exportRFlowCoreScript,
+  exportStatsTable,
+  extractSpectralSignatures,
+  GateNodeSchema,
+  migrateWorkspace,
+  parseAcs,
+  parseCompensationMatrixText,
+  parseFcs,
+  parseLmd,
+  parseWorkspaceJson,
+  proposeGatingStrategy,
+  renderAsciiPlot,
+  runFlowSom,
+  runLeidenClustering,
+  runPca,
+  runTimeSeriesQc,
+  runUmap,
+  serializeWorkspaceJson,
+  unmixSpectral,
+  writeAcs,
+  writeFcs,
+  writeGatingMl,
+  writeWsp,
+  type FcsDataset,
+  type FlowCytoWorkspace,
+  type GateNode,
+} from '@flowcyto/cyto-core';
+import {
+  BUILTIN_GATING_TEMPLATES,
+  parseCustomTemplatesPack,
+  type GatingTemplatePack,
+} from '@flowcyto/cyto-data';
+import { pushWsBridgeEvent, runMcpCli } from '@flowcyto/mcp-server';
+import {
+  ALL_AGENT_TARGETS,
+  installAgentConfigs,
+  runGitInit,
+  runInitAgent,
+  type AgentTarget,
+} from './agent-configs.js';
+import { exportPlotPng } from './png.js';
+
+export const EXIT_OK = 0;
+export const EXIT_ERROR = 1;
+export const EXIT_USAGE = 2;
+export const EXIT_QC_FAIL = 3;
+
+export class CliError extends Error {
+  readonly exitCode: number;
+  constructor(message: string, exitCode = EXIT_ERROR) {
+    super(message);
+    this.name = 'CliError';
+    this.exitCode = exitCode;
+  }
+}
+
+export interface ParsedCliArgs {
+  command: string;
+  positionals: string[];
+  flags: Record<string, string | boolean>;
+  json: boolean;
+  sync: boolean;
+  quiet: boolean;
+  workspacePath?: string;
+  wsPort: number;
+}
+
+const VALUE_FLAGS = new Set([
+  'workspace',
+  'workspace-root',
+  'ws-port',
+  'min-good',
+  'bins',
+  'flow-z',
+  'signal-z',
+  'controls',
+  'matrix',
+  'out',
+  'method',
+  'add',
+  'fmo',
+  'max-fmo-pct',
+  'template',
+  'format',
+  'channels',
+  'max-events',
+  'clusters',
+  'seed',
+  'x',
+  'y',
+  'theme',
+  'plot-type',
+  'colormap',
+  'to',
+  'type',
+  'port',
+  'token',
+  'target',
+  'config-dir',
+  'gate',
+]);
+
+export function parseCliArgs(argv: string[]): ParsedCliArgs {
+  const positionals: string[] = [];
+  const flags: Record<string, string | boolean> = {};
+
+  let i = 0;
+  while (i < argv.length) {
+    const arg = argv[i];
+    if (arg === '--') {
+      positionals.push(...argv.slice(i + 1));
+      break;
+    }
+    if (arg.startsWith('--')) {
+      const eqIdx = arg.indexOf('=');
+      if (eqIdx > 2) {
+        flags[arg.slice(2, eqIdx)] = arg.slice(eqIdx + 1);
+      } else {
+        const key = arg.slice(2);
+        if (VALUE_FLAGS.has(key) && i + 1 < argv.length && !argv[i + 1].startsWith('--')) {
+          flags[key] = argv[++i];
+        } else {
+          flags[key] = true;
+        }
+      }
+    } else if (arg === '-h') {
+      flags.help = true;
+    } else if (arg === '-v') {
+      flags.version = true;
+    } else {
+      positionals.push(arg);
+    }
+    i++;
+  }
+
+  const command = positionals.shift() ?? 'help';
+  const wsPort = Number.parseInt(String(flags['ws-port'] ?? '47831'), 10) || 47831;
+
+  return {
+    command,
+    positionals,
+    flags,
+    json: Boolean(flags.json),
+    sync: Boolean(flags.sync),
+    quiet: Boolean(flags.quiet),
+    workspacePath: typeof flags.workspace === 'string' ? flags.workspace : undefined,
+    wsPort,
+  };
+}
+
+function loadDatasetFile(filePath: string): FcsDataset {
+  const resolved = path.resolve(filePath);
+  if (!fs.existsSync(resolved)) {
+    throw new CliError(`File not found: ${filePath}`, EXIT_ERROR);
+  }
+  const bytes = new Uint8Array(fs.readFileSync(resolved));
+  const lower = resolved.toLowerCase();
+  if (lower.endsWith('.lmd')) return parseLmd(bytes).primary;
+  if (lower.endsWith('.acs')) {
+    const acs = parseAcs(bytes);
+    const fcsKey = Object.keys(acs.files).find((k) => k.toLowerCase().endsWith('.fcs'));
+    if (!fcsKey) throw new CliError(`No .fcs dataset found inside ACS archive ${filePath}`);
+    return parseFcs(acs.files[fcsKey]);
+  }
+  return parseFcs(bytes);
+}
+
+function loadWorkspaceOrNew(wsPath?: string): FlowCytoWorkspace {
+  if (wsPath && fs.existsSync(wsPath)) {
+    return parseWorkspaceJson(fs.readFileSync(wsPath, 'utf8'));
+  }
+  return createEmptyWorkspace('FlowCyto CLI Workspace');
+}
+
+function saveWorkspaceIfRequested(wsPath: string | undefined, ws: FlowCytoWorkspace): void {
+  if (!wsPath) return;
+  const resolved = path.resolve(wsPath);
+  fs.mkdirSync(path.dirname(resolved), { recursive: true });
+  fs.writeFileSync(resolved, serializeWorkspaceJson(ws), 'utf8');
+}
+
+async function maybeSync(
+  parsed: ParsedCliArgs,
+  type: 'workspace:update' | 'gate:propose' | 'plot:focus' | 'qc:highlight' | 'sample:load',
+  payload: unknown,
+): Promise<void> {
+  if (!parsed.sync) return;
+  const res = await pushWsBridgeEvent({ type, payload }, { port: parsed.wsPort, timeoutMs: 1500 });
+  if (!res.ok && !parsed.quiet) {
+    process.stderr.write(`[flowcyto --sync] warning: ${res.error ?? 'bridge unavailable'}\n`);
+  }
+}
+
+function emitOutput(parsed: ParsedCliArgs, data: unknown, humanText: string): void {
+  if (parsed.json) {
+    process.stdout.write(JSON.stringify(data, null, 2) + '\n');
+  } else if (!parsed.quiet) {
+    process.stdout.write(humanText.endsWith('\n') ? humanText : humanText + '\n');
+  }
+}
+
+function listFcsFiles(target: string): string[] {
+  const resolved = path.resolve(target);
+  const stat = fs.statSync(resolved); // follows symlinks cleanly!
+  if (stat.isDirectory()) {
+    return fs
+      .readdirSync(resolved)
+      .filter((f) => /\.(fcs|lmd)$/i.test(f))
+      .sort()
+      .map((f) => path.join(resolved, f));
+  }
+  return [resolved];
+}
+
+function strFlag(flags: Record<string, string | boolean>, key: string): string | undefined {
+  const v = flags[key];
+  return typeof v === 'string' ? v : undefined;
+}
+
+function numFlag(flags: Record<string, string | boolean>, key: string, fallback?: number): number | undefined {
+  const v = strFlag(flags, key);
+  if (v === undefined) return fallback;
+  const n = Number(v);
+  if (!Number.isFinite(n)) {
+    throw new CliError(`Invalid numeric value for --${key}: "${v}"`, EXIT_USAGE);
+  }
+  return n;
+}
+
+export const CLI_HELP_TEXT = `flowcyto — Open-source AI-native flow cytometry workbench CLI
+
+Usage:
+  flowcyto <command> [args] [options]
+
+Commands:
+  inspect <file-or-dir>         Inspect FCS/LMD/ACS headers, channels, modality, spillover
+  qc <files...>                 PeacoQC time-series QC (--min-good 0.85, exit 3 on fail)
+  compensate <sample>           Compute/apply compensation (--controls <dir> | --matrix <file>)
+  unmix <sample>                Full-spectrum OLS/NNLS unmixing (--controls <dir> --method nnls)
+  gate <sample>                 Propose, add, evaluate gates, or audit FMO (--propose | --fmo)
+  apply-template <files...>     Headless batch template pipeline (--template <id|json> --out <dir>)
+  stats <files...>              Population stats (--format table|csv|tsv|prism|json)
+  dimred <sample>               PCA, UMAP, FlowSOM, or Leiden (--method pca|umap|flowsom|leiden)
+  plot <sample>                 Export plot (--x <ch> [--y <ch>] --format svg|png|pdf|ascii)
+  convert <input>               Convert to fcs31|csv|anndata|r-script|wsp|gatingml|acs
+  migrate <input>               Migrate FlowJo .wsp / Gating-ML / matrices to .flowcyto.json
+  diff <a.fcs|a.ws> <b.fcs|b.ws> Semantic header/gate diff
+  mcp                           Launch FlowCyto MCP server (STDIO or --http --port 47832)
+  git-init [dir]                Configure .gitattributes & .git/config diff drivers
+  init-agent [dir]              Generate SKILL.md and AGENTS.md for cytometry AI agents
+  install-agent                 Install MCP config for Claude Code/Desktop, Codex, Antigravity, ChatGPT
+
+Global Options:
+  --json                        Strict JSON output on stdout (diagnostics on stderr)
+  --sync                        Push live updates to ws://127.0.0.1:47831
+  --workspace <file>            Load/save .flowcyto.json workspace
+  --quiet                       Suppress human-readable output
+`;
+
+export async function runCli(argv: string[]): Promise<number> {
+  const parsed = parseCliArgs(argv);
+  const { command, positionals, flags } = parsed;
+
+  if (flags.version || command === 'version') {
+    emitOutput(parsed, { name: '@flowcyto/cli', version: '0.1.0' }, 'flowcyto 0.1.0');
+    return EXIT_OK;
+  }
+  if (flags.help || command === 'help') {
+    process.stdout.write(CLI_HELP_TEXT);
+    return EXIT_OK;
+  }
+
+  switch (command) {
+    case 'inspect': {
+      if (positionals.length === 0) {
+        throw new CliError('Usage: flowcyto inspect <file-or-dir> [--ascii --x <ch> --y <ch>]', EXIT_USAGE);
+      }
+      const files = positionals.flatMap(listFcsFiles);
+      const summaries = files.map((fp) => {
+        const ds = loadDatasetFile(fp);
+        const ascii = flags.ascii
+          ? renderAsciiPlot(ds, {
+              xChannel: strFlag(flags, 'x') ?? ds.channels[0].name,
+              yChannel: strFlag(flags, 'y') ?? ds.channels[1]?.name,
+            })
+          : undefined;
+        return {
+          file: fp,
+          sampleName: ds.sampleName,
+          version: ds.version,
+          modality: ds.modality,
+          eventCount: ds.eventCount,
+          channelCount: ds.channels.length,
+          dataType: ds.dataType,
+          byteOrder: ds.byteOrder,
+          timestep: ds.timestep,
+          hasSpillover: Boolean(ds.spillover),
+          channels: ds.channels.map((c) => ({
+            index: c.index,
+            name: c.name,
+            stain: c.stain,
+            range: c.range,
+          })),
+          keywords: flags.keywords ? ds.keywords : undefined,
+          asciiPlot: ascii,
+        };
+      });
+      await maybeSync(parsed, 'sample:load', summaries[0]);
+      const payload = summaries.length === 1 ? summaries[0] : { files: summaries };
+      const human = summaries
+        .map(
+          (s) =>
+            `${s.sampleName} (${s.version}, ${s.modality}, ${s.eventCount} events, ${s.channelCount} channels${s.hasSpillover ? ', $SPILLOVER' : ''})${s.asciiPlot ? '\n' + s.asciiPlot : ''}`,
+        )
+        .join('\n\n');
+      emitOutput(parsed, payload, human);
+      return EXIT_OK;
+    }
+
+    case 'qc': {
+      if (positionals.length === 0) {
+        throw new CliError('Usage: flowcyto qc <files...> [--min-good 0.85]', EXIT_USAGE);
+      }
+      const minGood = numFlag(flags, 'min-good', 0.85)!;
+      if (minGood < 0 || minGood > 1) {
+        throw new CliError('--min-good must be between 0 and 1', EXIT_USAGE);
+      }
+      const files = positionals.flatMap(listFcsFiles);
+      const results = files.map((fp) => {
+        const ds = loadDatasetFile(fp);
+        const r = runTimeSeriesQc(ds, {
+          minGoodFraction: minGood,
+          numBins: numFlag(flags, 'bins'),
+          flowRateZThreshold: numFlag(flags, 'flow-z'),
+          signalDriftZThreshold: numFlag(flags, 'signal-z'),
+        });
+        return {
+          file: fp,
+          sampleName: r.sampleName,
+          totalEvents: r.totalEvents,
+          goodEvents: r.goodEvents,
+          goodEventFraction: Number(r.goodEventFraction.toFixed(4)),
+          marginEvents: r.marginEvents,
+          flaggedBinCount: r.flaggedBinCount,
+          totalBins: r.totalBins,
+          passed: r.passed,
+          minGoodFraction: r.minGoodFraction,
+          anomalousIntervals: r.anomalousIntervals,
+          flaggedChannels: r.flaggedChannels,
+        };
+      });
+      const allPassed = results.every((r) => r.passed);
+      await maybeSync(parsed, 'qc:highlight', { allPassed, results });
+      const payload = { allPassed, minGoodFraction: minGood, results };
+      const human = results
+        .map(
+          (r) =>
+            `[${r.passed ? 'PASS' : 'FAIL'}] ${r.sampleName}: ${(r.goodEventFraction * 100).toFixed(1)}% good (${r.goodEvents}/${r.totalEvents}), ${r.anomalousIntervals.length} anomaly interval(s)`,
+        )
+        .join('\n');
+      emitOutput(parsed, payload, human);
+      return allPassed ? EXIT_OK : EXIT_QC_FAIL;
+    }
+
+    case 'compensate': {
+      if (positionals.length === 0) {
+        throw new CliError('Usage: flowcyto compensate <sample.fcs> [--controls <dir> | --matrix <file>] [--out <file>]', EXIT_USAGE);
+      }
+      const ds = loadDatasetFile(positionals[0]);
+      const controlsDir = strFlag(flags, 'controls');
+      const matrixPath = strFlag(flags, 'matrix');
+      let comp;
+      if (matrixPath) {
+        const spill = parseCompensationMatrixText(fs.readFileSync(path.resolve(matrixPath), 'utf8'));
+        comp = buildCompensationMatrix(spill, 'cli_comp', path.basename(matrixPath));
+      } else if (controlsDir) {
+        const ctrlFiles = listFcsFiles(controlsDir);
+        let unstained: FcsDataset | undefined;
+        const singleStains: Record<string, FcsDataset> = {};
+        for (const f of ctrlFiles) {
+          const base = path.basename(f).toLowerCase();
+          const ctrlDs = loadDatasetFile(f);
+          if (base.includes('unstained')) {
+            unstained = ctrlDs;
+          } else {
+            // Match single-stain filename to dataset channel name
+            const matchedCh = ds.channels.find((ch) => {
+              const normCh = ch.name.toLowerCase().replace(/[^a-z0-9]/g, '');
+              const normFile = base.replace(/[^a-z0-9]/g, '');
+              return normFile.includes(normCh);
+            });
+            if (matchedCh) singleStains[matchedCh.name] = ctrlDs;
+          }
+        }
+        comp = computeSpilloverFromControls({ unstained, singleStains });
+      } else if (ds.spillover) {
+        comp = buildCompensationMatrix(ds.spillover, 'embedded_comp', `${ds.sampleName} Embedded`);
+      } else {
+        throw new CliError('No --controls, --matrix, or embedded $SPILLOVER found', EXIT_USAGE);
+      }
+
+      const compensated = applyCompensation(ds, comp);
+      const outPath = strFlag(flags, 'out');
+      if (outPath) {
+        fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
+        fs.writeFileSync(path.resolve(outPath), writeFcs(compensated, { version: 'FCS3.1' }));
+      }
+      await maybeSync(parsed, 'workspace:update', { tool: 'compensate', sample: ds.sampleName });
+      const payload = {
+        sampleName: ds.sampleName,
+        channels: comp.channels,
+        conditionNumber: Number(comp.conditionNumber.toFixed(3)),
+        outputFile: outPath ?? null,
+      };
+      emitOutput(
+        parsed,
+        payload,
+        `Compensated ${ds.sampleName} across ${comp.channels.length} channels (cond=${payload.conditionNumber})${outPath ? ` -> ${outPath}` : ''}`,
+      );
+      return EXIT_OK;
+    }
+
+    case 'unmix': {
+      if (positionals.length === 0) {
+        throw new CliError('Usage: flowcyto unmix <sample.fcs> --controls <dir> [--method ols|nnls] [--autofluorescence]', EXIT_USAGE);
+      }
+      const controlsDir = strFlag(flags, 'controls');
+      if (!controlsDir) {
+        throw new CliError('unmix requires --controls <dir>', EXIT_USAGE);
+      }
+      const ds = loadDatasetFile(positionals[0]);
+      const ctrlFiles = listFcsFiles(controlsDir);
+      let unstained: FcsDataset | undefined;
+      const singleStains: Record<string, FcsDataset> = {};
+      for (const f of ctrlFiles) {
+        const base = path.basename(f, path.extname(f));
+        if (base.toLowerCase().includes('unstained')) {
+          unstained = loadDatasetFile(f);
+        } else if (base.toLowerCase().includes('ref') || base.toLowerCase().includes('comp')) {
+          const fluorName = base.replace(/^.*?(ref|comp)[_-]/i, '') || base;
+          singleStains[fluorName] = loadDatasetFile(f);
+        }
+      }
+      const detectors = ds.channels.filter((c) => !c.isScatterOrTime).map((c) => c.name);
+      const method = (strFlag(flags, 'method') ?? 'ols') as 'ols' | 'nnls';
+      if (method !== 'ols' && method !== 'nnls') {
+        throw new CliError('--method must be "ols" or "nnls"', EXIT_USAGE);
+      }
+      const includeAF = flags['no-autofluorescence'] ? false : Boolean(flags.autofluorescence || unstained);
+      const model = extractSpectralSignatures({
+        unstained,
+        singleStains,
+        detectors,
+        includeAutofluorescence: includeAF,
+        method,
+      });
+      const res = unmixSpectral(ds, model, method);
+      const outPath = strFlag(flags, 'out');
+      if (outPath) {
+        fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
+        fs.writeFileSync(path.resolve(outPath), writeFcs(res.dataset, { version: 'FCS3.1' }));
+      }
+      await maybeSync(parsed, 'workspace:update', { tool: 'unmix', method, endmembers: model.endmembers });
+      const payload = {
+        sampleName: ds.sampleName,
+        method,
+        endmembers: model.endmembers,
+        conditionNumber: Number(model.conditionNumber.toFixed(3)),
+        meanRmsResidual: Number(res.meanRmsResidual.toFixed(3)),
+        outputFile: outPath ?? null,
+      };
+      emitOutput(
+        parsed,
+        payload,
+        `Unmixed ${ds.sampleName} (${method.toUpperCase()}): ${model.endmembers.join(', ')} (RMS=${payload.meanRmsResidual})`,
+      );
+      return EXIT_OK;
+    }
+
+    case 'gate': {
+      if (positionals.length === 0) {
+        throw new CliError('Usage: flowcyto gate <sample.fcs> [--propose | --add <json> | --fmo <fmo.fcs>]', EXIT_USAGE);
+      }
+      const ds = loadDatasetFile(positionals[0]);
+      const ws = loadWorkspaceOrNew(parsed.workspacePath);
+
+      if (flags.propose) {
+        const proposals = proposeGatingStrategy(ds, { transforms: ws.transforms });
+        ws.gates = proposals.map((p) => p.gate);
+        saveWorkspaceIfRequested(parsed.workspacePath, ws);
+        await maybeSync(parsed, 'gate:propose', { sampleName: ds.sampleName, proposals });
+        emitOutput(
+          parsed,
+          { sampleName: ds.sampleName, proposedCount: proposals.length, proposals },
+          proposals
+            .map((p) => `${p.gate.id}: ${p.gate.name} (${p.estimatedCount} events, ${p.estimatedPctParent}% parent, conf=${p.confidence})`)
+            .join('\n'),
+        );
+        return EXIT_OK;
+      }
+
+      const addSpec = strFlag(flags, 'add');
+      if (addSpec) {
+        let gateObj: GateNode;
+        try {
+          gateObj = GateNodeSchema.parse(JSON.parse(addSpec));
+        } catch (err) {
+          throw new CliError(
+            `Invalid --add gate JSON: ${err instanceof Error ? err.message : String(err)}`,
+            EXIT_USAGE,
+          );
+        }
+        ws.gates = [...ws.gates.filter((g) => g.id !== gateObj.id), gateObj];
+        saveWorkspaceIfRequested(parsed.workspacePath, ws);
+      }
+
+      const fmoPath = strFlag(flags, 'fmo');
+      if (fmoPath) {
+        const fmoDs = loadDatasetFile(fmoPath);
+        const gateId = strFlag(flags, 'gate');
+        const targetGate =
+          (gateId ? ws.gates.find((g) => g.id === gateId) : ws.gates[ws.gates.length - 1]) ?? null;
+        if (!targetGate) {
+          throw new CliError('No gate found in workspace to audit against FMO (use --add or --workspace)', EXIT_USAGE);
+        }
+        const fmoRes = checkFmoBoundary({
+          fmoDataset: fmoDs,
+          gate: targetGate,
+          allGates: ws.gates,
+          maxAllowedPct: numFlag(flags, 'max-fmo-pct', 1.0),
+          transforms: ws.transforms,
+        });
+        emitOutput(parsed, fmoRes, fmoRes.message);
+        return EXIT_OK;
+      }
+
+      const ev = evaluateGateDag(ds, ws.gates, { transforms: ws.transforms });
+      await maybeSync(parsed, 'workspace:update', { tool: 'gate', counts: Object.fromEntries(ev.counts) });
+      const payload = {
+        sampleName: ds.sampleName,
+        gateCount: ws.gates.length,
+        counts: Object.fromEntries(ev.counts.entries()),
+      };
+      emitOutput(
+        parsed,
+        payload,
+        Object.entries(payload.counts)
+          .map(([id, cnt]) => `${id}: ${cnt}`)
+          .join('\n'),
+      );
+      return EXIT_OK;
+    }
+
+    case 'apply-template': {
+      const templateArg = strFlag(flags, 'template');
+      if (positionals.length === 0 || !templateArg) {
+        throw new CliError(
+          'Usage: flowcyto apply-template <files...> --template <id-or-json> [--out <dir>]',
+          EXIT_USAGE,
+        );
+      }
+      let pack: GatingTemplatePack | undefined = BUILTIN_GATING_TEMPLATES.find(
+        (t) => t.id === templateArg,
+      );
+      if (!pack && fs.existsSync(path.resolve(templateArg))) {
+        const parsedPacks = parseCustomTemplatesPack(fs.readFileSync(path.resolve(templateArg), 'utf8'));
+        pack = parsedPacks[0];
+      }
+      if (!pack) {
+        throw new CliError(`Unknown template "${templateArg}"`, EXIT_USAGE);
+      }
+
+      const files = positionals.flatMap(listFcsFiles);
+      const outDir = strFlag(flags, 'out');
+      if (outDir) fs.mkdirSync(path.resolve(outDir), { recursive: true });
+
+      const batchResults = files.map((fp) => {
+        const ds = loadDatasetFile(fp);
+        const applied = applyGateTemplate(ds, pack!);
+        const stats = computePopulationStats(ds, applied.gates, {
+          evaluation: applied.evaluation,
+        });
+        if (outDir) {
+          const base = path.basename(fp, path.extname(fp));
+          fs.writeFileSync(
+            path.join(path.resolve(outDir), `${base}.stats.csv`),
+            exportStatsTable(stats, 'csv', ds.sampleName),
+            'utf8',
+          );
+        }
+        return {
+          file: fp,
+          sampleName: ds.sampleName,
+          appliedGates: applied.gates.length,
+          skippedSteps: applied.skippedSteps,
+          counts: Object.fromEntries(applied.evaluation.counts.entries()),
+        };
+      });
+
+      const payload = { templateId: pack.id, sampleCount: batchResults.length, samples: batchResults };
+      emitOutput(
+        parsed,
+        payload,
+        batchResults.map((b) => `${b.sampleName}: applied ${b.appliedGates} gates`).join('\n'),
+      );
+      return EXIT_OK;
+    }
+
+    case 'stats': {
+      if (positionals.length === 0) {
+        throw new CliError('Usage: flowcyto stats <files...> [--format table|csv|tsv|prism|json]', EXIT_USAGE);
+      }
+      const ws = loadWorkspaceOrNew(parsed.workspacePath);
+      const format = strFlag(flags, 'format') ?? (parsed.json ? 'json' : 'table');
+      const channels = strFlag(flags, 'channels')?.split(',').map((s) => s.trim()).filter(Boolean);
+      const files = positionals.flatMap(listFcsFiles);
+
+      const perSample = files.map((fp) => {
+        const ds = loadDatasetFile(fp);
+        const stats = computePopulationStats(ds, ws.gates, {
+          channels,
+          transforms: ws.transforms,
+        });
+        return { sampleName: ds.sampleName, stats };
+      });
+
+      if (format === 'csv' || format === 'tsv') {
+        const text = perSample
+          .map((s) => exportStatsTable(s.stats, format, s.sampleName))
+          .join('\n');
+        emitOutput(parsed, { format, samples: perSample }, text);
+        return EXIT_OK;
+      }
+      if (format === 'prism') {
+        const pzfx = exportPrismPzfx([{ groupName: 'Samples', samples: perSample }]);
+        emitOutput(parsed, { format: 'prism', pzfx, samples: perSample }, pzfx);
+        return EXIT_OK;
+      }
+      const table = perSample
+        .map((s) =>
+          [
+            `=== ${s.sampleName} ===`,
+            ...s.stats.map(
+              (st) =>
+                `${st.gateName.padEnd(28)} count=${String(st.count).padStart(7)}  %parent=${st.pctParent.toFixed(1).padStart(5)}%  %total=${st.pctTotal.toFixed(1).padStart(5)}%`,
+            ),
+          ].join('\n'),
+        )
+        .join('\n\n');
+      emitOutput(parsed, { format: 'json', samples: perSample }, table);
+      return EXIT_OK;
+    }
+
+    case 'dimred': {
+      if (positionals.length === 0) {
+        throw new CliError('Usage: flowcyto dimred <sample.fcs> --method pca|umap|flowsom|leiden', EXIT_USAGE);
+      }
+      const method = strFlag(flags, 'method') ?? 'pca';
+      const ds = loadDatasetFile(positionals[0]);
+      const channels = strFlag(flags, 'channels')?.split(',').map((s) => s.trim()).filter(Boolean);
+      const maxEvents = numFlag(flags, 'max-events', 1000)!;
+      const seed = numFlag(flags, 'seed', 42)!;
+
+      let result: unknown;
+      if (method === 'pca') {
+        const r = runPca(ds, { channels, maxEvents, seed });
+        result = {
+          method: 'pca',
+          channels: r.channels,
+          eventCount: r.sampleIndices.length,
+          explainedVarianceRatio: r.explainedVarianceRatio,
+        };
+      } else if (method === 'umap') {
+        const r = runUmap(ds, { channels, maxEvents, seed });
+        result = { method: 'umap', channels: r.channels, eventCount: r.sampleIndices.length };
+      } else if (method === 'flowsom') {
+        const r = runFlowSom(ds, {
+          channels,
+          maxEvents,
+          seed,
+          metaClusters: numFlag(flags, 'clusters', 8),
+        });
+        result = {
+          method: 'flowsom',
+          channels: r.channels,
+          eventCount: r.sampleIndices.length,
+          clusterCount: r.clusterCount,
+          clusterSizes: r.clusterSizes,
+        };
+      } else if (method === 'leiden') {
+        const r = runLeidenClustering(ds, { channels, maxEvents, seed });
+        result = {
+          method: 'leiden',
+          channels: r.channels,
+          eventCount: r.sampleIndices.length,
+          clusterCount: r.clusterCount,
+          clusterSizes: r.clusterSizes,
+        };
+      } else {
+        throw new CliError(`Unknown dimred method "${method}" (expected pca|umap|flowsom|leiden)`, EXIT_USAGE);
+      }
+
+      emitOutput(parsed, result, JSON.stringify(result, null, 2));
+      return EXIT_OK;
+    }
+
+    case 'plot': {
+      if (positionals.length === 0) {
+        throw new CliError('Usage: flowcyto plot <sample.fcs> --x <ch> [--y <ch>] [--format svg|png|pdf|ascii]', EXIT_USAGE);
+      }
+      const ds = loadDatasetFile(positionals[0]);
+      const ws = loadWorkspaceOrNew(parsed.workspacePath);
+      const xChannel = strFlag(flags, 'x') ?? ds.channels[0].name;
+      const yChannel = strFlag(flags, 'y');
+      const format = strFlag(flags, 'format') ?? 'svg';
+      const theme = (strFlag(flags, 'theme') ?? 'light') as 'light' | 'dark';
+      const plotType = strFlag(flags, 'plot-type') as 'density' | 'contour' | 'histogram' | undefined;
+      const outPath = strFlag(flags, 'out');
+
+      await maybeSync(parsed, 'plot:focus', { sampleName: ds.sampleName, xChannel, yChannel });
+
+      if (format === 'ascii') {
+        const ascii = renderAsciiPlot(ds, { xChannel, yChannel });
+        if (outPath) fs.writeFileSync(path.resolve(outPath), ascii, 'utf8');
+        emitOutput(parsed, { format: 'ascii', content: ascii }, ascii);
+        return EXIT_OK;
+      }
+      if (format === 'svg') {
+        const svg = exportPlotSvg(ds, {
+          xChannel,
+          yChannel,
+          theme,
+          plotType,
+          gates: ws.gates,
+        });
+        if (outPath) fs.writeFileSync(path.resolve(outPath), svg, 'utf8');
+        emitOutput(parsed, { format: 'svg', outputFile: outPath ?? null, byteLength: svg.length }, outPath ? `Wrote SVG to ${outPath}` : svg);
+        return EXIT_OK;
+      }
+      if (format === 'pdf') {
+        const pdf = exportPlotPdf(ds, {
+          xChannel,
+          yChannel,
+          theme,
+          plotType,
+          gates: ws.gates,
+        });
+        if (outPath) fs.writeFileSync(path.resolve(outPath), pdf);
+        emitOutput(
+          parsed,
+          { format: 'pdf', outputFile: outPath ?? null, byteLength: pdf.length },
+          `Generated PDF (${pdf.length} bytes)${outPath ? ` -> ${outPath}` : ''}`,
+        );
+        return EXIT_OK;
+      }
+      if (format === 'png') {
+        const png = exportPlotPng(ds, { xChannel, yChannel, theme });
+        if (outPath) fs.writeFileSync(path.resolve(outPath), png);
+        emitOutput(
+          parsed,
+          { format: 'png', outputFile: outPath ?? null, byteLength: png.length },
+          `Generated PNG (${png.length} bytes)${outPath ? ` -> ${outPath}` : ''}`,
+        );
+        return EXIT_OK;
+      }
+      throw new CliError(`Unsupported plot format "${format}" (expected svg|png|pdf|ascii)`, EXIT_USAGE);
+    }
+
+    case 'convert': {
+      const to = strFlag(flags, 'to');
+      if (positionals.length === 0 || !to) {
+        throw new CliError(
+          'Usage: flowcyto convert <input.fcs> --to fcs31|csv|anndata|r-script|wsp|gatingml|acs [--out <path>]',
+          EXIT_USAGE,
+        );
+      }
+      const ds = loadDatasetFile(positionals[0]);
+      const ws = loadWorkspaceOrNew(parsed.workspacePath);
+      const outPath = strFlag(flags, 'out');
+      const maxEvents = numFlag(flags, 'max-events');
+
+      if (to === 'fcs31') {
+        const bytes = writeFcs(ds, { version: 'FCS3.1' });
+        if (outPath) fs.writeFileSync(path.resolve(outPath), bytes);
+        emitOutput(parsed, { to, byteLength: bytes.length, outputFile: outPath ?? null }, `Wrote FCS 3.1 (${bytes.length} bytes)`);
+        return EXIT_OK;
+      }
+      if (to === 'csv') {
+        const csv = exportEventsCsv(ds, null, maxEvents);
+        if (outPath) fs.writeFileSync(path.resolve(outPath), csv, 'utf8');
+        emitOutput(parsed, { to, byteLength: csv.length, outputFile: outPath ?? null }, outPath ? `Wrote CSV to ${outPath}` : csv);
+        return EXIT_OK;
+      }
+      if (to === 'anndata') {
+        const bundle = exportPythonHandoff(ds, { maxEvents });
+        if (outPath) {
+          const dir = path.resolve(outPath);
+          fs.mkdirSync(dir, { recursive: true });
+          fs.writeFileSync(path.join(dir, 'events.csv'), bundle.eventsCsv, 'utf8');
+          fs.writeFileSync(path.join(dir, 'metadata.json'), bundle.metadataJson, 'utf8');
+          fs.writeFileSync(path.join(dir, 'export_anndata.py'), bundle.exportAnnDataScript, 'utf8');
+          fs.writeFileSync(path.join(dir, 'load_flowkit.py'), bundle.loadFlowKitScript, 'utf8');
+        }
+        emitOutput(parsed, { to, outputDir: outPath ?? null, files: ['events.csv', 'metadata.json', 'export_anndata.py', 'load_flowkit.py'] }, `Exported Python AnnData/FlowKit bundle${outPath ? ` to ${outPath}` : ''}`);
+        return EXIT_OK;
+      }
+      if (to === 'r-script') {
+        const script = exportRFlowCoreScript(ds);
+        if (outPath) fs.writeFileSync(path.resolve(outPath), script, 'utf8');
+        emitOutput(parsed, { to, outputFile: outPath ?? null, content: script }, outPath ? `Wrote R script to ${outPath}` : script);
+        return EXIT_OK;
+      }
+      if (to === 'wsp') {
+        const xml = writeWsp({
+          samples: [{ name: ds.sampleName, gates: ws.gates, spillover: ds.spillover, transforms: ws.transforms }],
+        });
+        if (outPath) fs.writeFileSync(path.resolve(outPath), xml, 'utf8');
+        emitOutput(parsed, { to, outputFile: outPath ?? null, byteLength: xml.length }, outPath ? `Wrote .wsp to ${outPath}` : xml);
+        return EXIT_OK;
+      }
+      if (to === 'gatingml') {
+        const xml = writeGatingMl(ws.gates, ws.transforms);
+        if (outPath) fs.writeFileSync(path.resolve(outPath), xml, 'utf8');
+        emitOutput(parsed, { to, outputFile: outPath ?? null, byteLength: xml.length }, outPath ? `Wrote Gating-ML to ${outPath}` : xml);
+        return EXIT_OK;
+      }
+      if (to === 'acs') {
+        const acsBytes = writeAcs({
+          [ds.sampleName]: writeFcs(ds, { version: 'FCS3.1' }),
+          'workspace.flowcyto.json': new TextEncoder().encode(serializeWorkspaceJson(ws)),
+        });
+        if (outPath) fs.writeFileSync(path.resolve(outPath), acsBytes);
+        emitOutput(parsed, { to, byteLength: acsBytes.length, outputFile: outPath ?? null }, `Wrote .acs (${acsBytes.length} bytes)`);
+        return EXIT_OK;
+      }
+      throw new CliError(`Unsupported --to format "${to}"`, EXIT_USAGE);
+    }
+
+    case 'migrate': {
+      if (positionals.length === 0) {
+        throw new CliError('Usage: flowcyto migrate <input.wsp|matrix.csv> [--out workspace.flowcyto.json]', EXIT_USAGE);
+      }
+      const inPath = path.resolve(positionals[0]);
+      if (!fs.existsSync(inPath)) {
+        throw new CliError(`Input file not found: ${positionals[0]}`, EXIT_ERROR);
+      }
+      const content = fs.readFileSync(inPath, 'utf8');
+      const report = migrateWorkspace({
+        fileName: path.basename(inPath),
+        content,
+        sourceType: strFlag(flags, 'type') as any,
+      });
+      const outPath = strFlag(flags, 'out');
+      if (outPath) {
+        fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
+        fs.writeFileSync(path.resolve(outPath), serializeWorkspaceJson(report.workspace), 'utf8');
+      }
+      emitOutput(
+        parsed,
+        {
+          sourceType: report.sourceType,
+          importedGates: report.importedGates,
+          importedMatrices: report.importedMatrices,
+          importedSamples: report.importedSamples,
+          outputFile: outPath ?? null,
+          warnings: report.warnings,
+        },
+        `Migrated ${report.sourceType}: ${report.importedGates} gates, ${report.importedMatrices} matrices${outPath ? ` -> ${outPath}` : ''}`,
+      );
+      return EXIT_OK;
+    }
+
+    case 'diff': {
+      if (positionals.length < 2) {
+        throw new CliError('Usage: flowcyto diff <a.fcs|a.flowcyto.json> <b.fcs|b.flowcyto.json>', EXIT_USAGE);
+      }
+      const [aPath, bPath] = positionals;
+      const isWs = aPath.endsWith('.json') && bPath.endsWith('.json');
+      if (isWs) {
+        const wsA = parseWorkspaceJson(fs.readFileSync(path.resolve(aPath), 'utf8'));
+        const wsB = parseWorkspaceJson(fs.readFileSync(path.resolve(bPath), 'utf8'));
+        const diff = diffWorkspaces(wsA, wsB);
+        emitOutput(
+          parsed,
+          diff,
+          diff.equal
+            ? 'Workspaces are semantically identical.'
+            : `Workspace diff: +${diff.addedGates.length} gates, -${diff.removedGates.length} gates, ~${diff.modifiedGates.length} modified`,
+        );
+        return EXIT_OK;
+      }
+      const dsA = loadDatasetFile(aPath);
+      const dsB = loadDatasetFile(bPath);
+      const diff = diffFcsHeaders(dsA, dsB);
+      emitOutput(
+        parsed,
+        diff,
+        diff.equal
+          ? 'FCS headers are structurally identical.'
+          : `FCS diff: eventCountDelta=${diff.eventCountDelta}, changedKeywords=${diff.changedKeywords.length}, spilloverChanged=${diff.spilloverChanged}`,
+      );
+      return EXIT_OK;
+    }
+
+    case 'mcp': {
+      const passthrough: string[] = [];
+      if (flags.http) passthrough.push('--http');
+      if (flags['no-ws']) passthrough.push('--no-ws');
+      if (strFlag(flags, 'port')) passthrough.push('--port', strFlag(flags, 'port')!);
+      if (strFlag(flags, 'ws-port')) passthrough.push('--ws-port', strFlag(flags, 'ws-port')!);
+      if (strFlag(flags, 'token')) passthrough.push('--token', strFlag(flags, 'token')!);
+      if (strFlag(flags, 'workspace-root')) {
+        passthrough.push('--workspace-root', strFlag(flags, 'workspace-root')!);
+      }
+      await runMcpCli(passthrough);
+      return EXIT_OK;
+    }
+
+    case 'git-init': {
+      const res = runGitInit(positionals[0] ?? process.cwd());
+      emitOutput(
+        parsed,
+        res,
+        `Configured FlowCyto Git diff drivers in ${res.dir} (.gitattributes${res.gitConfigUpdated ? ' + .git/config' : ''})`,
+      );
+      return EXIT_OK;
+    }
+
+    case 'init-agent': {
+      const res = runInitAgent(positionals[0] ?? process.cwd());
+      emitOutput(
+        parsed,
+        res,
+        `Generated ${res.skillPath} and ${res.agentsPath}`,
+      );
+      return EXIT_OK;
+    }
+
+    case 'install-agent': {
+      const targetArg = strFlag(flags, 'target') ?? 'all';
+      const targets: AgentTarget[] =
+        targetArg === 'all'
+          ? [...ALL_AGENT_TARGETS]
+          : targetArg
+              .split(',')
+              .map((t) => t.trim())
+              .map((t) => {
+                if (!ALL_AGENT_TARGETS.includes(t as AgentTarget)) {
+                  throw new CliError(
+                    `Unknown --target "${t}". Valid: ${ALL_AGENT_TARGETS.join(', ')}, all`,
+                    EXIT_USAGE,
+                  );
+                }
+                return t as AgentTarget;
+              });
+      const results = installAgentConfigs({
+        targets,
+        dryRun: Boolean(flags['dry-run']),
+        configDir: strFlag(flags, 'config-dir'),
+      });
+      emitOutput(
+        parsed,
+        { dryRun: Boolean(flags['dry-run']), results },
+        results
+          .map(
+            (r) =>
+              `[${r.action}] ${r.target}: ${r.configPath}${r.backupPath ? ` (backup: ${r.backupPath})` : ''}`,
+          )
+          .join('\n'),
+      );
+      return EXIT_OK;
+    }
+
+    default:
+      throw new CliError(`Unknown command "${command}". Run "flowcyto --help" for usage.`, EXIT_USAGE);
+  }
+}

@@ -1,0 +1,412 @@
+import { generatePbmcStarterBundle } from '@flowcyto/cyto-data';
+import { test as base, expect, type Locator, type Page } from '@playwright/test';
+
+const test = base.extend({
+  page: async ({ page, baseURL }, use) => {
+    const errors: string[] = [];
+    page.context().on('page', (window) => window.on('pageerror', (error) => errors.push(error.message)));
+    page.on('pageerror', (error) => errors.push(error.message));
+    page.on('console', (message) => {
+      if (message.type() === 'error') errors.push(message.text());
+    });
+    // The desktop bridge is optional. Never connect to a developer's live session.
+    await page.context().routeWebSocket('ws://127.0.0.1:47831/**', (socket) => socket.close());
+    await page.context().route(/^https?:\/\//, (route) => {
+      const url = route.request().url();
+      if (new URL(url).origin === baseURL) return route.continue();
+      errors.push('External request ' + url);
+      return route.abort();
+    });
+    await page.goto('/');
+    await expect(page.getByTestId('gate-count')).toHaveText('1,063');
+    await use(page);
+    expect(errors).toEqual([]);
+  },
+});
+
+async function choose(page: Page, fixture: string) {
+  const switcher = page.getByTestId('fixture-switcher');
+  await switcher.selectOption(fixture);
+  await expect(switcher).toHaveValue(fixture);
+  await expect(page.getByLabel('Computing', { exact: true })).toBeHidden();
+}
+
+async function expectPainted(plots: Locator, count: number) {
+  await expect(plots).toHaveCount(count);
+  // Inspect the raster itself. Empty canvases with SVG axes still look "visible" to Playwright.
+  await expect
+    .poll(() =>
+      plots.evaluateAll((canvases: HTMLCanvasElement[]) =>
+        canvases.every((canvas) => {
+          const { width, height } = canvas;
+          const pixels = canvas.getContext('2d')!.getImageData(0, 0, width, height).data;
+          const colors = new Set<number>();
+          let painted = 0;
+          for (let i = 0; i < pixels.length; i += 4) {
+            if (!pixels[i + 3]) continue;
+            painted++;
+            colors.add((pixels[i] << 16) | (pixels[i + 1] << 8) | pixels[i + 2]);
+          }
+          return width >= 256 && height >= 256 && painted > 500 && colors.size >= 8;
+        }),
+      ),
+    )
+    .toBe(true);
+}
+
+for (const [width, height] of [
+  [1280, 800],
+  [1920, 1080],
+]) {
+  test.describe(`PBMC canvas at ${width} × ${height}`, () => {
+    test.use({ viewport: { width, height } });
+    test('renders five density plots with reachable controls and no horizontal overflow', async ({
+      page,
+    }) => {
+      const id = (key: string) => page.getByTestId(key);
+      await expect(id('fixture-switcher')).toHaveValue('pbmc');
+      await expect(id('fixture-switcher').locator('option:checked')).toHaveText(/10-Color PBMC/);
+      await expect(id('sample-0')).toContainText('12,000');
+      await expect(id('plot-type')).toHaveValue('density');
+      await expectPainted(page.locator('main canvas'), 5);
+      const overflow = await page
+        .locator('html, body, .app, header, aside, main, footer, .workspace, .plots, .ribbon')
+        .evaluateAll((nodes) =>
+          nodes.filter((el) => el.scrollWidth > el.clientWidth + 1).map((el) => el.outerHTML.split('>')[0]),
+        );
+      expect(overflow).toEqual([]);
+      for (const key of [
+        'fixture-switcher',
+        'tab-highdim',
+        'theme-toggle',
+        'ai-propose-gates',
+        'grid-toggle',
+        'tool-quadrant',
+        'exclude-qc',
+        'repl-toggle',
+      ]) {
+        await expect(id(key)).toBeInViewport({ ratio: 1 });
+        await id(key).click({ trial: true });
+      }
+      await id('grid-toggle').click();
+      await expect(id('mini-plot')).toHaveCount(6);
+      await id('grid-toggle').click();
+      await expect(id('mini-plot')).toHaveCount(4);
+    });
+  });
+}
+
+test('updates CD4 Memory during a quadrant drag and restores it with Undo', async ({ page }) => {
+  const count = page.getByTestId('gate-count');
+  const before = await count.innerText();
+  const handle = page.getByTestId('primary-plot').getByTestId('gate-handle');
+  await handle.hover();
+  const rect = (await handle.boundingBox())!;
+  await page.mouse.down();
+  await page.mouse.move(rect.x + 110, rect.y - 145, { steps: 12 });
+  await expect(count).not.toHaveText(before);
+  await page.mouse.up();
+  await page.getByRole('button', { name: 'Undo' }).click();
+  await expect(count).toHaveText(before);
+  await expect(page.getByRole('button', { name: 'Redo' })).toBeEnabled();
+});
+
+test('reviews AI proposals and excludes the six flagged PeacoQC bins', async ({ page }) => {
+  await page.getByTestId('ai-propose-gates').click();
+  const modal = page.getByTestId('proposal-modal');
+  await expect(modal).toContainText('CCR7 FMO');
+  await expect(modal.getByTestId('accept-proposals')).toHaveText('Apply 14 proposals');
+  await page.keyboard.press('Escape');
+  await expect(modal).toBeHidden();
+  await expect(page.locator('.bars .flagged')).toHaveCount(6);
+  const all = page.getByRole('button', { name: /All Events.*\d/ });
+  await page.getByTestId('exclude-qc').check();
+  await expect(all).toContainText('11,100');
+  await page.getByTestId('exclude-qc').uncheck();
+  await expect(all).toContainText('12,000');
+});
+
+test('recomputes Aurora signatures with both solvers and toggles autofluorescence', async ({ page }) => {
+  await choose(page, 'spectral');
+  await page.getByTestId('tab-compensation').click();
+  await expect(page.locator('.matrix tbody tr')).toHaveCount(16);
+  const af = page.getByTestId('af-toggle');
+  const column = page.getByRole('columnheader', { name: 'AF', exact: true });
+  await expect(column).toBeVisible();
+  // The worker commits the controlled checkbox and matrix together after recomputation.
+  await af.click();
+  await expect(af).not.toBeChecked();
+  await expect(column).toHaveCount(0);
+  for (const method of ['nnls', 'ols']) {
+    await page.getByTestId('solver-' + method).click();
+    await expect(page.getByTestId('repl-drawer')).toContainText(method.toUpperCase() + ' unmixed');
+  }
+  await af.click();
+  await expect(af).toBeChecked();
+  await expect(column).toBeVisible();
+});
+
+test('switches to Helios, cell cycle and proliferation, then multiplex beads', async ({ page }) => {
+  await choose(page, 'cytof');
+  await expect(page.getByTestId('transform-select')).toHaveValue('arcsinh');
+  await expect(page.getByTestId('repl-drawer')).toContainText('Arcsinh · cofactor 5');
+  await choose(page, 'cycle');
+  await page.getByTestId('tab-stats').click();
+  await expect(page.getByTestId('stats-table')).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Cell-Cycle DNA Fit' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'CFSE Proliferation Generations' })).toBeVisible();
+  await choose(page, 'beads');
+  await expect(page.getByRole('heading', { name: 'Multiplex Cytokine Bead Assay' })).toBeVisible();
+  await expect(page.getByRole('table').filter({ hasText: 'Analyte' }).locator('tbody tr')).toHaveCount(6);
+});
+
+test('computes UMAP and FlowSOM with linked cluster and marker selection', async ({ page }) => {
+  await page.getByTestId('tab-highdim').click();
+  await page.getByRole('button', { name: 'UMAP' }).click();
+  await page.getByTestId('run-dimred').click();
+  await expect(page.getByRole('heading', { name: /UMAP 1 × 2 · 1,063 events/ })).toBeVisible({
+    timeout: 15000,
+  });
+  await expect(page.getByRole('heading', { name: /FlowSOM · Cluster × marker/ })).toBeVisible();
+  await expectPainted(page.locator('main canvas'), 1);
+  await page.locator('.heatmap tbody tr').nth(1).getByRole('button').first().click();
+  await expect(page.getByLabel('Color by')).not.toHaveValue('');
+  await expect(page.getByText(/Cluster 2 · .* sampled events/)).toBeVisible();
+  await expect(page.getByTestId('promote-cluster')).toBeEnabled();
+});
+
+test('runs Bio/Cyto commands and opens the migration wizard via Cmd+K', async ({ page }) => {
+  await page.getByTestId('repl-toggle').click();
+  const input = page.getByTestId('repl-input');
+  for (const [cmd, result] of [
+    ['qc', 'goodEvents 11100'],
+    ['stats', 'stats (15)'],
+  ]) {
+    await input.fill(cmd);
+    await input.press('Enter');
+    await expect(page.locator('.answer strong')).toHaveText(cmd);
+    await expect(page.locator('.answer')).toContainText(result);
+  }
+  await page.getByTestId('repl-toggle').click();
+  await page.keyboard.press('Meta+k');
+  const search = page.getByTestId('command-palette').getByRole('searchbox');
+  await search.fill('Migrate');
+  await search.press('Enter');
+  await expect(page.getByTestId('migration-modal')).toBeVisible();
+  await expect(page.getByTestId('file-input')).toHaveAttribute('accept', /\.wsp/);
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('migration-modal')).toBeHidden();
+});
+
+test('switches themes and exports the four-panel Light Print layout', async ({ page }) => {
+  const app = page.locator('.app');
+  await expect(app).toHaveAttribute('data-theme', 'light');
+  await expect(page.getByTestId('ai-propose-gates')).toHaveText('Auto-Gate');
+  await page.getByTestId('theme-toggle').click();
+  await expect(app).toHaveAttribute('data-theme', 'dark');
+  await page.getByTestId('theme-toggle').click();
+  await expect(app).toHaveAttribute('data-theme', 'light');
+  await page.getByTestId('tab-layout').click();
+  await expect(page.getByRole('main').getByRole('img')).toHaveCount(4);
+  await page.getByLabel(/Overlay other sample/).check();
+  for (const format of ['svg', 'pdf']) {
+    const download = page.waitForEvent('download');
+    await page.getByTestId('export-' + format).click();
+    const file = await download;
+    expect(file.suggestedFilename()).toBe('figure.' + format);
+    expect(await file.failure()).toBeNull();
+  }
+  await page.getByTestId('theme-toggle').click();
+  await expect(app).toHaveAttribute('data-theme', 'dark');
+  await page.getByTestId('tab-canvas').click();
+  await expect(page.getByTestId('primary-plot')).toBeVisible();
+});
+
+async function pop(page: Page, target: string, double = false) {
+  const trigger = page.getByTestId(target);
+  const [child] = await Promise.all([
+    page.waitForEvent('popup'),
+    double ? trigger.dblclick() : trigger.click(),
+  ]);
+  await expect(
+    child.getByTestId(target === 'popout-strategy' ? 'popout-strategy-window' : 'popout-graph-window'),
+  ).toBeVisible();
+  return child;
+}
+
+test('synchronizes live quadrant edits, undo, axes, QC and theme in both directions', async ({ page }) => {
+  const count = page.getByTestId('gate-count');
+  const plot = await pop(page, 'popout-primary');
+  await expect(plot).toHaveURL(/view=popout&mode=plot&sample=0.*gate=ai_cd4_cm/);
+  await expect(plot.getByTestId('gate-count')).toHaveText('1,063');
+  await expectPainted(plot.locator('canvas'), 1);
+  await plot.setViewportSize({ width: 520, height: 440 });
+  await expect(plot.getByTestId('primary-plot')).toBeInViewport({ ratio: 1 });
+  for (const key of ['transform-select', 'lut-select', 'plot-type']) {
+    expect(await plot.getByTestId(key).evaluate((el) => el.clientWidth)).toBeGreaterThan(60);
+  }
+  await plot.setViewportSize({ width: 840, height: 700 });
+  const handle = plot.getByTestId('gate-handle');
+  await handle.hover();
+  const rect = (await handle.boundingBox())!;
+  await plot.mouse.down();
+  await plot.mouse.move(rect.x + 112, rect.y - 110, { steps: 8 });
+  await expect(count).not.toHaveText('1,063');
+  await expect
+    .poll(async () => (await plot.getByTestId('gate-count').innerText()) === (await count.innerText()))
+    .toBe(true);
+  await plot.mouse.up();
+  await plot.getByRole('button', { name: 'Undo' }).click();
+  await expect(count).toHaveText('1,063');
+  const mainHandle = page.getByTestId('gate-handle');
+  await mainHandle.hover();
+  const mainRect = (await mainHandle.boundingBox())!;
+  await page.mouse.down();
+  await page.mouse.move(mainRect.x - 120, mainRect.y - 135, { steps: 8 });
+  await expect(plot.getByTestId('gate-count')).not.toHaveText('1,063');
+  await page.mouse.up();
+  await page.getByRole('button', { name: 'Undo' }).click();
+  await expect(plot.getByTestId('gate-count')).toHaveText('1,063');
+  await page.getByTestId('theme-toggle').click();
+  await expect(plot.locator('.app')).toHaveAttribute('data-theme', 'dark');
+  await plot.getByTestId('exclude-qc').check();
+  await expect(page.getByTestId('exclude-qc')).toBeChecked();
+  await page.getByTestId('plot-type').selectOption('contour');
+  await expect(plot.getByTestId('plot-type')).toHaveValue('contour');
+  await plot.getByTestId('comp-toggle').click();
+  await expect(page.getByTestId('comp-toggle')).not.toBeChecked();
+  await expect(page.getByTestId('repl-drawer')).toContainText('Raw events');
+  await page.getByTestId('comp-toggle').click();
+  await expect(plot.getByTestId('comp-toggle')).toBeChecked();
+  await choose(page, 'cytof');
+  await expect(plot.getByTestId('transform-select')).toHaveValue('arcsinh');
+});
+
+test('opens the full gating strategy, focuses a panel and cascades a child graph', async ({ page }) => {
+  await page.getByTestId('theme-toggle').click();
+  await page.getByTestId('exclude-qc').check();
+  const strategy = await pop(page, 'popout-strategy');
+  await expect(strategy.locator('.app')).toHaveAttribute('data-theme', 'dark');
+  await expect(strategy.getByTestId('exclude-qc')).toBeChecked();
+  await expect(strategy.getByTestId('mini-plot')).toHaveCount(14);
+  const cells = strategy.getByRole('button', { name: 'Focus Cells', exact: true });
+  await cells.click();
+  await expect(cells).toHaveAttribute('aria-pressed', 'true');
+  const graph = await pop(strategy, 'popout-mini-0');
+  await expect(graph.getByLabel('Population', { exact: true })).toHaveValue('ai_cells');
+  const child = await pop(graph, 'popout-child');
+  await expect(child.getByLabel('Population', { exact: true })).toHaveValue('ai_singlets');
+  await child.getByTestId('theme-toggle').click();
+  for (const w of [graph, strategy, page])
+    await expect(w.locator('.app')).toHaveAttribute('data-theme', 'light');
+});
+
+test('hydrates custom gates and propagates deletes and Auto-Gate from a tree pop-out', async ({ page }) => {
+  const sample = await pop(page, 'sample-1', true);
+  await expect(sample.getByLabel('Sample', { exact: true })).toHaveValue('1');
+  await expect(sample.getByTestId('gate-count')).toHaveText('12,000');
+  await sample.close();
+  await page.getByTestId('sample-0').click();
+  await page.getByTestId('tool-rectangle').click();
+  const area = (await page.locator('.primaryPlot .gateOverlay').boundingBox())!;
+  await page.mouse.move(area.x + 5, area.y + 30);
+  await page.mouse.down();
+  await page.mouse.move(area.x + area.width * 0.4, area.y + area.height * 0.4);
+  await page.mouse.up();
+  const custom = page.locator('.population.active');
+  await expect(custom).toContainText('Rectangle');
+  const hook = (await custom.getAttribute('data-testid'))!;
+  const graph = await pop(page, hook, true);
+  await expect(graph.getByTestId('gate-handle')).toHaveCount(4);
+  await expect(graph.getByTestId('gate-count')).toHaveText(await page.getByTestId('gate-count').innerText());
+  await graph.getByTestId('delete-gate').click();
+  await expect(page.getByTestId(hook)).toHaveCount(0);
+  await expect(page.getByTestId('gate-count')).toHaveText('1,063');
+  await graph.getByTestId('delete-gate').click();
+  await expect(page.getByTestId('gate-ai_cd4_cm')).toHaveCount(0);
+  await graph.getByTestId('ai-propose-gates').click();
+  await graph.getByTestId('accept-proposals').click();
+  await expect(page.getByTestId('gate-ai_cd4_cm')).toBeVisible();
+});
+
+test('shares an imported FCS dataset with a mini graph without storing event columns', async ({ page }) => {
+  const bytes = Object.values(generatePbmcStarterBundle().files)[0];
+  await page.getByTestId('import-migrate').click();
+  await page.getByTestId('file-input').setInputFiles({
+    name: 'sample.fcs',
+    mimeType: 'application/octet-stream',
+    buffer: Buffer.from(bytes),
+  });
+  await expect(page.getByTestId('fixture-switcher')).toHaveValue('local');
+  const graph = await pop(page, 'popout-mini-0');
+  await expect(graph.getByTestId('gate-count')).toHaveText('12,000');
+  await expect(graph.getByLabel('Population', { exact: true }).locator('option')).toHaveCount(1);
+  await expect(graph.locator('canvas')).toHaveAttribute(
+    'aria-label',
+    (await page.getByTestId('mini-plot').first().locator('canvas').getAttribute('aria-label'))!,
+  );
+  await graph.getByTestId('exclude-qc').check();
+  await expect(page.getByTestId('gate-count')).toHaveText('11,100');
+  expect(await graph.evaluate(() => localStorage.getItem('flowcyto:live-state-snapshot'))).not.toContain(
+    '"columns"',
+  );
+});
+
+test('uses Tauri commands, ignores duplicate events and never echoes received edits', async ({ page }) => {
+  await page.addInitScript(() => {
+    const calls: Array<{ command: string; args: Record<string, unknown> }> = [];
+    Object.assign(window, {
+      calls,
+      __TAURI__: {
+        core: {
+          invoke: async (command: string, args: Record<string, unknown>) => {
+            calls.push({ command, args });
+          },
+        },
+        event: {
+          listen: async (event: string, fn: (detail: unknown) => void) => {
+            window.addEventListener(event, (e) => fn((e as CustomEvent).detail));
+          },
+        },
+      },
+    });
+  });
+  await page.reload();
+  await expect(page.getByTestId('gate-count')).toHaveText('1,063');
+  await page.getByTestId('popout-primary').click();
+  await page.getByTestId('popout-strategy').click();
+  const calls = await page.evaluate(() => {
+    const { calls } = window as unknown as {
+      calls: Array<{ command: string; args: { payload: Record<string, unknown> } }>;
+    };
+    const initial = calls.find((c) => c.command === 'sync_window_state')!.args.payload;
+    const emit = (rev: number, theme: string) =>
+      window.dispatchEvent(
+        new CustomEvent('flowcyto:window-sync', {
+          detail: { payload: { ...initial, senderId: 'other-window', rev, theme } },
+        }),
+      );
+    emit(5, 'dark');
+    emit(5, 'light');
+    emit(4, 'light');
+    return calls.filter((c) => c.command === 'open_plot_window').map((c) => c.args);
+  });
+  expect(calls).toEqual([
+    expect.objectContaining({
+      label: expect.stringMatching(/^plot-[a-zA-Z0-9_-]{1,59}$/),
+      query: expect.stringContaining('view=popout&mode=plot&sample=0'),
+      width: 840,
+      height: 700,
+    }),
+    expect.objectContaining({ query: expect.stringContaining('view=popout&mode=strategy&sample=0') }),
+  ]);
+  await expect(page.locator('.app')).toHaveAttribute('data-theme', 'dark');
+  await page.getByTestId('theme-toggle').click();
+  const revisions = await page.evaluate(() => {
+    const { calls } = window as unknown as {
+      calls: Array<{ command: string; args: { payload: { rev: number } } }>;
+    };
+    return calls.filter((c) => c.command === 'sync_window_state').map((c) => c.args.payload.rev);
+  });
+  expect(revisions).toEqual([1, 6]);
+});

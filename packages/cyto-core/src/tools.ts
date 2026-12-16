@@ -1,0 +1,838 @@
+import { BUILTIN_GATING_TEMPLATES } from '@flowcyto/cyto-data';
+import { z } from 'zod';
+import {
+  analyzeCellCycle,
+  analyzeMultiplexBeads,
+  analyzeProliferation,
+} from './assays.js';
+import { writeAcs } from './codecs/acs.js';
+import {
+  exportEventsCsv,
+  exportPlotPdf,
+  exportPlotSvg,
+  exportPrismPzfx,
+  exportPythonHandoff,
+  exportRFlowCoreScript,
+  exportStatsTable,
+  renderAsciiPlot,
+} from './codecs/export.js';
+import { writeFcs } from './codecs/fcs.js';
+import { writeGatingMl } from './codecs/gatingml.js';
+import { migrateWorkspace } from './codecs/matrices.js';
+import {
+  diffFcsHeaders,
+  diffWorkspaces,
+  GateNodeSchema,
+  TransformSpecSchema,
+} from './codecs/workspace.js';
+import { writeWsp } from './codecs/wsp.js';
+import {
+  applyCompensation,
+  buildCompensationMatrix,
+  computeSpilloverFromControls,
+  extractSpectralSignatures,
+  unmixSpectral,
+} from './compensation.js';
+import {
+  runFlowSom,
+  runLeidenClustering,
+  runPca,
+  runUmap,
+} from './dimred.js';
+import {
+  applyGateTemplate,
+  checkFmoBoundary,
+  evaluateGateDag,
+  proposeGatingStrategy,
+} from './gating.js';
+import { runTimeSeriesQc } from './qc.js';
+import { computePopulationStats } from './stats.js';
+import type {
+  CompensationMatrix,
+  FcsDataset,
+  FlowCytoWorkspace,
+  GateNode,
+  SpectralUnmixingModel,
+} from './types.js';
+
+export type CytoToolName =
+  | 'inspect'
+  | 'qc'
+  | 'compensate'
+  | 'unmix'
+  | 'gate'
+  | 'propose_gates'
+  | 'apply_template'
+  | 'stats'
+  | 'dimred'
+  | 'cell_cycle'
+  | 'proliferation'
+  | 'bead_assay'
+  | 'plot'
+  | 'convert'
+  | 'migrate'
+  | 'diff';
+
+export interface CytoToolContext {
+  /** Active datasets keyed by sample name or sample id */
+  datasets: Map<string, FcsDataset>;
+  /** Currently selected primary dataset key */
+  activeSampleId?: string;
+  /** Mutable workspace state */
+  workspace: FlowCytoWorkspace;
+  /** Optional raw file contents for migrate/diff operations */
+  textFiles?: Map<string, string>;
+}
+
+export interface CytoToolDefinition<TInput = unknown, TOutput = unknown> {
+  name: CytoToolName;
+  description: string;
+  inputSchema: z.ZodType<TInput>;
+  execute: (input: TInput, ctx: CytoToolContext) => TOutput;
+}
+
+function getDataset(ctx: CytoToolContext, sampleId?: string): FcsDataset {
+  const key = sampleId ?? ctx.activeSampleId ?? ctx.datasets.keys().next().value;
+  if (!key) throw new Error('No dataset loaded in FlowCyto context');
+  const ds = ctx.datasets.get(key);
+  if (!ds) {
+    // Try matching by sampleName
+    for (const candidate of ctx.datasets.values()) {
+      if (candidate.sampleName === key) return candidate;
+    }
+    throw new Error(`Dataset "${key}" not found`);
+  }
+  return ds;
+}
+
+function recordProvenance(
+  ctx: CytoToolContext,
+  tool: CytoToolName,
+  summary: string,
+  params?: Record<string, unknown>,
+) {
+  const now = new Date().toISOString();
+  ctx.workspace.updatedAt = now;
+  ctx.workspace.provenance.push({
+    timestamp: now,
+    tool,
+    actor: 'ai',
+    summary,
+    params,
+  });
+}
+
+export const TOOL_SCHEMAS = {
+  inspect: z.object({
+    sampleId: z.string().optional(),
+    includeKeywords: z.boolean().optional(),
+    asciiPlot: z
+      .object({ xChannel: z.string(), yChannel: z.string().optional() })
+      .optional(),
+  }),
+  qc: z.object({
+    sampleId: z.string().optional(),
+    minGoodFraction: z.number().min(0).max(1).optional(),
+    flowRateZThreshold: z.number().positive().optional(),
+    signalDriftZThreshold: z.number().positive().optional(),
+    numBins: z.number().int().min(5).max(200).optional(),
+    checkMargins: z.boolean().optional(),
+  }),
+  compensate: z.object({
+    sampleId: z.string().optional(),
+    unstainedId: z.string().optional(),
+    singleStainMap: z.record(z.string(), z.string()).optional(),
+    useEmbeddedSpillover: z.boolean().optional(),
+    outputSampleId: z.string().optional(),
+  }),
+  unmix: z.object({
+    sampleId: z.string().optional(),
+    unstainedId: z.string().optional(),
+    singleStainMap: z.record(z.string(), z.string()),
+    detectors: z.array(z.string()).optional(),
+    method: z.enum(['ols', 'nnls']).optional(),
+    includeAutofluorescence: z.boolean().optional(),
+    outputSampleId: z.string().optional(),
+  }),
+  gate: z.object({
+    sampleId: z.string().optional(),
+    action: z.enum(['add', 'update', 'remove', 'evaluate', 'check_fmo']),
+    gate: GateNodeSchema.optional(),
+    gateId: z.string().optional(),
+    fmoSampleId: z.string().optional(),
+    maxFmoLeakagePct: z.number().positive().optional(),
+  }),
+  propose_gates: z.object({
+    sampleId: z.string().optional(),
+    applyToWorkspace: z.boolean().optional(),
+  }),
+  apply_template: z.object({
+    sampleId: z.string().optional(),
+    templateId: z.string().min(1),
+    applyToWorkspace: z.boolean().optional(),
+  }),
+  stats: z.object({
+    sampleId: z.string().optional(),
+    channels: z.array(z.string()).optional(),
+    format: z.enum(['json', 'csv', 'tsv', 'prism']).optional(),
+  }),
+  dimred: z.object({
+    sampleId: z.string().optional(),
+    method: z.enum(['pca', 'umap', 'flowsom', 'leiden']),
+    channels: z.array(z.string()).optional(),
+    maxEvents: z.number().int().min(20).max(20000).optional(),
+    gateId: z.string().optional(),
+    seed: z.number().int().optional(),
+    metaClusters: z.number().int().min(2).max(50).optional(),
+  }),
+  cell_cycle: z.object({
+    sampleId: z.string().optional(),
+    dnaChannel: z.string().optional(),
+    gateId: z.string().optional(),
+  }),
+  proliferation: z.object({
+    sampleId: z.string().optional(),
+    dyeChannel: z.string().optional(),
+    maxGenerations: z.number().int().min(2).max(12).optional(),
+    undividedPeak: z.number().positive().optional(),
+    gateId: z.string().optional(),
+  }),
+  bead_assay: z.object({
+    sampleId: z.string().optional(),
+    apcChannel: z.string().optional(),
+    peChannel: z.string().optional(),
+    analyteCount: z.number().int().min(2).max(30).optional(),
+    analyteNames: z.array(z.string()).optional(),
+  }),
+  plot: z.object({
+    sampleId: z.string().optional(),
+    xChannel: z.string().min(1),
+    yChannel: z.string().optional(),
+    format: z.enum(['svg', 'pdf', 'ascii']).optional(),
+    plotType: z.enum(['density', 'contour', 'histogram']).optional(),
+    theme: z.enum(['light', 'dark']).optional(),
+    colormap: z.enum(['viridis', 'turbo', 'plasma', 'magma', 'jet']).optional(),
+    xTransform: TransformSpecSchema.optional(),
+    yTransform: TransformSpecSchema.optional(),
+    gateId: z.string().optional(),
+  }),
+  convert: z.object({
+    sampleId: z.string().optional(),
+    to: z.enum(['fcs31', 'csv', 'anndata', 'r-script', 'wsp', 'gatingml', 'acs']),
+    maxEvents: z.number().int().positive().optional(),
+  }),
+  migrate: z.object({
+    sourceType: z.enum(['wsp', 'gatingml', 'matrix', 'cytobank', 'omiq', 'fcs-express']).optional(),
+    fileName: z.string().optional(),
+    content: z.string().min(1),
+    applyToWorkspace: z.boolean().optional(),
+  }),
+  diff: z.object({
+    kind: z.enum(['fcs', 'workspace']),
+    leftId: z.string().min(1),
+    rightId: z.string().min(1),
+    leftWorkspace: z.unknown().optional(),
+    rightWorkspace: z.unknown().optional(),
+  }),
+} as const;
+
+export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
+  inspect: {
+    name: 'inspect',
+    description:
+      'Inspect an FCS dataset: version, modality, event count, channel list, embedded spillover matrix, keywords, and optional ASCII plot.',
+    inputSchema: TOOL_SCHEMAS.inspect,
+    execute(input, ctx) {
+      const ds = getDataset(ctx, input.sampleId);
+      const ascii = input.asciiPlot
+        ? renderAsciiPlot(ds, {
+            xChannel: input.asciiPlot.xChannel,
+            yChannel: input.asciiPlot.yChannel,
+          })
+        : undefined;
+      return {
+        sampleName: ds.sampleName,
+        version: ds.version,
+        modality: ds.modality,
+        eventCount: ds.eventCount,
+        channelCount: ds.channels.length,
+        dataType: ds.dataType,
+        byteOrder: ds.byteOrder,
+        timestep: ds.timestep,
+        hasSpillover: Boolean(ds.spillover),
+        spilloverChannels: ds.spillover?.channels ?? [],
+        channels: ds.channels.map((c) => ({
+          index: c.index,
+          name: c.name,
+          stain: c.stain,
+          range: c.range,
+          voltage: c.voltage,
+        })),
+        keywords: input.includeKeywords ? ds.keywords : undefined,
+        asciiPlot: ascii,
+      };
+    },
+  },
+
+  qc: {
+    name: 'qc',
+    description:
+      'Run PeacoQC/FlowAI-style time-series quality control (flow-rate stability, per-channel signal drift, and margin event detection).',
+    inputSchema: TOOL_SCHEMAS.qc,
+    execute(input, ctx) {
+      const ds = getDataset(ctx, input.sampleId);
+      const result = runTimeSeriesQc(ds, {
+        minGoodFraction: input.minGoodFraction,
+        flowRateZThreshold: input.flowRateZThreshold,
+        signalDriftZThreshold: input.signalDriftZThreshold,
+        numBins: input.numBins,
+        checkMargins: input.checkMargins,
+      });
+      recordProvenance(
+        ctx,
+        'qc',
+        `QC on ${ds.sampleName}: ${(result.goodEventFraction * 100).toFixed(1)}% good events (${result.passed ? 'PASS' : 'FAIL'})`,
+      );
+      return {
+        sampleName: result.sampleName,
+        totalEvents: result.totalEvents,
+        goodEvents: result.goodEvents,
+        goodEventFraction: Number(result.goodEventFraction.toFixed(4)),
+        marginEvents: result.marginEvents,
+        flaggedBinCount: result.flaggedBinCount,
+        totalBins: result.totalBins,
+        passed: result.passed,
+        minGoodFraction: result.minGoodFraction,
+        anomalousIntervals: result.anomalousIntervals,
+        flaggedChannels: result.flaggedChannels,
+      };
+    },
+  },
+
+  compensate: {
+    name: 'compensate',
+    description:
+      'Compute a spillover matrix from single-stain controls (or apply embedded $SPILLOVER) and compensate the sample.',
+    inputSchema: TOOL_SCHEMAS.compensate,
+    execute(input, ctx) {
+      const ds = getDataset(ctx, input.sampleId);
+      let comp: CompensationMatrix;
+      if (input.singleStainMap && Object.keys(input.singleStainMap).length > 0) {
+        const singleStains: Record<string, FcsDataset> = {};
+        for (const [ch, refId] of Object.entries(input.singleStainMap)) {
+          singleStains[ch] = getDataset(ctx, refId as string);
+        }
+        const unstained = input.unstainedId ? getDataset(ctx, input.unstainedId) : undefined;
+        comp = computeSpilloverFromControls({ unstained, singleStains });
+      } else if (ds.spillover) {
+        comp = buildCompensationMatrix(ds.spillover, `comp_${ds.sampleName}`, `${ds.sampleName} Embedded Matrix`);
+      } else {
+        throw new Error('No single-stain controls provided and no embedded $SPILLOVER found');
+      }
+
+      const compensated = applyCompensation(ds, comp);
+      const outId = input.outputSampleId ?? `${ds.sampleName}_comp`;
+      ctx.datasets.set(outId, compensated);
+      ctx.workspace.compensationMatrices = [
+        ...ctx.workspace.compensationMatrices.filter((m) => m.id !== comp.id),
+        comp,
+      ];
+      recordProvenance(ctx, 'compensate', `Compensated ${ds.sampleName} -> ${outId} (${comp.channels.length} channels)`);
+      return {
+        outputSampleId: outId,
+        channels: comp.channels,
+        conditionNumber: Number(comp.conditionNumber.toFixed(3)),
+        spillover: comp.spillover,
+      };
+    },
+  },
+
+  unmix: {
+    name: 'unmix',
+    description:
+      'Extract full-spectrum reference signatures (with optional Autofluorescence endmember) and unmix via OLS or Lawson-Hanson NNLS.',
+    inputSchema: TOOL_SCHEMAS.unmix,
+    execute(input, ctx) {
+      const ds = getDataset(ctx, input.sampleId);
+      const singleStains: Record<string, FcsDataset> = {};
+      for (const [fluor, refId] of Object.entries(input.singleStainMap)) {
+        singleStains[fluor] = getDataset(ctx, refId as string);
+      }
+      const unstained = input.unstainedId ? getDataset(ctx, input.unstainedId) : undefined;
+      const detectors =
+        input.detectors ??
+        ds.channels.filter((c) => !c.isScatterOrTime).map((c) => c.name);
+      const method = input.method ?? 'ols';
+
+      const model: SpectralUnmixingModel = extractSpectralSignatures({
+        unstained,
+        singleStains,
+        detectors,
+        includeAutofluorescence: input.includeAutofluorescence ?? Boolean(unstained),
+        method,
+      });
+      const res = unmixSpectral(ds, model, method);
+      const outId = input.outputSampleId ?? `${ds.sampleName}_unmixed_${method}`;
+      ctx.datasets.set(outId, res.dataset);
+      ctx.workspace.unmixingModels = [
+        ...ctx.workspace.unmixingModels.filter((m) => m.id !== model.id),
+        model,
+      ];
+      recordProvenance(
+        ctx,
+        'unmix',
+        `Unmixed ${ds.sampleName} (${method.toUpperCase()}) -> ${outId} (${model.endmembers.join(', ')})`,
+      );
+      return {
+        outputSampleId: outId,
+        method,
+        endmembers: model.endmembers,
+        detectors: model.detectors,
+        conditionNumber: Number(model.conditionNumber.toFixed(3)),
+        meanRmsResidual: Number(res.meanRmsResidual.toFixed(3)),
+      };
+    },
+  },
+
+  gate: {
+    name: 'gate',
+    description:
+      'Add, update, remove, evaluate gates in the hierarchical DAG, or validate a gate boundary against an FMO control.',
+    inputSchema: TOOL_SCHEMAS.gate,
+    execute(input, ctx) {
+      const ds = getDataset(ctx, input.sampleId);
+      if (input.action === 'add' || input.action === 'update') {
+        if (!input.gate) throw new Error('gate action add/update requires a gate definition');
+        const g = input.gate as GateNode;
+        ctx.workspace.gates = [
+          ...ctx.workspace.gates.filter((existing) => existing.id !== g.id),
+          g,
+        ];
+        recordProvenance(ctx, 'gate', `${input.action} gate "${g.name}" (${g.id})`);
+      } else if (input.action === 'remove') {
+        if (!input.gateId) throw new Error('gate action remove requires gateId');
+        ctx.workspace.gates = ctx.workspace.gates.filter((g) => g.id !== input.gateId);
+        recordProvenance(ctx, 'gate', `Removed gate "${input.gateId}"`);
+      } else if (input.action === 'check_fmo') {
+        const fmoDs = getDataset(ctx, input.fmoSampleId);
+        const targetGate =
+          (input.gate as GateNode | undefined) ??
+          ctx.workspace.gates.find((g) => g.id === input.gateId);
+        if (!targetGate) throw new Error('check_fmo requires gate or gateId');
+        return checkFmoBoundary({
+          fmoDataset: fmoDs,
+          gate: targetGate,
+          allGates: ctx.workspace.gates,
+          maxAllowedPct: input.maxFmoLeakagePct,
+          transforms: ctx.workspace.transforms,
+        });
+      }
+
+      const ev = evaluateGateDag(ds, ctx.workspace.gates, {
+        transforms: ctx.workspace.transforms,
+      });
+      return {
+        order: ev.order,
+        counts: Object.fromEntries(ev.counts.entries()),
+        gateCount: ctx.workspace.gates.length,
+      };
+    },
+  },
+
+  propose_gates: {
+    name: 'propose_gates',
+    description:
+      'Automatically propose a modality-aware hierarchical gating strategy with confidence scores and biological rationale.',
+    inputSchema: TOOL_SCHEMAS.propose_gates,
+    execute(input, ctx) {
+      const ds = getDataset(ctx, input.sampleId);
+      const proposed = proposeGatingStrategy(ds, {
+        transforms: ctx.workspace.transforms,
+      });
+      if (input.applyToWorkspace) {
+        ctx.workspace.gates = proposed.map((p) => p.gate);
+        recordProvenance(
+          ctx,
+          'propose_gates',
+          `Proposed and applied ${proposed.length} gates to ${ds.sampleName}`,
+        );
+      }
+      return {
+        sampleName: ds.sampleName,
+        modality: ds.modality,
+        proposedCount: proposed.length,
+        proposals: proposed,
+      };
+    },
+  },
+
+  apply_template: {
+    name: 'apply_template',
+    description:
+      'Apply a built-in or workspace gating template pack onto a dataset with ontology-based channel matching.',
+    inputSchema: TOOL_SCHEMAS.apply_template,
+    execute(input, ctx) {
+      const ds = getDataset(ctx, input.sampleId);
+      const pack = BUILTIN_GATING_TEMPLATES.find((t) => t.id === input.templateId);
+      if (!pack) {
+        throw new Error(
+          `Unknown template "${input.templateId}". Available: ${BUILTIN_GATING_TEMPLATES.map((t) => t.id).join(', ')}`,
+        );
+      }
+      const res = applyGateTemplate(ds, pack, { transforms: ctx.workspace.transforms });
+      if (input.applyToWorkspace !== false) {
+        ctx.workspace.gates = res.gates;
+        recordProvenance(
+          ctx,
+          'apply_template',
+          `Applied template "${pack.id}" (${res.gates.length} gates) to ${ds.sampleName}`,
+        );
+      }
+      return {
+        templateId: pack.id,
+        appliedGates: res.gates.length,
+        skippedSteps: res.skippedSteps,
+        counts: Object.fromEntries(res.evaluation.counts.entries()),
+        gates: res.gates,
+      };
+    },
+  },
+
+  stats: {
+    name: 'stats',
+    description:
+      'Compute live population statistics (count, %parent, %total, MFI, gMFI, median, rSD, CV, rCV) across all gates.',
+    inputSchema: TOOL_SCHEMAS.stats,
+    execute(input, ctx) {
+      const ds = getDataset(ctx, input.sampleId);
+      const stats = computePopulationStats(ds, ctx.workspace.gates, {
+        channels: input.channels,
+        transforms: ctx.workspace.transforms,
+      });
+      const fmt = input.format ?? 'json';
+      if (fmt === 'csv' || fmt === 'tsv') {
+        return { format: fmt, text: exportStatsTable(stats, fmt, ds.sampleName), stats };
+      }
+      if (fmt === 'prism') {
+        return {
+          format: 'prism',
+          text: exportPrismPzfx([{ groupName: 'All Samples', samples: [{ sampleName: ds.sampleName, stats }] }]),
+          stats,
+        };
+      }
+      return { format: 'json', sampleName: ds.sampleName, stats };
+    },
+  },
+
+  dimred: {
+    name: 'dimred',
+    description:
+      'Run deterministic high-dimensional embedding (PCA, UMAP) or clustering (FlowSOM, Leiden) with cluster x marker heatmaps.',
+    inputSchema: TOOL_SCHEMAS.dimred,
+    execute(input, ctx) {
+      const ds = getDataset(ctx, input.sampleId);
+      let mask: Uint8Array | null = null;
+      if (input.gateId) {
+        const ev = evaluateGateDag(ds, ctx.workspace.gates, {
+          transforms: ctx.workspace.transforms,
+        });
+        mask = ev.masks.get(input.gateId) ?? null;
+      }
+      if (input.method === 'pca') {
+        const res = runPca(ds, {
+          channels: input.channels,
+          maxEvents: input.maxEvents,
+          mask,
+          seed: input.seed,
+          transforms: ctx.workspace.transforms,
+        });
+        return {
+          method: 'pca',
+          channels: res.channels,
+          eventCount: res.sampleIndices.length,
+          explainedVarianceRatio: res.explainedVarianceRatio,
+        };
+      }
+      if (input.method === 'umap') {
+        const res = runUmap(ds, {
+          channels: input.channels,
+          maxEvents: input.maxEvents,
+          mask,
+          seed: input.seed,
+          transforms: ctx.workspace.transforms,
+        });
+        return {
+          method: 'umap',
+          channels: res.channels,
+          eventCount: res.sampleIndices.length,
+        };
+      }
+      if (input.method === 'flowsom') {
+        const res = runFlowSom(ds, {
+          channels: input.channels,
+          maxEvents: input.maxEvents,
+          metaClusters: input.metaClusters,
+          mask,
+          seed: input.seed,
+          transforms: ctx.workspace.transforms,
+        });
+        return {
+          method: 'flowsom',
+          channels: res.channels,
+          eventCount: res.sampleIndices.length,
+          clusterCount: res.clusterCount,
+          clusterSizes: res.clusterSizes,
+          heatmapMedians: res.heatmapMedians,
+          heatmapZScores: res.heatmapZScores,
+        };
+      }
+      const res = runLeidenClustering(ds, {
+        channels: input.channels,
+        maxEvents: input.maxEvents,
+        mask,
+        seed: input.seed,
+        transforms: ctx.workspace.transforms,
+      });
+      return {
+        method: 'leiden',
+        channels: res.channels,
+        eventCount: res.sampleIndices.length,
+        clusterCount: res.clusterCount,
+        clusterSizes: res.clusterSizes,
+        heatmapMedians: res.heatmapMedians,
+        heatmapZScores: res.heatmapZScores,
+      };
+    },
+  },
+
+  cell_cycle: {
+    name: 'cell_cycle',
+    description:
+      'Fit Watson/Dean-Jett-Fox DNA cell cycle model (%G0/G1, %S, %G2/M, G2/G1 ratio, CV_G1).',
+    inputSchema: TOOL_SCHEMAS.cell_cycle,
+    execute(input, ctx) {
+      const ds = getDataset(ctx, input.sampleId);
+      let mask: Uint8Array | null = null;
+      if (input.gateId) {
+        const ev = evaluateGateDag(ds, ctx.workspace.gates, {
+          transforms: ctx.workspace.transforms,
+        });
+        mask = ev.masks.get(input.gateId) ?? null;
+      }
+      return analyzeCellCycle(ds, { dnaChannel: input.dnaChannel, mask });
+    },
+  },
+
+  proliferation: {
+    name: 'proliferation',
+    description:
+      'Fit CFSE/CTV halving generations (G0..Gn) and compute Division Index, Proliferation Index, and % Divided.',
+    inputSchema: TOOL_SCHEMAS.proliferation,
+    execute(input, ctx) {
+      const ds = getDataset(ctx, input.sampleId);
+      let mask: Uint8Array | null = null;
+      if (input.gateId) {
+        const ev = evaluateGateDag(ds, ctx.workspace.gates, {
+          transforms: ctx.workspace.transforms,
+        });
+        mask = ev.masks.get(input.gateId) ?? null;
+      }
+      return analyzeProliferation(ds, {
+        dyeChannel: input.dyeChannel,
+        maxGenerations: input.maxGenerations,
+        undividedPeak: input.undividedPeak,
+        mask,
+      });
+    },
+  },
+
+  bead_assay: {
+    name: 'bead_assay',
+    description:
+      'Identify multiplex cytokine bead clusters (LEGENDplex/CBA) and compute PE reporter MFI/gMFI/rCV.',
+    inputSchema: TOOL_SCHEMAS.bead_assay,
+    execute(input, ctx) {
+      const ds = getDataset(ctx, input.sampleId);
+      return analyzeMultiplexBeads(ds, {
+        apcChannel: input.apcChannel,
+        peChannel: input.peChannel,
+        analyteCount: input.analyteCount,
+        analyteNames: input.analyteNames,
+      });
+    },
+  },
+
+  plot: {
+    name: 'plot',
+    description:
+      'Render a cytometry plot as publication vector SVG, valid PDF 1.4, or terminal ASCII density plot.',
+    inputSchema: TOOL_SCHEMAS.plot,
+    execute(input, ctx) {
+      const ds = getDataset(ctx, input.sampleId);
+      let mask: Uint8Array | null = null;
+      if (input.gateId) {
+        const ev = evaluateGateDag(ds, ctx.workspace.gates, {
+          transforms: ctx.workspace.transforms,
+        });
+        mask = ev.masks.get(input.gateId) ?? null;
+      }
+      const format = input.format ?? 'svg';
+      if (format === 'ascii') {
+        return {
+          format: 'ascii',
+          content: renderAsciiPlot(ds, {
+            xChannel: input.xChannel,
+            yChannel: input.yChannel,
+            xTransform: input.xTransform,
+            yTransform: input.yTransform,
+            mask,
+          }),
+        };
+      }
+      if (format === 'pdf') {
+        const bytes = exportPlotPdf(ds, {
+          xChannel: input.xChannel,
+          yChannel: input.yChannel,
+          plotType: input.plotType,
+          theme: input.theme,
+          colormap: input.colormap,
+          xTransform: input.xTransform,
+          yTransform: input.yTransform,
+          gates: ctx.workspace.gates,
+          mask,
+        });
+        return { format: 'pdf', byteLength: bytes.length, bytes };
+      }
+      const svg = exportPlotSvg(ds, {
+        xChannel: input.xChannel,
+        yChannel: input.yChannel,
+        plotType: input.plotType,
+        theme: input.theme,
+        colormap: input.colormap,
+        xTransform: input.xTransform,
+        yTransform: input.yTransform,
+        gates: ctx.workspace.gates,
+        mask,
+      });
+      return { format: 'svg', content: svg };
+    },
+  },
+
+  convert: {
+    name: 'convert',
+    description:
+      'Export dataset/workspace to FCS 3.1, CSV, Python AnnData/FlowKit bundle, R flowCore script, FlowJo .wsp, Gating-ML 2.0, or ISAC .acs archive.',
+    inputSchema: TOOL_SCHEMAS.convert,
+    execute(input, ctx) {
+      const ds = getDataset(ctx, input.sampleId);
+      switch (input.to) {
+        case 'fcs31': {
+          const bytes = writeFcs(ds, { version: 'FCS3.1' });
+          return { format: 'fcs31', byteLength: bytes.length, bytes };
+        }
+        case 'csv':
+          return { format: 'csv', content: exportEventsCsv(ds, null, input.maxEvents) };
+        case 'anndata':
+          return {
+            format: 'anndata',
+            bundle: exportPythonHandoff(ds, { maxEvents: input.maxEvents }),
+          };
+        case 'r-script':
+          return { format: 'r-script', content: exportRFlowCoreScript(ds) };
+        case 'wsp':
+          return {
+            format: 'wsp',
+            content: writeWsp({
+              samples: [
+                {
+                  name: ds.sampleName,
+                  gates: ctx.workspace.gates,
+                  spillover: ds.spillover,
+                  transforms: ctx.workspace.transforms,
+                },
+              ],
+            }),
+          };
+        case 'gatingml':
+          return {
+            format: 'gatingml',
+            content: writeGatingMl(ctx.workspace.gates, ctx.workspace.transforms),
+          };
+        case 'acs': {
+          const fcsBytes = writeFcs(ds, { version: 'FCS3.1' });
+          const gmlBytes = new TextEncoder().encode(
+            writeGatingMl(ctx.workspace.gates, ctx.workspace.transforms),
+          );
+          const bytes = writeAcs({
+            [ds.sampleName]: fcsBytes,
+            'gating.xml': gmlBytes,
+          });
+          return { format: 'acs', byteLength: bytes.length, bytes };
+        }
+        default:
+          throw new Error(`Unsupported convert target: "${String(input.to)}"`);
+      }
+    },
+  },
+
+  migrate: {
+    name: 'migrate',
+    description:
+      'Migrate FlowJo .wsp, Gating-ML 2.0, FCS Express, Cytobank, or OMIQ artifacts into a canonical .flowcyto.json workspace.',
+    inputSchema: TOOL_SCHEMAS.migrate,
+    execute(input, ctx) {
+      const report = migrateWorkspace({
+        sourceType: input.sourceType,
+        fileName: input.fileName,
+        content: input.content,
+      });
+      if (input.applyToWorkspace) {
+        ctx.workspace.gates = report.workspace.gates;
+        ctx.workspace.compensationMatrices.push(...report.workspace.compensationMatrices);
+        Object.assign(ctx.workspace.transforms, report.workspace.transforms);
+        recordProvenance(
+          ctx,
+          'migrate',
+          `Migrated ${report.sourceType}: ${report.importedGates} gates, ${report.importedMatrices} matrices`,
+        );
+      }
+      return report;
+    },
+  },
+
+  diff: {
+    name: 'diff',
+    description:
+      'Compute a semantic structural diff between two FCS files or two .flowcyto.json workspaces.',
+    inputSchema: TOOL_SCHEMAS.diff,
+    execute(input, ctx) {
+      if (input.kind === 'fcs') {
+        const left = getDataset(ctx, input.leftId);
+        const right = getDataset(ctx, input.rightId);
+        return diffFcsHeaders(left, right);
+      }
+      const leftWs = input.leftWorkspace as FlowCytoWorkspace | undefined;
+      const rightWs = input.rightWorkspace as FlowCytoWorkspace | undefined;
+      if (!leftWs || !rightWs) {
+        throw new Error('Workspace diff requires leftWorkspace and rightWorkspace objects');
+      }
+      return diffWorkspaces(leftWs, rightWs);
+    },
+  },
+};
+
+export const CYTO_TOOL_NAMES = Object.keys(CYTO_TOOLS) as CytoToolName[];
+
+/** Execute any registered FlowCyto tool with strict Zod input validation. */
+export function executeCytoTool<K extends CytoToolName>(
+  name: K,
+  rawInput: unknown,
+  ctx: CytoToolContext,
+): unknown {
+  const tool = CYTO_TOOLS[name];
+  if (!tool) {
+    throw new Error(`Unknown FlowCyto tool: "${String(name)}"`);
+  }
+  const parsed = tool.inputSchema.parse(rawInput ?? {});
+  return tool.execute(parsed, ctx);
+}

@@ -1,0 +1,20 @@
+{
+  "name": "@flowcyto/cyto-data",
+  "version": "0.1.0",
+  "description": "Curated fluorophore spectra, instrument presets, marker ontologies, gating template packs, and deterministic synthetic multi-modality FCS fixtures",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "files": ["dist"]
+}

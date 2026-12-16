@@ -1,0 +1,328 @@
+import { z } from 'zod';
+import type { FcsDataset, FlowCytoWorkspace, GateNode } from '../types.js';
+
+export const TransformSpecSchema = z.discriminatedUnion('type', [
+  z.object({
+    type: z.literal('linear'),
+    min: z.number().optional(),
+    max: z.number().optional(),
+  }),
+  z.object({
+    type: z.literal('log10'),
+    minDecade: z.number().optional(),
+    maxDecade: z.number().optional(),
+    floor: z.number().optional(),
+  }),
+  z.object({
+    type: z.literal('arcsinh'),
+    cofactor: z.number().positive(),
+    min: z.number().optional(),
+    max: z.number().optional(),
+  }),
+  z.object({
+    type: z.literal('logicle'),
+    T: z.number().positive(),
+    W: z.number().min(0),
+    M: z.number().positive(),
+    A: z.number(),
+  }),
+]);
+
+const BaseGateSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  parentId: z.string().nullable(),
+  color: z.string().optional(),
+  coordinateSpace: z.enum(['display', 'raw']).optional(),
+  xTransform: TransformSpecSchema.optional(),
+  yTransform: TransformSpecSchema.optional(),
+  metadata: z
+    .object({
+      confidence: z.number().optional(),
+      rationale: z.string().optional(),
+      proposedBy: z.enum(['user', 'ai', 'template', 'wsp', 'gatingml']).optional(),
+      fmoChecked: z.boolean().optional(),
+    })
+    .optional(),
+});
+
+export const GateNodeSchema: z.ZodType<GateNode> = z.discriminatedUnion('type', [
+  BaseGateSchema.extend({
+    type: z.literal('polygon'),
+    xChannel: z.string().min(1),
+    yChannel: z.string().min(1),
+    vertices: z.array(z.tuple([z.number(), z.number()])).min(3),
+  }),
+  BaseGateSchema.extend({
+    type: z.literal('rectangle'),
+    xChannel: z.string().min(1),
+    yChannel: z.string().min(1),
+    xMin: z.number(),
+    xMax: z.number(),
+    yMin: z.number(),
+    yMax: z.number(),
+  }),
+  BaseGateSchema.extend({
+    type: z.literal('ellipse'),
+    xChannel: z.string().min(1),
+    yChannel: z.string().min(1),
+    cx: z.number(),
+    cy: z.number(),
+    rx: z.number().positive(),
+    ry: z.number().positive(),
+    angleRad: z.number(),
+  }),
+  BaseGateSchema.extend({
+    type: z.literal('quadrant'),
+    xChannel: z.string().min(1),
+    yChannel: z.string().min(1),
+    cx: z.number(),
+    cy: z.number(),
+    region: z.enum(['Q1', 'Q2', 'Q3', 'Q4']),
+  }),
+  BaseGateSchema.extend({
+    type: z.literal('range'),
+    xChannel: z.string().min(1),
+    min: z.number(),
+    max: z.number(),
+  }),
+  BaseGateSchema.extend({
+    type: z.literal('boolean'),
+    op: z.enum(['AND', 'OR', 'NOT']),
+    refs: z.array(z.string().min(1)).min(1),
+  }),
+]);
+
+export const FlowCytoWorkspaceSchema = z.object({
+  schemaVersion: z.literal('1.0.0'),
+  id: z.string().min(1),
+  name: z.string().min(1),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  description: z.string().optional(),
+  groups: z.array(
+    z.object({
+      id: z.string().min(1),
+      name: z.string().min(1),
+      color: z.string(),
+      description: z.string().optional(),
+    }),
+  ),
+  samples: z.array(
+    z.object({
+      id: z.string().min(1),
+      name: z.string().min(1),
+      filePath: z.string().optional(),
+      groupId: z.string(),
+      modality: z.enum(['conventional', 'spectral', 'cytof', 'bead', 'cell_cycle']),
+      role: z.enum(['sample', 'unstained', 'single_stain', 'fmo', 'control']).optional(),
+      compensationId: z.string().optional(),
+      unmixingId: z.string().optional(),
+      qcPassed: z.boolean().optional(),
+      qcGoodFraction: z.number().optional(),
+      eventCount: z.number().optional(),
+    }),
+  ),
+  gates: z.array(GateNodeSchema),
+  compensationMatrices: z.array(
+    z.object({
+      id: z.string(),
+      name: z.string(),
+      channels: z.array(z.string()),
+      spillover: z.array(z.array(z.number())),
+      inverse: z.array(z.array(z.number())),
+      conditionNumber: z.number(),
+      ssm: z.array(z.array(z.number())).optional(),
+    }),
+  ),
+  unmixingModels: z.array(
+    z.object({
+      id: z.string(),
+      name: z.string(),
+      detectors: z.array(z.string()),
+      endmembers: z.array(z.string()),
+      signatures: z.array(z.array(z.number())),
+      includeAutofluorescence: z.boolean(),
+      conditionNumber: z.number(),
+      method: z.enum(['ols', 'nnls']),
+    }),
+  ),
+  layouts: z.array(
+    z.object({
+      id: z.string(),
+      title: z.string(),
+      sampleId: z.string().optional(),
+      parentGateId: z.string().nullable(),
+      xChannel: z.string(),
+      yChannel: z.string().optional(),
+      plotType: z.enum(['density', 'contour', 'zebra', 'dot', 'histogram', 'ridge']),
+      colormap: z.enum(['viridis', 'turbo', 'plasma', 'magma', 'jet']).optional(),
+      xTransform: TransformSpecSchema.optional(),
+      yTransform: TransformSpecSchema.optional(),
+    }),
+  ),
+  transforms: z.record(z.string(), TransformSpecSchema),
+  provenance: z.array(
+    z.object({
+      timestamp: z.string(),
+      tool: z.string(),
+      actor: z.enum(['user', 'cli', 'mcp', 'ai']),
+      summary: z.string(),
+      params: z.record(z.string(), z.unknown()).optional(),
+    }),
+  ),
+});
+
+export function parseWorkspaceJson(input: string | unknown): FlowCytoWorkspace {
+  const raw = typeof input === 'string' ? JSON.parse(input) : input;
+  return FlowCytoWorkspaceSchema.parse(raw) as FlowCytoWorkspace;
+}
+
+export function serializeWorkspaceJson(workspace: FlowCytoWorkspace): string {
+  FlowCytoWorkspaceSchema.parse(workspace);
+  return JSON.stringify(workspace, null, 2) + '\n';
+}
+
+export function createEmptyWorkspace(name = 'Untitled FlowCyto Workspace'): FlowCytoWorkspace {
+  const now = new Date().toISOString();
+  return {
+    schemaVersion: '1.0.0',
+    id: `ws_${Date.now().toString(36)}`,
+    name,
+    createdAt: now,
+    updatedAt: now,
+    groups: [{ id: 'all_samples', name: 'All Samples', color: '#0ea5e9' }],
+    samples: [],
+    gates: [],
+    compensationMatrices: [],
+    unmixingModels: [],
+    layouts: [],
+    transforms: {},
+    provenance: [],
+  };
+}
+
+export interface FcsHeaderDiff {
+  equal: boolean;
+  versionChanged: boolean;
+  eventCountDelta: number;
+  addedChannels: string[];
+  removedChannels: string[];
+  changedKeywords: Array<{ key: string; before?: string; after?: string }>;
+  spilloverChanged: boolean;
+}
+
+/** Semantic structural diff between two FCS datasets (used by `flowcyto diff` and Git diff driver). */
+export function diffFcsHeaders(a: FcsDataset, b: FcsDataset): FcsHeaderDiff {
+  const aNames = new Set(a.channels.map((c) => c.name));
+  const bNames = new Set(b.channels.map((c) => c.name));
+  const addedChannels = [...bNames].filter((c) => !aNames.has(c));
+  const removedChannels = [...aNames].filter((c) => !bNames.has(c));
+
+  const ignoreOffsetKeys = new Set(['$BEGINDATA', '$ENDDATA', '$BEGINSTEXT', '$ENDSTEXT']);
+  const allKeys = new Set([...Object.keys(a.keywords), ...Object.keys(b.keywords)]);
+  const changedKeywords: Array<{ key: string; before?: string; after?: string }> = [];
+  for (const key of [...allKeys].sort()) {
+    if (ignoreOffsetKeys.has(key.toUpperCase())) continue;
+    const va = a.keywords[key];
+    const vb = b.keywords[key];
+    if (va !== vb) {
+      changedKeywords.push({ key, before: va, after: vb });
+    }
+  }
+
+  const spilloverChanged =
+    JSON.stringify(a.spillover?.matrix ?? null) !== JSON.stringify(b.spillover?.matrix ?? null);
+
+  const versionChanged = a.version !== b.version;
+  const eventCountDelta = b.eventCount - a.eventCount;
+
+  const equal =
+    !versionChanged &&
+    eventCountDelta === 0 &&
+    addedChannels.length === 0 &&
+    removedChannels.length === 0 &&
+    changedKeywords.length === 0 &&
+    !spilloverChanged;
+
+  return {
+    equal,
+    versionChanged,
+    eventCountDelta,
+    addedChannels,
+    removedChannels,
+    changedKeywords,
+    spilloverChanged,
+  };
+}
+
+export interface WorkspaceDiff {
+  equal: boolean;
+  addedGates: string[];
+  removedGates: string[];
+  modifiedGates: string[];
+  addedSamples: string[];
+  removedSamples: string[];
+  compensationChanged: boolean;
+  unmixingChanged: boolean;
+  transformsChanged: string[];
+}
+
+/** Semantic diff between two `.flowcyto.json` workspaces for reproducible Git review. */
+export function diffWorkspaces(a: FlowCytoWorkspace, b: FlowCytoWorkspace): WorkspaceDiff {
+  const aGates = new Map(a.gates.map((g) => [g.id, g]));
+  const bGates = new Map(b.gates.map((g) => [g.id, g]));
+
+  const addedGates: string[] = [];
+  const removedGates: string[] = [];
+  const modifiedGates: string[] = [];
+
+  for (const [id, bg] of bGates) {
+    const ag = aGates.get(id);
+    if (!ag) {
+      addedGates.push(id);
+    } else if (JSON.stringify(ag) !== JSON.stringify(bg)) {
+      modifiedGates.push(id);
+    }
+  }
+  for (const id of aGates.keys()) {
+    if (!bGates.has(id)) removedGates.push(id);
+  }
+
+  const aSamples = new Set(a.samples.map((s) => s.id));
+  const bSamples = new Set(b.samples.map((s) => s.id));
+  const addedSamples = [...bSamples].filter((s) => !aSamples.has(s));
+  const removedSamples = [...aSamples].filter((s) => !bSamples.has(s));
+
+  const compensationChanged =
+    JSON.stringify(a.compensationMatrices) !== JSON.stringify(b.compensationMatrices);
+  const unmixingChanged =
+    JSON.stringify(a.unmixingModels) !== JSON.stringify(b.unmixingModels);
+
+  const allTx = new Set([...Object.keys(a.transforms), ...Object.keys(b.transforms)]);
+  const transformsChanged = [...allTx].filter(
+    (k) => JSON.stringify(a.transforms[k]) !== JSON.stringify(b.transforms[k]),
+  );
+
+  const equal =
+    addedGates.length === 0 &&
+    removedGates.length === 0 &&
+    modifiedGates.length === 0 &&
+    addedSamples.length === 0 &&
+    removedSamples.length === 0 &&
+    !compensationChanged &&
+    !unmixingChanged &&
+    transformsChanged.length === 0;
+
+  return {
+    equal,
+    addedGates,
+    removedGates,
+    modifiedGates,
+    addedSamples,
+    removedSamples,
+    compensationChanged,
+    unmixingChanged,
+    transformsChanged,
+  };
+}

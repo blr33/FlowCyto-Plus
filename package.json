@@ -1,0 +1,33 @@
+{
+  "name": "flowcyto",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Open-source, local-first, AI-native flow cytometry workbench",
+  "license": "MIT",
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build": "npm run build -w @flowcyto/cyto-data && npm run build -w @flowcyto/cyto-core && npm run build -w @flowcyto/mcp-server && npm run build -w @flowcyto/cli && npm run build -w @flowcyto/web",
+    "build:core": "npm run build -w @flowcyto/cyto-data && npm run build -w @flowcyto/cyto-core",
+    "typecheck": "npm run typecheck -w @flowcyto/cyto-data && npm run typecheck -w @flowcyto/cyto-core && npm run typecheck -w @flowcyto/mcp-server && npm run typecheck -w @flowcyto/cli && npm run typecheck -w @flowcyto/web",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:rust": "cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml",
+    "test:e2e": "playwright test",
+    "dev:web": "npm run dev -w @flowcyto/web",
+    "dev:mcp": "npm run start -w @flowcyto/mcp-server"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.52.0",
+    "@types/node": "^22.15.3",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.2"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

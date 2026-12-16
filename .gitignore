@@ -1,0 +1,15 @@
+node_modules/
+dist/
+build/
+coverage/
+.turbo/
+.DS_Store
+*.log
+target/
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
+playwright-report/
+test-results/
+*.bak
+.env
+.env.local
