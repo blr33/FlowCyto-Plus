@@ -1,7 +1,8 @@
 import { jobs } from './engine';
 import type { FcsDataset } from '@flowcyto/cyto-core';
+import type { Sample } from '../store/model';
 
-const datasets = new Map<number, FcsDataset>();
+const datasets = new Map<number, FcsDataset | Sample[]>();
 self.onmessage = ({ data: { id, key, args, ref, drop } }) => {
   try {
     if (drop) datasets.delete(drop);
@@ -11,7 +12,15 @@ self.onmessage = ({ data: { id, key, args, ref, drop } }) => {
     }
     const result = (jobs[key as keyof typeof jobs] as (...a: unknown[]) => unknown)(...args);
     const transfer: ArrayBuffer[] = [];
-    if (key === 'plot' || key === 'dim' || key === 'evaluate') {
+    if (
+      key === 'plot' ||
+      key === 'dim' ||
+      key === 'evaluate' ||
+      key === 'preview' ||
+      key === 'python' ||
+      key === 'figure' ||
+      key === 'promote'
+    ) {
       const collect = (v: unknown) => {
         if (ArrayBuffer.isView(v)) {
           transfer.push(v.buffer as ArrayBuffer);

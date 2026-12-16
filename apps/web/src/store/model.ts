@@ -21,14 +21,19 @@ export type Sample = {
   role: NonNullable<c.WorkspaceSampleRef['role']>;
   qc: c.QcResult;
   gates: Gate[];
+  residual?: number;
+  derived?: Derived[];
+  eventKey?: string;
 };
 export type Study = {
   fixture: Fixture | 'local';
   samples: Sample[];
   comp?: CompensationMatrix;
   model?: SpectralUnmixingModel;
-  residual?: number;
   workspace: c.FlowCytoWorkspace;
+  views?: Record<string, View>;
+  layout?: Layout;
+  restored?: { index: number; gateId: string; exclude: boolean; disabledComp?: CompensationMatrix };
 };
 export type View = {
   x: string;
@@ -37,11 +42,52 @@ export type View = {
   ty: TransformSpec;
   type: c.WorkspacePlotSpec['plotType'];
 };
-export function snapshot(study: Study, index: number) {
+export type Derived = { name: string; indices: number[]; ids: number[] };
+export type Layout = {
+  panels: { title: string; sample: number; gateId: string; histogram: boolean }[];
+  marker: string;
+  overlay: boolean;
+  dark: boolean;
+  view: View;
+};
+export const viewKey = (index: number, id: string) => JSON.stringify([index, id]);
+export const studioKey = 'flowcyto.studio.v1';
+export function snapshot(
+  study: Study,
+  index: number,
+  exclude = false,
+  gateId = 'root',
+  view?: View,
+  disabledComp?: CompensationMatrix,
+) {
   const { workspace, samples, comp, model } = study;
+  const updatedAt = new Date().toISOString();
+  // provenance.params is schema-preserving even when a core client reserializes the JSON.
+  const params = {
+    fixture: study.fixture,
+    index,
+    gateId,
+    exclude,
+    disabledComp,
+    views: { ...study.views, ...(view && { [viewKey(index, gateId)]: view }) },
+    layout: study.layout,
+    sampleGates: Object.fromEntries(samples.map((s, i) => [i, s.gates])),
+    eventKeys: samples.map((s) => s.eventKey),
+    derived: samples.map((s) => s.derived ?? []),
+  };
   return {
     ...workspace,
-    updatedAt: new Date().toISOString(),
+    provenance: [
+      ...workspace.provenance.filter((p) => p.tool !== studioKey),
+      {
+        timestamp: updatedAt,
+        tool: studioKey,
+        actor: 'user' as const,
+        summary: 'Studio workspace state',
+        params,
+      },
+    ],
+    updatedAt,
     gates: samples[index].gates,
     compensationMatrices: comp ? [comp] : [],
     unmixingModels: model ? [model] : [],

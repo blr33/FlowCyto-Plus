@@ -17,9 +17,11 @@ import {
   evaluateGateDag,
   parseFcs,
   proposeGatingStrategy,
+  resolveChannelIndex,
   runTimeSeriesQc,
   type FcsDataset,
   type GateNode,
+  type QuadrantGateNode,
 } from '../src/index.js';
 
 function makeAnalyticalDataset(): FcsDataset {
@@ -299,11 +301,22 @@ describe('Gating DAG, PeacoQC, AI Proposer, FMO Validator, and Statistics', () =
     });
     expect(fmoPass.passed).toBe(true);
 
-    // Apply built-in PBMC template
+    // Apply built-in PBMC template (quadrant step expands into all 4 linked quadrants Q1..Q4)
     const pack = BUILTIN_GATING_TEMPLATES.find((t) => t.id === 'pbmc-10color-standard')!;
     const templated = applyGateTemplate(compHealthy, pack);
-    expect(templated.gates.length).toBe(pack.steps.length);
+    expect(templated.gates.length).toBe(pack.steps.length + 3);
     expect(templated.skippedSteps).toHaveLength(0);
+    const memQuads = templated.gates.filter(
+      (g): g is QuadrantGateNode => g.type === 'quadrant' && g.id.startsWith('cd4_memory_quad_'),
+    );
+    expect(memQuads.map((q) => q.region).sort()).toEqual(['Q1', 'Q2', 'Q3', 'Q4']);
+    // All 4 quadrants share exact (cx, cy) and strictly partition their parent cd4_t count
+    for (const q of memQuads) {
+      expect(q.cx).toBe(memQuads[0].cx);
+      expect(q.cy).toBe(memQuads[0].cy);
+    }
+    const quadSum = memQuads.reduce((acc, q) => acc + (templated.evaluation.counts.get(q.id) ?? 0), 0);
+    expect(quadSum).toBe(templated.evaluation.counts.get('cd4_t'));
 
     // Compute live population stats & stain index
     const stats = computePopulationStats(compHealthy, proposals.map((p) => p.gate));
@@ -414,5 +427,74 @@ describe('Gating DAG, PeacoQC, AI Proposer, FMO Validator, and Statistics', () =
     expect(beadProps.some((p) => p.gate.id === 'ai_beads_a')).toBe(true);
     expect(beadProps.some((p) => p.gate.id === 'ai_beads_b')).toBe(true);
     expect(beadProps.some((p) => p.gate.id === 'ai_bead_reporter_hi')).toBe(true);
+  });
+
+  it('excludes BD Aria Event # and monotonic counter columns from PeacoQC drift & margin flags', () => {
+    const rng = new SeededRng(4411);
+    const n = 6000;
+    const channels = [
+      { name: 'FSC-A', stain: '', range: 262144, display: 'LIN' as const },
+      { name: 'SSC-A', stain: '', range: 262144, display: 'LIN' as const },
+      { name: 'FITC-A', stain: 'CD3', range: 262144, display: 'LOG' as const },
+      { name: 'PE-A', stain: 'CD4', range: 262144, display: 'LOG' as const },
+      { name: 'Time', stain: '', range: 262144, display: 'LIN' as const },
+      { name: 'Event #', stain: '', range: 6000, display: 'LIN' as const },
+      { name: 'Custom_SeqCounter', stain: '', range: 6000, display: 'LIN' as const },
+    ];
+    const cols = channels.map(() => new Float32Array(n));
+    for (let i = 0; i < n; i++) {
+      cols[0][i] = Math.max(10000, Math.min(240000, rng.normal(110000, 20000)));
+      cols[1][i] = Math.max(5000, Math.min(200000, rng.normal(45000, 15000)));
+      cols[2][i] = rng.next() < 0.5 ? rng.logNormal(18000, 0.25) : rng.normal(90, 40);
+      cols[3][i] = rng.next() < 0.4 ? rng.logNormal(14000, 0.25) : rng.normal(80, 40);
+      cols[4][i] = i * 0.5;
+      cols[5][i] = i + 1; // BD Aria Event # reaching channel range!
+      cols[6][i] = i * 2 + (i % 5 === 0 ? 0 : 1); // unnamed near-monotonic acquisition counter
+    }
+    const ds = parseFcs(encodeSimpleFcs31({ channels, columns: cols, keywords: { $FIL: 'BD_Aria_Sample.fcs' } }));
+    const qc = runTimeSeriesQc(ds);
+    expect(qc.flaggedBinCount).toBe(0);
+    expect(qc.passed).toBe(true);
+    expect(qc.goodEventFraction).toBeGreaterThan(0.99);
+    expect(qc.flaggedChannels).toEqual([]);
+
+    // Empty channel queries MUST return -1 and NEVER match FSC-A's empty $P1S stain
+    expect(resolveChannelIndex(ds, '')).toBe(-1);
+    expect(resolveChannelIndex(ds, '   ')).toBe(-1);
+    // Comp- / FJComp- / Unmixed- prefixes must resolve cleanly
+    expect(resolveChannelIndex(ds, 'Comp-FITC-A')).toBe(2);
+    expect(resolveChannelIndex(ds, 'FJComp-PE-A')).toBe(3);
+    expect(resolveChannelIndex(ds, 'Unmixed-CD3')).toBe(2);
+  });
+
+  it('anchors FMO thresholds in proposeGatingStrategy using gated parent populations rather than ungated debris', () => {
+    const bundle = generatePbmcStarterBundle(3000);
+    const rawHealthy = parseFcs(bundle.files['PBMC_Healthy_Donor1.fcs']);
+    const compHealthy = applyCompensation(rawHealthy, rawHealthy.spillover!);
+    const rawFmo = parseFcs(bundle.files['FMO_CCR7_BV605.fcs']);
+    const compFmo = applyCompensation(rawFmo, rawHealthy.spillover!);
+
+    // Contaminate ONLY low-FSC debris events in FMO with extreme BV605-A artifact fluorescence
+    const fscIdx = resolveChannelIndex(compFmo, 'FSC-A');
+    const ccr7Idx = resolveChannelIndex(compFmo, 'BV605-A');
+    const dirtyFmoCols = compFmo.columns.map((c) => Float32Array.from(c));
+    let debrisSpiked = 0;
+    for (let i = 0; i < compFmo.eventCount; i++) {
+      if (dirtyFmoCols[fscIdx][i] < 35000) {
+        dirtyFmoCols[ccr7Idx][i] = 180000;
+        debrisSpiked++;
+      }
+    }
+    expect(debrisSpiked).toBeGreaterThan(50);
+    const dirtyFmo: FcsDataset = { ...compFmo, columns: dirtyFmoCols };
+
+    const proposals = proposeGatingStrategy(compHealthy, {
+      fmoDatasets: { 'BV605-A': dirtyFmo },
+    });
+    const naiveQuad = proposals.find((p) => p.gate.id === 'ai_cd4_naive')?.gate as QuadrantGateNode;
+    expect(naiveQuad).toBeDefined();
+    // Because parent cleanup/lineage gates exclude debris on the FMO, cy stays realistic (< 0.75) instead of spiking > 0.90
+    expect(naiveQuad.cy).toBeLessThan(0.75);
+    expect(naiveQuad.cy).toBeGreaterThan(0.2);
   });
 });

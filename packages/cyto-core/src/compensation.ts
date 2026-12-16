@@ -1,9 +1,13 @@
+import { formatSpilloverKeyword } from './codecs/fcs.js';
+import { detectBimodalThreshold } from './gating.js';
+import { defaultTransformForChannel, transformColumn } from './transforms.js';
 import type {
   ChannelMeta,
   CompensationMatrix,
   FcsDataset,
   SpectralUnmixingModel,
   SpilloverMatrixData,
+  TransformSpec,
 } from './types.js';
 
 /** Invert a square matrix using Gauss-Jordan elimination with partial pivoting (Float64). */
@@ -170,24 +174,25 @@ function quantileOf(arr: Float32Array | number[], q: number): number {
   return copy[lo] + (pos - lo) * (copy[hi] - copy[lo]);
 }
 
-/** Find optimal 1D bimodal split (Otsu threshold) on a numeric column. */
-function otsuSplitThreshold(values: Float32Array): number {
-  let min = Infinity;
-  let max = -Infinity;
-  for (let i = 0; i < values.length; i++) {
-    const v = values[i];
-    if (v < min) min = v;
-    if (v > max) max = v;
-  }
-  if (!Number.isFinite(min) || max <= min) return min;
+/** Trimmed 1D Otsu split on [p01, p995] range so single bright outliers never collapse peaks into bin 0. */
+function trimmedOtsuThreshold(values: Float32Array): number {
+  const n = values.length;
+  if (n === 0) return 0;
+  const lo = quantileOf(values, 0.01);
+  const hi = quantileOf(values, 0.995);
+  if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi <= lo) return lo;
   const bins = 128;
   const hist = new Uint32Array(bins);
-  const scale = (bins - 1) / (max - min);
-  for (let i = 0; i < values.length; i++) {
-    const b = Math.max(0, Math.min(bins - 1, Math.floor((values[i] - min) * scale)));
+  const scale = (bins - 1) / (hi - lo);
+  let total = 0;
+  for (let i = 0; i < n; i++) {
+    const v = values[i];
+    if (v < lo || v > hi) continue;
+    const b = Math.max(0, Math.min(bins - 1, Math.floor((v - lo) * scale)));
     hist[b]++;
+    total++;
   }
-  const total = values.length;
+  if (total === 0) return 0.5 * (lo + hi);
   let sumAll = 0;
   for (let i = 0; i < bins; i++) sumAll += i * hist[i];
   let sumB = 0;
@@ -208,7 +213,45 @@ function otsuSplitThreshold(values: Float32Array): number {
       bestBin = i;
     }
   }
-  return min + ((bestBin + 0.5) / bins) * (max - min);
+  return lo + ((bestBin + 0.5) / bins) * (hi - lo);
+}
+
+/**
+ * Robustly split positive vs negative populations in single-stain / spectral controls
+ * using Logicle display-space bimodal valley detection (immune to bright aggregate outliers).
+ */
+function splitControlPositiveNegative(
+  values: Float32Array,
+  ch?: ChannelMeta,
+  modality = 'conventional',
+): { posIndices: number[]; negIndices: number[] } {
+  const n = values.length;
+  const posIndices: number[] = [];
+  const negIndices: number[] = [];
+  if (n === 0) return { posIndices, negIndices };
+
+  const p995 = quantileOf(values, 0.995);
+  const safeTop = Math.max(
+    ch && ch.range > 1000 ? ch.range : 262144,
+    Math.min(1e7, Number.isFinite(p995) && p995 > 0 ? p995 * 1.15 : 262144),
+  );
+  let tx: TransformSpec;
+  if (ch) {
+    const baseTx = defaultTransformForChannel(ch, modality);
+    tx = baseTx.type === 'logicle' ? { ...baseTx, T: safeTop } : { type: 'logicle', T: safeTop, W: 0.5, M: 4.5, A: 0 };
+  } else {
+    tx = { type: 'logicle', T: safeTop, W: 0.5, M: 4.5, A: 0 };
+  }
+
+  const txVals = transformColumn(values, tx);
+  const split = detectBimodalThreshold(values, null, tx);
+  const thresh = split.isBimodal ? split.threshold : trimmedOtsuThreshold(txVals);
+
+  for (let e = 0; e < n; e++) {
+    if (txVals[e] >= thresh) posIndices.push(e);
+    else negIndices.push(e);
+  }
+  return { posIndices, negIndices };
 }
 
 function getChannelIdx(ds: FcsDataset, name: string): number {
@@ -257,14 +300,11 @@ export function computeSpilloverFromControls(options: {
     }
     const primaryIdx = getChannelIdx(ctrl, chName);
     const primaryCol = ctrl.columns[primaryIdx];
-    const thresh = otsuSplitThreshold(primaryCol);
-
-    const posIndices: number[] = [];
-    const negIndices: number[] = [];
-    for (let e = 0; e < ctrl.eventCount; e++) {
-      if (primaryCol[e] >= thresh) posIndices.push(e);
-      else negIndices.push(e);
-    }
+    const { posIndices, negIndices } = splitControlPositiveNegative(
+      primaryCol,
+      ctrl.channels[primaryIdx],
+      ctrl.modality,
+    );
 
     // Fallback to upper/lower quartiles if control has poor split
     if (posIndices.length < 10) {
@@ -307,7 +347,8 @@ export function computeSpilloverFromControls(options: {
       if (i === j) {
         spillover[i][j] = 1.0;
       } else {
-        spillover[i][j] = (posMed[j] - negMed[j]) / primaryDelta;
+        const rawRatio = (posMed[j] - negMed[j]) / primaryDelta;
+        spillover[i][j] = Math.max(-0.05, Math.min(5.0, rawRatio));
       }
     }
   }
@@ -366,14 +407,25 @@ export function applyCompensation(
     }
   }
 
+  // Strip $SPILLOVER / $SPILL / SPILL from returned compensated dataset to prevent double-compensation on re-import
+  const newKeywords: Record<string, string> = {};
+  for (const [key, val] of Object.entries(dataset.keywords)) {
+    const upper = key.toUpperCase();
+    if (upper === '$SPILLOVER' || upper === '$SPILL' || upper === 'SPILL') continue;
+    newKeywords[key] = val;
+  }
+  newKeywords.FLOWCYTO_COMPENSATED = 'true';
+  newKeywords.FLOWCYTO_APPLIED_SPILLOVER = formatSpilloverKeyword({
+    channels: [...channels],
+    matrix: spillover.map((r) => [...r]),
+    sourceKeyword: '$SPILLOVER',
+  });
+
   return {
     ...dataset,
+    keywords: newKeywords,
     columns: newColumns,
-    spillover: {
-      channels: [...channels],
-      matrix: spillover.map((r) => [...r]),
-      sourceKeyword: '$SPILLOVER',
-    },
+    spillover: undefined,
   };
 }
 
@@ -448,7 +500,7 @@ export function extractSpectralSignatures(options: {
   includeAutofluorescence?: boolean;
   id?: string;
   name?: string;
-  method?: 'ols' | 'nnls';
+  method?: 'ols' | 'wls' | 'nnls';
 }): SpectralUnmixingModel {
   const { detectors, singleStains, unstained } = options;
   const includeAutofluorescence = options.includeAutofluorescence ?? Boolean(unstained);
@@ -486,12 +538,13 @@ export function extractSpectralSignatures(options: {
       energy[e] = Math.sqrt(s);
     }
 
-    const thresh = otsuSplitThreshold(energy);
-    const posIdx: number[] = [];
-    const negIdx: number[] = [];
-    for (let e = 0; e < ctrl.eventCount; e++) {
-      if (energy[e] >= thresh) posIdx.push(e);
-      else negIdx.push(e);
+    const { posIndices: posIdx, negIndices: negIdx } = splitControlPositiveNegative(energy);
+    if (posIdx.length < 10) {
+      const q75 = quantileOf(energy, 0.75);
+      posIdx.length = 0;
+      for (let e = 0; e < ctrl.eventCount; e++) {
+        if (energy[e] >= q75) posIdx.push(e);
+      }
     }
 
     const useInternalNeg = negIdx.length >= Math.max(20, ctrl.eventCount * 0.1);
@@ -550,29 +603,52 @@ export function extractSpectralSignatures(options: {
   };
 }
 
+/** Preallocated flat typed scratch buffers for zero-allocation per-event Lawson-Hanson NNLS. */
+export interface NnlsScratch {
+  inPassive: Uint8Array;
+  passive: Int32Array;
+  s: Float64Array;
+  aug: Float64Array;
+  sSub: Float64Array;
+}
+
+export function createNnlsScratch(F: number): NnlsScratch {
+  return {
+    inPassive: new Uint8Array(F),
+    passive: new Int32Array(F),
+    s: new Float64Array(F),
+    aug: new Float64Array(F * (F + 1)),
+    sSub: new Float64Array(F),
+  };
+}
+
 /**
- * Solve small symmetric positive-definite linear system A x = b via Gauss-Jordan.
- * Used inside the Lawson-Hanson NNLS inner loop.
+ * Solve small symmetric linear system A x = b in-place using a preallocated flat augmented matrix.
+ * Zero heap allocations per call.
  */
-function solveSmallLinearSystem(
+function solveSmallLinearSystemFlat(
   G: readonly Float64Array[],
   c: Float64Array,
-  activeSet: number[],
-): Float64Array {
-  const m = activeSet.length;
-  const aug = Array.from({ length: m }, (_, i) => {
-    const row = new Float64Array(m + 1);
-    const gi = G[activeSet[i]];
-    for (let j = 0; j < m; j++) row[j] = gi[activeSet[j]];
-    row[m] = c[activeSet[i]];
-    return row;
-  });
+  passive: Int32Array,
+  m: number,
+  aug: Float64Array,
+  solOut: Float64Array,
+): void {
+  const stride = m + 1;
+  for (let i = 0; i < m; i++) {
+    const rowOff = i * stride;
+    const gi = G[passive[i]];
+    for (let j = 0; j < m; j++) {
+      aug[rowOff + j] = gi[passive[j]];
+    }
+    aug[rowOff + m] = c[passive[i]];
+  }
 
   for (let col = 0; col < m; col++) {
     let piv = col;
-    let maxV = Math.abs(aug[col][col]);
+    let maxV = Math.abs(aug[col * stride + col]);
     for (let r = col + 1; r < m; r++) {
-      const v = Math.abs(aug[r][col]);
+      const v = Math.abs(aug[r * stride + col]);
       if (v > maxV) {
         maxV = v;
         piv = r;
@@ -580,42 +656,103 @@ function solveSmallLinearSystem(
     }
     if (maxV < 1e-14) {
       // Tikhonov micro-regularization for numerical safety
-      aug[piv][col] += 1e-10;
+      aug[piv * stride + col] += 1e-10;
     }
     if (piv !== col) {
-      const tmp = aug[col];
-      aug[col] = aug[piv];
-      aug[piv] = tmp;
+      const offA = col * stride;
+      const offB = piv * stride;
+      for (let j = col; j <= m; j++) {
+        const tmp = aug[offA + j];
+        aug[offA + j] = aug[offB + j];
+        aug[offB + j] = tmp;
+      }
     }
-    const div = aug[col][col];
-    for (let j = col; j <= m; j++) aug[col][j] /= div;
+    const colOff = col * stride;
+    const invDiv = 1 / aug[colOff + col];
+    for (let j = col; j <= m; j++) aug[colOff + j] *= invDiv;
     for (let r = 0; r < m; r++) {
       if (r === col) continue;
-      const f = aug[r][col];
+      const rOff = r * stride;
+      const f = aug[rOff + col];
       if (f === 0) continue;
-      for (let j = col; j <= m; j++) aug[r][j] -= f * aug[col][j];
+      for (let j = col; j <= m; j++) aug[rOff + j] -= f * aug[colOff + j];
     }
   }
 
-  const sol = new Float64Array(m);
-  for (let i = 0; i < m; i++) sol[i] = aug[i][m];
-  return sol;
+  for (let i = 0; i < m; i++) solOut[i] = aug[i * stride + m];
+}
+
+/**
+ * Solve flat F x F linear system A x = b in-place into preallocated flat augmented matrix aug (F x (F+1)).
+ */
+function solveFlatSystemInPlace(
+  Aflat: Float64Array,
+  b: Float64Array,
+  F: number,
+  aug: Float64Array,
+  xOut: Float64Array,
+): void {
+  const stride = F + 1;
+  for (let i = 0; i < F; i++) {
+    const aOff = i * F;
+    const rowOff = i * stride;
+    for (let j = 0; j < F; j++) aug[rowOff + j] = Aflat[aOff + j];
+    aug[rowOff + F] = b[i];
+  }
+
+  for (let col = 0; col < F; col++) {
+    let piv = col;
+    let maxV = Math.abs(aug[col * stride + col]);
+    for (let r = col + 1; r < F; r++) {
+      const v = Math.abs(aug[r * stride + col]);
+      if (v > maxV) {
+        maxV = v;
+        piv = r;
+      }
+    }
+    if (maxV < 1e-14) {
+      aug[piv * stride + col] += 1e-10;
+    }
+    if (piv !== col) {
+      const offA = col * stride;
+      const offB = piv * stride;
+      for (let j = col; j <= F; j++) {
+        const tmp = aug[offA + j];
+        aug[offA + j] = aug[offB + j];
+        aug[offB + j] = tmp;
+      }
+    }
+    const colOff = col * stride;
+    const invDiv = 1 / aug[colOff + col];
+    for (let j = col; j <= F; j++) aug[colOff + j] *= invDiv;
+    for (let r = 0; r < F; r++) {
+      if (r === col) continue;
+      const rOff = r * stride;
+      const f = aug[rOff + col];
+      if (f === 0) continue;
+      for (let j = col; j <= F; j++) aug[rOff + j] -= f * aug[colOff + j];
+    }
+  }
+
+  for (let i = 0; i < F; i++) xOut[i] = aug[i * stride + F];
 }
 
 /**
  * Exact Lawson-Hanson (1974) active-set Non-Negative Least Squares (NNLS) solver:
  * minimizes ||M x - y||_2^2 subject to x >= 0, given precomputed Gram G = M^T M and c = M^T y.
+ * Pass a preallocated NnlsScratch from createNnlsScratch(F) for zero-allocation per-event execution.
  */
 export function solveNnlsFromGram(
   G: readonly Float64Array[],
   c: Float64Array,
   xOut: Float64Array,
+  scratch?: NnlsScratch,
 ): void {
   const F = c.length;
   xOut.fill(0);
-  const inPassive = new Uint8Array(F);
-  const w = new Float64Array(F);
-  const s = new Float64Array(F);
+  const buf = scratch ?? createNnlsScratch(F);
+  const { inPassive, passive, s, aug, sSub } = buf;
+  inPassive.fill(0);
   const maxIter = 5 * F;
 
   for (let iter = 0; iter < maxIter; iter++) {
@@ -628,7 +765,6 @@ export function solveNnlsFromGram(
       const gj = G[j];
       for (let k = 0; k < F; k++) gx += gj[k] * xOut[k];
       const wj = c[j] - gx;
-      w[j] = wj;
       if (wj > maxW) {
         maxW = wj;
         bestJ = j;
@@ -640,16 +776,16 @@ export function solveNnlsFromGram(
 
     // Inner loop: move x toward unconstrained solution s on passive set P
     for (let inner = 0; inner < maxIter; inner++) {
-      const passive: number[] = [];
+      let m = 0;
       for (let j = 0; j < F; j++) {
-        if (inPassive[j]) passive.push(j);
+        if (inPassive[j]) passive[m++] = j;
       }
-      if (passive.length === 0) break;
+      if (m === 0) break;
 
-      const sSub = solveSmallLinearSystem(G, c, passive);
+      solveSmallLinearSystemFlat(G, c, passive, m, aug, sSub);
       s.fill(0);
       let minS = Infinity;
-      for (let idx = 0; idx < passive.length; idx++) {
+      for (let idx = 0; idx < m; idx++) {
         const val = sSub[idx];
         s[passive[idx]] = val;
         if (val < minS) minS = val;
@@ -662,7 +798,7 @@ export function solveNnlsFromGram(
 
       // Interpolate to boundary
       let alpha = Infinity;
-      for (let idx = 0; idx < passive.length; idx++) {
+      for (let idx = 0; idx < m; idx++) {
         const j = passive[idx];
         if (s[j] <= 0) {
           const denom = xOut[j] - s[j];
@@ -674,7 +810,7 @@ export function solveNnlsFromGram(
       }
       if (!Number.isFinite(alpha)) alpha = 0;
 
-      for (let idx = 0; idx < passive.length; idx++) {
+      for (let idx = 0; idx < m; idx++) {
         const j = passive[idx];
         xOut[j] += alpha * (s[j] - xOut[j]);
         if (xOut[j] <= 1e-12) {
@@ -688,20 +824,21 @@ export function solveNnlsFromGram(
 
 export interface SpectralUnmixResult {
   dataset: FcsDataset;
-  method: 'ols' | 'nnls';
+  method: 'ols' | 'wls' | 'nnls';
   /** Per-event RMS spectral unmixing residual */
   rmsResiduals: Float32Array;
   meanRmsResidual: number;
 }
 
 /**
- * Unmix a full-spectrum FcsDataset using OLS ((M^T M)^{-1} M^T y) or
+ * Unmix a full-spectrum FcsDataset using OLS ((M^T M)^{-1} M^T y),
+ * Poisson-weighted WLS ((M^T W M)^{-1} M^T W y), or
  * Lawson-Hanson active-set NNLS (min_{x >= 0} ||M x - y||_2).
  */
 export function unmixSpectral(
   dataset: FcsDataset,
   model: SpectralUnmixingModel,
-  method: 'ols' | 'nnls' = model.method ?? 'ols',
+  method: 'ols' | 'wls' | 'nnls' = model.method ?? 'ols',
 ): SpectralUnmixResult {
   const { detectors, endmembers, signatures } = model;
   const D = detectors.length;
@@ -715,12 +852,20 @@ export function unmixSpectral(
     return dataset.columns[idx];
   });
 
+  // Flat signature matrix Mflat[d * F + f] for cache-friendly inner loops
+  const Mflat = new Float64Array(D * F);
+  for (let d = 0; d < D; d++) {
+    const row = signatures[d];
+    const off = d * F;
+    for (let f = 0; f < F; f++) Mflat[off + f] = row[f];
+  }
+
   // Precompute Gram matrix G = M^T M (F x F)
   const G: Float64Array[] = Array.from({ length: F }, () => new Float64Array(F));
   for (let i = 0; i < F; i++) {
     for (let j = i; j < F; j++) {
       let s = 0;
-      for (let d = 0; d < D; d++) s += signatures[d][i] * signatures[d][j];
+      for (let d = 0; d < D; d++) s += Mflat[d * F + i] * Mflat[d * F + j];
       G[i][j] = s;
       G[j][i] = s;
     }
@@ -739,7 +884,7 @@ export function unmixSpectral(
     for (let f = 0; f < F; f++) {
       for (let d = 0; d < D; d++) {
         let s = 0;
-        for (let k = 0; k < F; k++) s += Ginv[f][k] * signatures[d][k];
+        for (let k = 0; k < F; k++) s += Ginv[f][k] * Mflat[d * F + k];
         P[f * D + d] = s;
       }
     }
@@ -758,8 +903,63 @@ export function unmixSpectral(
       let sqErr = 0;
       for (let d = 0; d < D; d++) {
         let pred = 0;
-        const sigRow = signatures[d];
-        for (let f = 0; f < F; f++) pred += sigRow[f] * x[f];
+        const mOff = d * F;
+        for (let f = 0; f < F; f++) pred += Mflat[mOff + f] * x[f];
+        const diff = y[d] - pred;
+        sqErr += diff * diff;
+      }
+      const rms = Math.sqrt(sqErr) * invSqrtD;
+      rmsResiduals[e] = rms;
+      sumRms += rms;
+    }
+  } else if (method === 'wls') {
+    // Poisson-inspired Weighted Least Squares: w_d = 1 / (max(|y_d|, 50) + sigma0^2)
+    const sigma0Sq = 400; // electronic noise floor variance (sigma0 = 20)
+    const y = new Float64Array(D);
+    const w = new Float64Array(D);
+    const Gw = new Float64Array(F * F);
+    const cw = new Float64Array(F);
+    const x = new Float64Array(F);
+    const aug = new Float64Array(F * (F + 1));
+
+    for (let e = 0; e < n; e++) {
+      for (let d = 0; d < D; d++) {
+        const yd = detCols[d][e];
+        y[d] = yd;
+        const absY = yd >= 0 ? yd : -yd;
+        w[d] = 1 / ((absY > 50 ? absY : 50) + sigma0Sq);
+      }
+
+      Gw.fill(0);
+      cw.fill(0);
+      for (let d = 0; d < D; d++) {
+        const wd = w[d];
+        const mOff = d * F;
+        const wy = wd * y[d];
+        for (let i = 0; i < F; i++) {
+          const mdi = Mflat[mOff + i];
+          cw[i] += mdi * wy;
+          const wMdi = wd * mdi;
+          const gRow = i * F;
+          for (let j = i; j < F; j++) {
+            Gw[gRow + j] += wMdi * Mflat[mOff + j];
+          }
+        }
+      }
+      for (let i = 0; i < F; i++) {
+        for (let j = i + 1; j < F; j++) {
+          Gw[j * F + i] = Gw[i * F + j];
+        }
+      }
+
+      solveFlatSystemInPlace(Gw, cw, F, aug, x);
+      for (let f = 0; f < F; f++) unmixedCols[f][e] = x[f];
+
+      let sqErr = 0;
+      for (let d = 0; d < D; d++) {
+        let pred = 0;
+        const mOff = d * F;
+        for (let f = 0; f < F; f++) pred += Mflat[mOff + f] * x[f];
         const diff = y[d] - pred;
         sqErr += diff * diff;
       }
@@ -768,25 +968,28 @@ export function unmixSpectral(
       sumRms += rms;
     }
   } else {
-    // Lawson-Hanson NNLS per event
+    // Fast preallocated Lawson-Hanson NNLS per event (zero allocations inside event loop)
     const y = new Float64Array(D);
     const c = new Float64Array(F);
     const x = new Float64Array(F);
+    const scratch = createNnlsScratch(F);
+
     for (let e = 0; e < n; e++) {
       for (let d = 0; d < D; d++) y[d] = detCols[d][e];
-      for (let f = 0; f < F; f++) {
-        let s = 0;
-        for (let d = 0; d < D; d++) s += signatures[d][f] * y[d];
-        c[f] = s;
+      c.fill(0);
+      for (let d = 0; d < D; d++) {
+        const yd = y[d];
+        const mOff = d * F;
+        for (let f = 0; f < F; f++) c[f] += Mflat[mOff + f] * yd;
       }
-      solveNnlsFromGram(G, c, x);
+      solveNnlsFromGram(G, c, x, scratch);
       for (let f = 0; f < F; f++) unmixedCols[f][e] = x[f];
 
       let sqErr = 0;
       for (let d = 0; d < D; d++) {
         let pred = 0;
-        const sigRow = signatures[d];
-        for (let f = 0; f < F; f++) pred += sigRow[f] * x[f];
+        const mOff = d * F;
+        for (let f = 0; f < F; f++) pred += Mflat[mOff + f] * x[f];
         const diff = y[d] - pred;
         sqErr += diff * diff;
       }

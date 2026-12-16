@@ -103,13 +103,16 @@ function buildFeatureMatrix(
   for (let j = 0; j < d; j++) {
     const ch = dataset.channels[colIndices[j]];
     const tx = transforms?.[ch.name] ?? defaultTransformForChannel(ch, dataset.modality);
-    const fullTx = transformColumn(dataset.columns[colIndices[j]], tx);
-    const subCol = new Float32Array(n);
+    const fullCol = dataset.columns[colIndices[j]];
+    // Subsample raw values FIRST so only the selected N events are transformed (critical for 1M-2M event files)
+    const rawSub = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      rawSub[i] = fullCol[indices[i]];
+    }
+    const subCol = transformColumn(rawSub, tx);
     let sum = 0;
     for (let i = 0; i < n; i++) {
-      const v = fullTx[indices[i]];
-      subCol[i] = v;
-      sum += v;
+      sum += subCol[i];
     }
     rawTransformed.push(subCol);
     const mean = sum / Math.max(1, n);
@@ -191,33 +194,18 @@ function jacobiEigenSymmetric(AInput: Float64Array[], n: number): {
   return { values, vectors };
 }
 
-/**
- * Exact Principal Component Analysis (PCA) via standardized covariance + Jacobi eigendecomposition.
- */
-export function runPca(
-  dataset: FcsDataset,
-  options: {
-    channels?: string[];
-    components?: number;
-    maxEvents?: number;
-    mask?: Uint8Array | null;
-    seed?: number;
-    transforms?: Record<string, TransformSpec>;
-  } = {},
-): DimRedResult {
-  const indices = subsampleIndices(dataset.eventCount, options.maxEvents ?? 5000, {
-    mask: options.mask,
-    seed: options.seed ?? 42,
-  });
-  const n = indices.length;
-  const { data, d, resolvedChannels } = buildFeatureMatrix(
-    dataset,
-    options.channels ?? [],
-    indices,
-    options.transforms,
-  );
-  const k = Math.min(options.components ?? 2, d);
-
+/** Compute PCA directly on an already-standardized n x d feature matrix. */
+function computePcaFromMatrix(
+  data: Float64Array,
+  n: number,
+  d: number,
+  components: number,
+): {
+  embedding: Float32Array[];
+  explainedVarianceRatio: number[];
+  loadings: number[][];
+} {
+  const k = Math.min(components, d);
   // Covariance matrix C = X^T X / (n - 1)
   const cov = Array.from({ length: d }, () => new Float64Array(d));
   const denom = Math.max(1, n - 1);
@@ -253,6 +241,41 @@ export function runPca(
     }
   }
 
+  return { embedding, explainedVarianceRatio, loadings };
+}
+
+/**
+ * Exact Principal Component Analysis (PCA) via standardized covariance + Jacobi eigendecomposition.
+ */
+export function runPca(
+  dataset: FcsDataset,
+  options: {
+    channels?: string[];
+    components?: number;
+    maxEvents?: number;
+    mask?: Uint8Array | null;
+    seed?: number;
+    transforms?: Record<string, TransformSpec>;
+  } = {},
+): DimRedResult {
+  const indices = subsampleIndices(dataset.eventCount, options.maxEvents ?? 5000, {
+    mask: options.mask,
+    seed: options.seed ?? 42,
+  });
+  const n = indices.length;
+  const { data, d, resolvedChannels } = buildFeatureMatrix(
+    dataset,
+    options.channels ?? [],
+    indices,
+    options.transforms,
+  );
+  const { embedding, explainedVarianceRatio, loadings } = computePcaFromMatrix(
+    data,
+    n,
+    d,
+    options.components ?? 2,
+  );
+
   return {
     method: 'pca',
     channels: resolvedChannels,
@@ -261,6 +284,84 @@ export function runPca(
     explainedVarianceRatio,
     loadings,
   };
+}
+
+/**
+ * Fit standard UMAP curve parameters (a, b) such that 1 / (1 + a * x^(2b)) approximates
+ * psi(x) = 1 for x <= minDist else exp(-(x - minDist) / spread).
+ */
+export function findUmapAbParams(spread = 1.0, minDist = 0.1): [number, number] {
+  const s = Math.max(0.05, spread);
+  const md = Math.max(1e-4, Math.min(s * 0.99, minDist));
+  const m = 300;
+  const xs = new Float64Array(m);
+  const ys = new Float64Array(m);
+  const step = (3 * s) / m;
+  for (let i = 0; i < m; i++) {
+    const x = (i + 0.5) * step;
+    xs[i] = x;
+    ys[i] = x <= md ? 1.0 : Math.exp(-(x - md) / s);
+  }
+
+  let a = 1.5;
+  let b = 0.9;
+  let lambda = 1e-3;
+
+  const evalLoss = (aa: number, bb: number): number => {
+    let loss = 0;
+    for (let i = 0; i < m; i++) {
+      const pred = 1 / (1 + aa * Math.pow(xs[i], 2 * bb));
+      const r = ys[i] - pred;
+      loss += r * r;
+    }
+    return loss;
+  };
+
+  let curLoss = evalLoss(a, b);
+  for (let iter = 0; iter < 50; iter++) {
+    let h00 = 0;
+    let h01 = 0;
+    let h11 = 0;
+    let g0 = 0;
+    let g1 = 0;
+
+    for (let i = 0; i < m; i++) {
+      const x = xs[i];
+      const u = Math.pow(x, 2 * b);
+      const f = 1 / (1 + a * u);
+      const r = ys[i] - f;
+      const ja = -f * f * u;
+      const jb = -f * f * a * u * 2 * Math.log(x);
+      h00 += ja * ja;
+      h01 += ja * jb;
+      h11 += jb * jb;
+      g0 += ja * r;
+      g1 += jb * r;
+    }
+
+    const d00 = h00 + lambda;
+    const d11 = h11 + lambda;
+    const det = d00 * d11 - h01 * h01;
+    if (Math.abs(det) < 1e-18) break;
+    const da = (d11 * g0 - h01 * g1) / det;
+    const db = (-h01 * g0 + d00 * g1) / det;
+
+    const candA = Math.max(0.01, Math.min(100, a + da));
+    const candB = Math.max(0.1, Math.min(5.0, b + db));
+    const candLoss = evalLoss(candA, candB);
+    if (candLoss < curLoss) {
+      const improved = curLoss - candLoss;
+      a = candA;
+      b = candB;
+      curLoss = candLoss;
+      lambda = Math.max(1e-7, lambda * 0.5);
+      if (improved < 1e-12) break;
+    } else {
+      lambda *= 5;
+    }
+  }
+
+  return [a, b];
 }
 
 /** Exact blockwise k-nearest neighbors (squared Euclidean distance) for UMAP & Leiden. */
@@ -412,15 +513,8 @@ export function runUmap(
     symW.push(w);
   }
 
-  // Deterministic initialization from top 2 PCs scaled + tiny deterministic jitter
-  const pcaInit = runPca(dataset, {
-    channels: resolvedChannels,
-    components: 2,
-    maxEvents,
-    mask: options.mask,
-    seed,
-    transforms: options.transforms,
-  });
+  // Deterministic initialization directly from the already-built subsampled feature matrix (no redundant dataset transform!)
+  const pcaInit = computePcaFromMatrix(data, n, d, Math.min(2, d));
   const xEmb = Float32Array.from(pcaInit.embedding[0]);
   const yEmb =
     pcaInit.embedding.length > 1
@@ -438,9 +532,8 @@ export function runUmap(
     yEmb[i] *= initScale;
   }
 
-  // UMAP curve parameters (a, b) for minDist ~ 0.1
-  const aParam = 1.576943460405378;
-  const bParam = 0.8950608781227859;
+  // Fit UMAP attraction/repulsion curve parameters (a, b) honoring minDist
+  const [aParam, bParam] = findUmapAbParams(1.0, options.minDist ?? 0.1);
   const nEpochs = options.nEpochs ?? 80;
   const negSamples = 5;
   const rng = new SeededRng(seed + 1337);

@@ -1,3 +1,4 @@
+import { buildCompensationMatrix } from '../compensation.js';
 import type {
   CompensationMatrix,
   FlowCytoWorkspace,
@@ -6,7 +7,7 @@ import type {
 } from '../types.js';
 import { parseGatingMl } from './gatingml.js';
 import { parseWsp } from './wsp.js';
-import { findChildren, findDescendants, getAttr, parseXml } from './xml.js';
+import { escapeXml, findChildren, findDescendants, getAttr, parseXml } from './xml.js';
 
 export type MatrixFormat = 'csv' | 'tsv' | 'mtx' | 'flowjo-xml' | 'cytobank-csv' | 'omiq-csv';
 
@@ -152,13 +153,13 @@ export function writeCompensationMatrixText(
       const coeffs = spill.channels
         .map(
           (det, c) =>
-            `    <transforms:coefficient data-type:parameter="${det}" transforms:value="${spill.matrix[r][c]}"/>`,
+            `    <transforms:coefficient data-type:parameter="${escapeXml(det)}" transforms:value="${spill.matrix[r][c]}"/>`,
         )
         .join('\n');
-      return `  <transforms:spillover data-type:parameter="${ch}">\n${coeffs}\n  </transforms:spillover>`;
+      return `  <transforms:spillover data-type:parameter="${escapeXml(ch)}">\n${coeffs}\n  </transforms:spillover>`;
     });
     return `<?xml version="1.0" encoding="UTF-8"?>
-<transforms:spilloverMatrix xmlns:transforms="http://www.isac-net.org/std/Gating-ML/v2.0/transformations" xmlns:data-type="http://www.isac-net.org/std/Gating-ML/v2.0/datatypes" name="${name}" id="comp_export">
+<transforms:spilloverMatrix xmlns:transforms="http://www.isac-net.org/std/Gating-ML/v2.0/transformations" xmlns:data-type="http://www.isac-net.org/std/Gating-ML/v2.0/datatypes" name="${escapeXml(name)}" id="comp_export">
 ${rows.join('\n')}
 </transforms:spilloverMatrix>
 `;
@@ -250,14 +251,23 @@ export function migrateWorkspace(options: {
     ],
   };
 
-  const toCompEntry = (id: string, name: string, spill: SpilloverMatrixData): CompensationMatrix => ({
-    id,
-    name,
-    channels: spill.channels,
-    spillover: spill.matrix,
-    inverse: spill.matrix.map((r, ri) => r.map((_, ci) => (ri === ci ? 1 : 0))),
-    conditionNumber: 1,
-  });
+  const toCompEntry = (id: string, name: string, spill: SpilloverMatrixData): CompensationMatrix => {
+    try {
+      return buildCompensationMatrix(spill, id, name);
+    } catch (err) {
+      warnings.push(
+        `Compensation matrix "${name}" could not be inverted (${err instanceof Error ? err.message : String(err)}).`,
+      );
+      return {
+        id,
+        name,
+        channels: [...spill.channels],
+        spillover: spill.matrix.map((r) => [...r]),
+        inverse: spill.matrix.map((r, ri) => r.map((_, ci) => (ri === ci ? 1 : 0))),
+        conditionNumber: Infinity,
+      };
+    }
+  };
 
   if (sourceType === 'wsp') {
     const wsp = parseWsp(trimmed);

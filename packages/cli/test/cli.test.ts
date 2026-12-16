@@ -4,6 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  generateCellCycleAndProliferationFixture,
+  generateMultiplexBeadFixture,
   generatePbmcStarterBundle,
   generateSpectralAuroraBundle,
 } from '@flowcyto/cyto-data';
@@ -162,6 +164,12 @@ describe('@flowcyto/cli E2E', () => {
       expect(JSON.parse(gateRes.stdout).proposedCount).toBeGreaterThan(0);
       expect(fs.existsSync(wsPath)).toBe(true);
       expect(received.length).toBeGreaterThanOrEqual(1);
+      const syncMsg = received[0] as any;
+      expect(syncMsg.type).toBe('gate:propose');
+      expect(Array.isArray(syncMsg.payload.gates)).toBe(true);
+      expect(syncMsg.payload.gates.length).toBeGreaterThan(0);
+      expect(syncMsg.payload.workspace).toBeDefined();
+      expect(syncMsg.payload.samplePath).toBe(path.resolve(compOut));
     } finally {
       await bridgeWithHook.stop();
     }
@@ -302,6 +310,8 @@ describe('@flowcyto/cli E2E', () => {
     expect(cc.theme).toBe('dark');
     expect(cc.mcpServers.existing.command).toBe('foo');
     expect(cc.mcpServers.flowcyto.command).toBe('flowcyto-mcp');
+    expect(cc.mcpServers.flowcyto.env.FLOWCYTO_WS_PORT).toBe('47831');
+    expect(cc.mcpServers.flowcyto.env.FLOWCYTO_WS_URL).toBe('ws://127.0.0.1:47831');
 
     const cd = JSON.parse(fs.readFileSync(preFiles[1][0], 'utf8'));
     expect(cd.mcpServers.other.command).toBe('bar');
@@ -311,6 +321,8 @@ describe('@flowcyto/cli E2E', () => {
     expect(codex).toContain('# User comment');
     expect(codex).toContain('[mcp_servers.other]');
     expect(codex).toContain('[mcp_servers.flowcyto]');
+    expect(codex).toContain('FLOWCYTO_WS_PORT = "47831"');
+    expect(codex).toContain('FLOWCYTO_WS_URL = "ws://127.0.0.1:47831"');
 
     const agy = JSON.parse(fs.readFileSync(preFiles[3][0], 'utf8'));
     expect(agy.mcpServers.keepme.command).toBe('baz');
@@ -340,5 +352,130 @@ describe('@flowcyto/cli E2E', () => {
     });
     expect(verRes.status).toBe(0);
     expect(JSON.parse(verRes.stdout).version).toBe('0.1.0');
+  });
+
+  it('supports cell-cycle, proliferation, bead-assay, compensation-aware stats/apply-template, gate --propose --fmo/--unstained, and 7-arg Git diff driver', () => {
+    const tmp = makeTmp('flowcyto-cli-assays-');
+
+    // 1. Assay subcommands: cell-cycle, proliferation, bead-assay
+    const ccFixture = generateCellCycleAndProliferationFixture(1200);
+    const ccPath = path.join(tmp, 'cell_cycle_cfse.fcs');
+    fs.writeFileSync(ccPath, Object.values(ccFixture.files)[0]);
+
+    const ccRes = runFlowCyto(['cell-cycle', ccPath, '--json']);
+    expect(ccRes.status).toBe(0);
+    const ccJson = JSON.parse(ccRes.stdout);
+    expect(ccJson.pctG0G1).toBeGreaterThan(20);
+    expect(ccJson.g2g1Ratio).toBeGreaterThan(1.5);
+    expect(ccJson.g2g1Ratio).toBeLessThan(2.5);
+
+    const prolifRes = runFlowCyto(['proliferation', ccPath, '--json']);
+    expect(prolifRes.status).toBe(0);
+    const prolifJson = JSON.parse(prolifRes.stdout);
+    expect(prolifJson.generations.length).toBeGreaterThanOrEqual(4);
+    expect(prolifJson.divisionIndex).toBeGreaterThan(0);
+
+    const beadFixture = generateMultiplexBeadFixture(1200);
+    const beadPath = path.join(tmp, 'legendplex_6plex.fcs');
+    fs.writeFileSync(beadPath, Object.values(beadFixture.files)[0]);
+
+    const beadRes = runFlowCyto(['bead-assay', beadPath, '--analyte-count', '6', '--json']);
+    expect(beadRes.status).toBe(0);
+    const beadJson = JSON.parse(beadRes.stdout);
+    expect(beadJson.analytes.length).toBeGreaterThanOrEqual(4);
+
+    // 2. gate --propose with --fmo and --unstained + compensation-aware stats & apply-template (--raw toggle)
+    const pbmc = generatePbmcStarterBundle(800);
+    const healthyPath = path.join(tmp, 'PBMC_Healthy_Donor1.fcs');
+    const fmoPath = path.join(tmp, 'FMO_CCR7_BV605.fcs');
+    const unstainedPath = path.join(tmp, 'Comp_Unstained.fcs');
+    const ws1Path = path.join(tmp, 'study_v1.flowcyto.json');
+    fs.writeFileSync(healthyPath, pbmc.files['PBMC_Healthy_Donor1.fcs']);
+    fs.writeFileSync(fmoPath, pbmc.files['FMO_CCR7_BV605.fcs']);
+    fs.writeFileSync(unstainedPath, pbmc.files['Unstained_Control.fcs']);
+
+    const proposeFmoRes = runFlowCyto([
+      'gate',
+      healthyPath,
+      '--propose',
+      '--fmo',
+      fmoPath,
+      '--unstained',
+      unstainedPath,
+      '--workspace',
+      ws1Path,
+      '--json',
+    ]);
+    expect(proposeFmoRes.status).toBe(0);
+    const proposeFmoJson = JSON.parse(proposeFmoRes.stdout);
+    expect(proposeFmoJson.proposedCount).toBeGreaterThan(0);
+
+    const statsCompRes = runFlowCyto(['stats', healthyPath, '--workspace', ws1Path, '--json']);
+    expect(statsCompRes.status).toBe(0);
+    expect(JSON.parse(statsCompRes.stdout).samples[0].compensated).toBe(true);
+
+    const statsRawRes = runFlowCyto(['stats', healthyPath, '--workspace', ws1Path, '--raw', '--json']);
+    expect(statsRawRes.status).toBe(0);
+    expect(JSON.parse(statsRawRes.stdout).samples[0].compensated).toBe(false);
+
+    const tmplCompRes = runFlowCyto([
+      'apply-template',
+      healthyPath,
+      '--template',
+      'pbmc-10color-standard',
+      '--json',
+    ]);
+    expect(tmplCompRes.status).toBe(0);
+    expect(JSON.parse(tmplCompRes.stdout).samples[0].compensated).toBe(true);
+
+    const tmplRawRes = runFlowCyto([
+      'apply-template',
+      healthyPath,
+      '--template',
+      'pbmc-10color-standard',
+      '--raw',
+      '--json',
+    ]);
+    expect(tmplRawRes.status).toBe(0);
+    expect(JSON.parse(tmplRawRes.stdout).samples[0].compensated).toBe(false);
+
+    // 3. 7-argument Git external diff driver invocation (temp files without .json suffix!)
+    const wsObj = JSON.parse(fs.readFileSync(ws1Path, 'utf8'));
+    const wsObj2 = {
+      ...wsObj,
+      gates: [
+        ...wsObj.gates,
+        {
+          id: 'git_added_gate',
+          name: 'Git Added Gate',
+          parentId: null,
+          type: 'range',
+          xChannel: 'FSC-A',
+          min: 0.1,
+          max: 0.9,
+          coordinateSpace: 'display',
+        },
+      ],
+    };
+    const oldTmpBlob = path.join(tmp, 'git_old_blob_tmp');
+    const newTmpBlob = path.join(tmp, 'git_new_blob_tmp');
+    fs.writeFileSync(oldTmpBlob, JSON.stringify(wsObj, null, 2), 'utf8');
+    fs.writeFileSync(newTmpBlob, JSON.stringify(wsObj2, null, 2), 'utf8');
+
+    const gitDiffRes = runFlowCyto([
+      'diff',
+      'studies/pbmc.flowcyto.json',
+      oldTmpBlob,
+      '1111111111111111111111111111111111111111',
+      '100644',
+      newTmpBlob,
+      '2222222222222222222222222222222222222222',
+      '100644',
+      '--json',
+    ]);
+    expect(gitDiffRes.status).toBe(0);
+    const gitDiffJson = JSON.parse(gitDiffRes.stdout);
+    expect(gitDiffJson.equal).toBe(false);
+    expect(gitDiffJson.addedGates).toContain('git_added_gate');
   });
 });

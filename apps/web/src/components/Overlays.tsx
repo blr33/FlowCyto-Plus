@@ -1,8 +1,10 @@
 import { useState } from 'react';
 import { BUILTIN_GATING_TEMPLATES } from '@flowcyto/cyto-data';
 import type { MigrationSourceType } from '@flowcyto/cyto-core';
+import { DesktopActions } from './DesktopActions';
 import { popout } from '../store/windowManager';
 import { tabs, useStudio, type Tab } from '../store/workspaceStore';
+import { mergeGates } from '../store/gates';
 import { run } from '../store/compute';
 import { Icon, Modal, num } from './UI';
 
@@ -61,7 +63,10 @@ export function Overlays() {
             pick(0);
           }}
           onKeyDown={(e) => {
-            if (e.key === 'Enter') choose(position);
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              choose(position);
+            }
             if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
               e.preventDefault();
               const p = Math.max(
@@ -94,6 +99,7 @@ export function Overlays() {
           Drop local events and an optional workspace here. A workspace alone applies gates to the current
           sample. Importing events opens a new session.
         </p>
+        {window.__TAURI__ && <DesktopActions />}
         <label>
           Source{' '}
           <select
@@ -164,14 +170,19 @@ export function Overlays() {
           className="primary"
           disabled={!proposals.length}
           data-testid="accept-proposals"
-          onClick={() => {
-            const list = proposals.map((p) => p.gate),
-              merged = [...s.gates.filter((g) => !list.some((n) => n.id === g.id)), ...list];
-            s.commit(merged);
-            s.select(s.gateId, merged);
-            close();
-            s.setTab('canvas');
-          }}
+          onClick={() =>
+            s.task(async () => {
+              const merged = mergeGates(
+                s.gates,
+                proposals.map((p) => p.gate),
+              );
+              await run('validate', s.data, merged);
+              s.commit(merged);
+              s.select(s.gateId, merged);
+              close();
+              s.setTab('canvas');
+            })
+          }
         >
           Apply {proposals.length} proposals
         </button>
@@ -180,17 +191,54 @@ export function Overlays() {
   }
   return null;
 }
+function ResultTable({ rows }: { rows: Record<string, unknown>[] }) {
+  const keys = Object.keys(rows[0]).filter((k) => typeof rows[0][k] !== 'object');
+  return (
+    <div className="tableScroll">
+      <table>
+        <thead>
+          <tr>
+            {keys.map((k) => (
+              <th key={k}>{k}</th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((row, i) => (
+            <tr key={i}>
+              {keys.map((k) => {
+                const value = row[k];
+                return (
+                  <td key={k}>
+                    {typeof value === 'number'
+                      ? num(value, Number.isInteger(value) ? 0 : 2)
+                      : String(value ?? '—')}
+                  </td>
+                );
+              })}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
 export function AiConsoleDrawer() {
   const s = useStudio();
   const [cmd, set] = useState(''),
     [answer, show] = useState<{ cmd: string; result: unknown }>();
+  const [history, record] = useState<string[]>([]),
+    [cursor, seek] = useState(-1),
+    [raw, toggle] = useState(false);
   const [pending, wait] = useState(false);
   async function execute(command: string) {
     if (!command.trim() || pending) return;
+    record((h) => [command, ...h].slice(0, 100));
+    seek(-1);
     wait(true);
     set('');
     try {
-      show({ cmd: command, result: await run('repl', s.study, s.index, command) });
+      show({ cmd: command, result: await run('repl', s.study, s.index, command, s.exclude) });
     } catch (e) {
       show({ cmd: command, result: { error: String(e) } });
     } finally {
@@ -235,24 +283,42 @@ export function AiConsoleDrawer() {
                 {v}
               </button>
             ))}
-            <span className="muted">Isolated tool session</span>
+            <span className="muted truncate">
+              {s.sample.name} · Stats {s.exclude ? 'QC retained' : 'all events'}
+            </span>
+            <label>
+              <input type="checkbox" checked={raw} onChange={(e) => toggle(e.target.checked)} />
+              Raw JSON
+            </label>
           </div>
           {answer && (
             <div className="answer">
               <strong>{answer.cmd}</strong>
-              {Object.entries(answer.result ?? {}).map(([k, v]) =>
-                v === undefined ? null : typeof v === 'object' ? (
-                  <details key={k}>
-                    <summary>
-                      {k} {Array.isArray(v) ? '(' + v.length + ')' : ''}
-                    </summary>
-                    <pre>{JSON.stringify(v, null, 2)}</pre>
-                  </details>
-                ) : (
-                  <span key={k}>
-                    {k} <code>{String(v)}</code>
-                  </span>
-                ),
+              {raw ? (
+                <pre>{JSON.stringify(answer.result, null, 2)}</pre>
+              ) : (
+                Object.entries(answer.result ?? {}).map(([k, v]) =>
+                  v === undefined ? null : Array.isArray(v) &&
+                    v.length > 0 &&
+                    v[0] &&
+                    typeof v[0] === 'object' &&
+                    ['channels', 'stats', 'anomalousIntervals'].includes(k) ? (
+                    <div className="max-w-full" key={k}>
+                      {k} ({v.length})<ResultTable rows={v} />
+                    </div>
+                  ) : typeof v === 'object' ? (
+                    <details key={k}>
+                      <summary>
+                        {k} {Array.isArray(v) ? '(' + v.length + ')' : ''}
+                      </summary>
+                      <pre>{JSON.stringify(v, null, 2)}</pre>
+                    </details>
+                  ) : (
+                    <span key={k}>
+                      {k} <code>{String(v)}</code>
+                    </span>
+                  ),
+                )
               )}
             </div>
           )}
@@ -267,6 +333,16 @@ export function AiConsoleDrawer() {
             <input
               autoFocus
               data-testid="repl-input"
+              onKeyDown={(e) => {
+                if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+                e.preventDefault();
+                const next = Math.min(
+                  history.length - 1,
+                  Math.max(-1, cursor + (e.key === 'ArrowUp' ? 1 : -1)),
+                );
+                seek(next);
+                set(history[next] ?? '');
+              }}
               placeholder={'Command + optional JSON arguments, e.g. dimred {"method":"pca"}'}
               value={cmd}
               onChange={(e) => set(e.target.value)}

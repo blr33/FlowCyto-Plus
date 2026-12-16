@@ -206,7 +206,7 @@ export interface SpectralUnmixingModel {
   signatures: number[][];
   includeAutofluorescence: boolean;
   conditionNumber: number;
-  method: 'ols' | 'nnls';
+  method: 'ols' | 'wls' | 'nnls';
 }
 
 export interface QcAnomalyInterval {

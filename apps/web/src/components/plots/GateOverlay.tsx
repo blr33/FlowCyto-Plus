@@ -1,4 +1,4 @@
-import { useRef, useState, useEffect, type PointerEvent } from 'react';
+import { useRef, useState, useEffect, type MouseEvent, type PointerEvent } from 'react';
 import {
   forwardTransformValue,
   inverseTransformValue,
@@ -27,6 +27,7 @@ function handles(g: Shape): Pt[] {
         [g.cx + g.rx * Math.cos(g.angleRad), g.cy + g.rx * Math.sin(g.angleRad)],
         [g.cx - g.ry * Math.sin(g.angleRad), g.cy + g.ry * Math.cos(g.angleRad)],
         [g.cx, g.cy],
+        [g.cx - g.rx * Math.cos(g.angleRad), g.cy - g.rx * Math.sin(g.angleRad)],
       ];
     case 'rectangle':
       return [
@@ -46,6 +47,7 @@ export function move(g: Shape, i: number, [x, y]: Pt): Shape {
     case 'quadrant':
       return { ...g, cx: x, cy: y };
     case 'ellipse':
+      if (i === 3) return { ...g, angleRad: Math.atan2(g.cy - y, g.cx - x) };
       return i === 2
         ? { ...g, cx: x, cy: y }
         : { ...g, [i ? 'ry' : 'rx']: Math.max(0.001, Math.hypot(x - g.cx, y - g.cy)) };
@@ -224,6 +226,22 @@ function projection(g: Shape | undefined, saved: View, current: View) {
   }
   return { map, outline, changed };
 }
+export function nudge(g: Shape, saved: View, current: View, key: string, step: number) {
+  const { map } = projection(g, saved, current);
+  const anchor = handles(g)[0],
+    [x, y] = map(anchor);
+  return translateGate(
+    g,
+    anchor,
+    map(
+      [
+        x + (key === 'ArrowRight' ? step : key === 'ArrowLeft' ? -step : 0),
+        y + (key === 'ArrowUp' ? step : key === 'ArrowDown' ? -step : 0),
+      ],
+      true,
+    ),
+  );
+}
 export function GateOverlay({
   gate,
   studio: s,
@@ -256,7 +274,7 @@ export function GateOverlay({
     setDraggingBody(false);
     drag.current = null;
   }, [tool, s?.gateId]);
-  function position(e: PointerEvent): Pt {
+  function position(e: MouseEvent): Pt {
     const r = e.currentTarget.getBoundingClientRect(),
       clip = (v: number) => Math.max(0, Math.min(1, v));
     return [clip((e.clientX - r.left) / r.width), clip(1 - (e.clientY - r.top) / r.height)];
@@ -311,14 +329,32 @@ export function GateOverlay({
     }
   }
   function down(e: PointerEvent<HTMLDivElement>) {
-    if (!s || e.button !== 0) return;
+    if (!s) return;
+    const handle = Number((e.target as HTMLElement).dataset.index ?? -1);
+    if (tool === 'select' && gate?.type === 'polygon' && (e.altKey || e.button === 2) && handle >= 0) {
+      if (gate.vertices.length > 3)
+        s.edit({ ...gate, vertices: gate.vertices.filter((_, i) => i !== handle) }, true, s.gates);
+      return;
+    }
+    if (e.button !== 0) return;
     const from = position(e);
     if (tool === 'polygon') {
       if (!points.length || Math.hypot(points.at(-1)![0] - from[0], points.at(-1)![1] - from[1]) > 0.005)
         setPoints([...points, from]);
       return;
     }
-    const index = Number((e.target as HTMLElement).dataset.index ?? -1);
+    if (tool === 'select' && gate?.type === 'polygon' && e.shiftKey && handle < 0) {
+      const vertices = [...gate.vertices];
+      const edge = vertices.findIndex(
+        (v, i) => distToSegment(from, map(v), map(vertices[(i + 1) % vertices.length])) < 0.02,
+      );
+      if (edge >= 0) {
+        vertices.splice(edge + 1, 0, map(from, true));
+        s.edit({ ...gate, vertices }, true, s.gates);
+      }
+      return;
+    }
+    const index = handle;
     const moveBody = tool === 'select' && index < 0 && !!gate && hitGateBody(gate, from, map);
     if (tool === 'select' && index < 0 && !moveBody) return;
     if (moveBody) setDraggingBody(true);
@@ -335,6 +371,13 @@ export function GateOverlay({
         setHoverBody(!onHandle && hitGateBody(gate, p, map));
       } else if (hoverBody) {
         setHoverBody(false);
+      }
+      return;
+    }
+    if (d.gate && p[0] === d.from[0] && p[1] === d.from[1] && d.before === s.gates) {
+      if (end) {
+        drag.current = null;
+        setDraggingBody(false);
       }
       return;
     }
@@ -359,15 +402,12 @@ export function GateOverlay({
     <div
       className={hoverBody || draggingBody ? 'gateOverlay hover-body' : 'gateOverlay'}
       style={{
+        ...(gate?.color && { '--gate': gate.color }),
         clipPath: changed ? 'inset(-6px)' : undefined,
-        cursor:
-          tool !== 'select'
-            ? 'crosshair'
-            : draggingBody
-              ? 'grabbing'
-              : hoverBody
-                ? 'grab'
-                : 'default',
+        cursor: tool !== 'select' ? 'crosshair' : draggingBody ? 'grabbing' : hoverBody ? 'grab' : 'default',
+      }}
+      onContextMenu={(e) => {
+        if (gate?.type === 'polygon') e.preventDefault();
       }}
       onPointerDown={down}
       onPointerMove={(e) => update(e)}
@@ -381,7 +421,23 @@ export function GateOverlay({
         setDraggingBody(false);
         setPreview(undefined);
       }}
-      onDoubleClick={() => {
+      onDoubleClick={(e) => {
+        if (s && tool === 'select' && gate) {
+          const p = position(e);
+          if (gate.type === 'quadrant') {
+            const [x, y] = map(p, true);
+            const region = y >= gate.cy ? (x < gate.cx ? 'Q1' : 'Q2') : x < gate.cx ? 'Q4' : 'Q3';
+            const target = s.gates.find(
+              (g) =>
+                g.type === 'quadrant' &&
+                g.parentId === gate.parentId &&
+                g.xChannel === gate.xChannel &&
+                g.yChannel === gate.yChannel &&
+                g.region === region,
+            );
+            if (target) s.openPlot(target.id, current);
+          } else if (hitGateBody(gate, p, map)) s.openPlot(gate.id, current);
+        }
         if (tool === 'polygon' && points.length >= 3) s?.add(shape(points[0], points[1]));
       }}
     >
@@ -397,7 +453,14 @@ export function GateOverlay({
           .map((p) => map(p))
           .map(([x, y], i) => (
             <span
-              className="handle"
+              className={gate.type === 'ellipse' && i === 3 ? 'handle rotateHandle' : 'handle'}
+              title={
+                gate.type === 'ellipse' && i === 3
+                  ? 'Rotate ellipse'
+                  : gate.type === 'polygon'
+                    ? 'Alt-click to remove · Shift-click edge to insert'
+                    : undefined
+              }
               data-testid="gate-handle"
               key={i}
               data-index={i}

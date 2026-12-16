@@ -1,5 +1,11 @@
-import { useState } from 'react';
-import { buildCompensationMatrix } from '@flowcyto/cyto-core';
+import { useState, useRef, useEffect } from 'react';
+import { paint } from './plots/CytoPlot';
+import {
+  buildCompensationMatrix,
+  type CompensationMatrix,
+  defaultTransformForChannel,
+  resolveChannelIndex,
+} from '@flowcyto/cyto-core';
 import { useStudio } from '../store/workspaceStore';
 import { run, useResult } from '../store/compute';
 import type { jobs } from '../workers/engine';
@@ -10,7 +16,8 @@ export function CompensationEditor() {
     { study } = s,
     { model } = study;
   const [spread, toggle] = useState(false);
-  const comp = study.comp ?? (s.data.spillover ? buildCompensationMatrix(s.data.spillover) : undefined);
+  const comp =
+    study.comp ?? (s.sample.raw.spillover ? buildCompensationMatrix(s.sample.raw.spillover) : undefined);
   const ssm = useResult(
     async () => (spread && comp ? (comp.ssm ?? (await run('ssm', study, comp))) : undefined),
     [study, spread],
@@ -18,7 +25,7 @@ export function CompensationEditor() {
   const update = (action: Parameters<typeof jobs.correct>[1]) =>
     s.task(async () => {
       const next = await run('correct', study, action);
-      s.change(next, s.index);
+      s.setStudy(next);
       s.notify('Recomputed from raw events');
     });
   const rows = model?.detectors ?? comp?.channels,
@@ -51,7 +58,7 @@ export function CompensationEditor() {
           <div className="row wrap">
             {model ? (
               <>
-                {(['ols', 'nnls'] as const).map((solver) => (
+                {(['ols', 'wls', 'nnls'] as const).map((solver) => (
                   <button
                     key={solver}
                     data-testid={'solver-' + solver}
@@ -70,7 +77,7 @@ export function CompensationEditor() {
                   />
                   Autofluorescence Extraction
                 </label>
-                <code>Mean RMS residual {num(study.residual!, 2)}</code>
+                <code>Mean RMS residual {num(s.sample.residual!, 2)}</code>
               </>
             ) : (
               <>
@@ -85,6 +92,9 @@ export function CompensationEditor() {
             )}
             <code>Condition number {num((model ?? comp)!.conditionNumber, 2)}</code>
           </div>
+          {!model && comp && comp.channels.length > 1 && (
+            <Preview key={comp.channels.join('|')} comp={comp} />
+          )}
           <div className={'matrixLayout ' + (model ? 'spectral' : '')}>
             <section className="card blockPanel">
               <h2>{model ? 'Reference signatures' : spread ? 'Spread' : 'Spillover coefficients'}</h2>
@@ -187,3 +197,62 @@ export function CompensationEditor() {
   );
 }
 const colors = ['#8b68ad', '#37836d', '#b57025', '#c5516a', '#5475ad'];
+function Preview({ comp }: { comp: CompensationMatrix }) {
+  const s = useStudio(),
+    ds = s.sample.raw;
+  const [pair, set] = useState(comp.channels.slice(0, 2));
+  const [x, y] = pair;
+  const transform = (n: string) =>
+    defaultTransformForChannel(ds.channels[resolveChannelIndex(ds, n)] ?? ds.channels[0], ds.modality);
+  const view = { x, y, tx: transform(x), ty: transform(y), type: 'density' as const };
+  const a = useRef<HTMLCanvasElement>(null),
+    b = useRef<HTMLCanvasElement>(null);
+  const { value, error } = useResult(
+    () => run('preview', ds, comp, view, s.root),
+    [ds, JSON.stringify(comp.spillover), x, y, s.root],
+  );
+  useEffect(() => {
+    if (value && a.current && b.current) {
+      paint(a.current, value[0], s.lut, view, s.light);
+      paint(b.current, value[1], s.lut, view, s.light);
+    }
+  }, [value, s.lut, s.light]);
+  return (
+    <section className="card blockPanel previewPair" data-testid="comp-preview">
+      <div>
+        <h2>Compensation preview</h2>
+        <p>
+          {s.sample.name} · {s.exclude ? 'QC retained' : 'All events'}
+        </p>
+        {['X', 'Y'].map((axis, i) => (
+          <label key={axis}>
+            {axis}
+            <select
+              aria-label={'Preview ' + axis}
+              value={pair[i]}
+              onChange={(e) =>
+                set(pair.map((v, j) => (j === i ? e.target.value : v === e.target.value ? pair[i] : v)))
+              }
+            >
+              {comp.channels.map((c) => (
+                <option key={c}>{c}</option>
+              ))}
+            </select>
+          </label>
+        ))}
+      </div>
+      {error ?? (
+        <>
+          <figure>
+            Before
+            <canvas aria-label="Before compensation" ref={a} />
+          </figure>
+          <figure>
+            After
+            <canvas aria-label="After compensation" ref={b} />
+          </figure>
+        </>
+      )}
+    </section>
+  );
+}

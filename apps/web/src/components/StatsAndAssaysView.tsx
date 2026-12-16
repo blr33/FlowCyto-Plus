@@ -3,7 +3,7 @@ import { useState } from 'react';
 import * as c from '@flowcyto/cyto-core';
 import { useStudio } from '../store/workspaceStore';
 import { run, useResult } from '../store/compute';
-import { snapshot } from '../store/model';
+
 import { Channel, num, save } from './UI';
 
 const headers = [
@@ -23,7 +23,7 @@ type Result = ReturnType<typeof jobs.stats>;
 function Assays({ cycle: a, proliferation: b, beads }: Result) {
   if (a && b)
     return (
-      <div className="grid grid-cols-2 gap-3">
+      <div className="grid grid-cols-2 gap-3 assayFit">
         <section className="card blockPanel">
           <h2>Cell-Cycle DNA Fit</h2>
           <p>
@@ -101,7 +101,7 @@ function Assays({ cycle: a, proliferation: b, beads }: Result) {
 }
 export function StatsAndAssaysView() {
   const s = useStudio(),
-    { data, gates, study, index, root } = s;
+    { data, gates, study, root } = s;
   const [channel, set] = useState(s.view.x);
   const [sort, order] = useState({ i: -1, d: 1 });
   const { value, error } = useResult(
@@ -130,145 +130,162 @@ export function StatsAndAssaysView() {
       (a, b) =>
         sort.d * (sort.i ? Number(a[sort.i]) - Number(b[sort.i]) : String(a[0]).localeCompare(String(b[0]))),
     );
-  const ws = snapshot(study, index);
+  const [batch, toggle] = useState(false);
+  const group = useResult(
+    async () => (batch ? run('groupStats', study.samples, channel, s.exclude) : undefined),
+    [batch, study.samples, channel, s.exclude],
+  );
   const wsp = () =>
     c.writeWsp({
       samples: [
-        { name: s.sample.raw.sampleName, gates, spillover: data.spillover, transforms: ws.transforms },
+        {
+          name: s.sample.raw.sampleName,
+          gates,
+          spillover: study.comp
+            ? { channels: study.comp.channels, matrix: study.comp.spillover }
+            : s.sample.raw.spillover,
+          transforms: study.workspace.transforms,
+        },
       ],
     });
-  function python() {
-    const bundle = c.exportPythonHandoff(data, { fcsFileName: 'sample.fcs' });
-    const files = {
-      'events.csv': bundle.eventsCsv,
-      'metadata.json': bundle.metadataJson,
-      'anndata_export.py': bundle.exportAnnDataScript,
-      'flowkit_load.py': bundle.loadFlowKitScript,
-      'workspace.wsp': wsp(),
-    };
-    save(
-      'flowcyto-python.zip',
-      c.createZipArchive([
-        ...Object.entries(files).map(([name, content]) => ({
-          name,
-          data: new TextEncoder().encode(content),
-        })),
-        { name: 'sample.fcs', data: c.writeFcs(s.sample.raw) },
-      ]),
-    );
-  }
-  function csv() {
-    const header = 'Sample,GateID,Population,ParentID,Count,PctParent,PctTotal';
-    const escape = (v: string | number) =>
-      typeof v === 'number' ? (Number.isFinite(v) ? String(v) : '') : '"' + v.replaceAll('"', '""') + '"';
-    const lines = rows.map((r) => {
-      const m = r.channels[channel];
-      return [
-        data.sampleName,
-        r.gateId,
-        r.gateName,
-        r.parentId ?? 'root',
-        r.count,
-        r.pctParent,
-        r.pctTotal,
-        channel,
-        m.mean,
-        m.gMFI,
-        m.median,
-        m.rSD,
-        m.cv,
-        m.rCV,
-        r.stain,
-      ]
-        .map(escape)
-        .join(',');
-    });
-    return [header + ',Channel,MFI,gMFI,Median,rSD,CV,rCV,StainIndex', ...lines].join('\n') + '\n';
-  }
   const exports = {
-    'Tidy CSV': () => save('populations.csv', csv()),
-    'GraphPad Prism': () =>
+    'Tidy CSV': async () => save('populations.csv', await run('csv', data, rows, channel)),
+    'GraphPad Prism': async () =>
       save(
         'populations.pzfx',
         c.exportPrismPzfx([
           { groupName: 'Samples', samples: [{ sampleName: data.sampleName, stats: rows }] },
         ]),
       ),
-    'Python AnnData / FlowKit': python,
-    'R flowCore': () =>
+    'Python AnnData / FlowKit': async () =>
+      save('flowcyto-python.zip', await run('python', data, s.sample.raw, wsp())),
+    'R flowCore': async () =>
       save(
         'flowCore.R',
         c.exportRFlowCoreScript(data, {
           fcsFileName: s.sample.raw.sampleName.replace(/[^a-zA-Z0-9_. -]/g, '_'),
         }),
       ),
-    'FlowJo .wsp': () => save('workspace.wsp', wsp()),
-    'Gating-ML 2.0': () => save('gates.xml', c.writeGatingMl(gates, ws.transforms)),
-    '.flowcyto.json': () => save('workspace.flowcyto.json', c.serializeWorkspaceJson(ws)),
+    'FlowJo .wsp': async () => save('workspace.wsp', wsp()),
+    'Gating-ML 2.0': async () => save('gates.xml', c.writeGatingMl(gates, study.workspace.transforms)),
+    '.flowcyto.json': async () => {
+      save('workspace.flowcyto.json', c.serializeWorkspaceJson(s.workspace()));
+      s.markSaved();
+    },
   };
   return (
     <div className="page">
       <div className="row spread">
         <h1>Stats & Assays</h1>
+        <button aria-pressed={batch} className={batch ? 'active' : ''} onClick={() => toggle(!batch)}>
+          Batch Group Table
+        </button>
         <Channel ds={data} value={channel} onChange={set} axis="Marker" />
       </div>
-      <div className="row wrap">
-        {Object.entries(exports).map(([k, fn]) => (
-          <button
-            key={k}
-            disabled={!value}
-            onClick={() => {
-              try {
-                fn();
-              } catch (e) {
-                s.notify(String(e));
-              }
-            }}
-          >
-            {k}
-          </button>
-        ))}
-      </div>
-      {value ? (
-        <>
-          <Assays {...value} />
-          <section className="card blockPanel">
-            <h2>
-              {s.sample.name} · {num(s.count())} events
-            </h2>
-            <p>
-              Stain index uses the rest of each parent as the negative reference. CSV and Prism use the
-              displayed QC filter. Event and workspace exports retain all events.
-            </p>
+      {batch ? (
+        <section className="card blockPanel">
+          <div className="row wrap">
+            <h2>Group · {s.exclude ? 'QC retained' : 'All events'}</h2>
+            {(['csv', 'prism'] as const).map((format) => (
+              <button
+                key={format}
+                disabled={!group.value}
+                onClick={() =>
+                  s.task(async () => {
+                    save(
+                      'group.' + (format === 'csv' ? 'csv' : 'pzfx'),
+                      await run('batchExport', group.value!, format),
+                    );
+                  })
+                }
+              >
+                {format === 'csv' ? 'Export group CSV' : 'Export group Prism'}
+              </button>
+            ))}
+          </div>
+          <p>
+            Populations align by gate ID. Missing gates, markers and undefined statistics are blank in
+            exports.
+          </p>
+          {group.value ? (
             <div className="tableScroll">
-              <table data-testid="stats-table">
+              <table data-testid="batch-table">
                 <thead>
                   <tr>
-                    {headers.map((name, i) => (
-                      <th key={i}>
-                        <button className="flat" onClick={() => order({ i, d: sort.i === i ? -sort.d : 1 })}>
-                          {name}
-                          {i === sort.i ? (sort.d > 0 ? ' ↑' : ' ↓') : ''}
-                        </button>
-                      </th>
+                    {group.value.headers.map((h, i) => (
+                      <th key={i}>{h}</th>
                     ))}
                   </tr>
                 </thead>
                 <tbody>
-                  {table.map((row, i) => (
+                  {group.value.rows.map((row, i) => (
                     <tr key={i}>
                       {row.map((v, j) => (
-                        <td key={j}>{typeof v === 'string' ? v : num(v, j === 1 ? 0 : 2)}</td>
+                        <td key={j}>{typeof v === 'number' ? num(v, 2) : v}</td>
                       ))}
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
-          </section>
-        </>
+          ) : (
+            (group.error ?? 'Computing group…')
+          )}
+        </section>
       ) : (
-        (error ?? 'Computing statistics…')
+        <>
+          <div className="row wrap">
+            {Object.entries(exports).map(([k, fn]) => (
+              <button key={k} disabled={!value} onClick={() => s.task(fn)}>
+                {k}
+              </button>
+            ))}
+          </div>
+          {value ? (
+            <>
+              <Assays {...value} />
+              <section className="card blockPanel">
+                <h2>
+                  {s.sample.name} · {num(s.count())} events
+                </h2>
+                <p>
+                  Stain index uses the rest of each parent as the negative reference. CSV and Prism use the
+                  displayed QC filter. Event and workspace exports retain all events.
+                </p>
+                <div className="tableScroll">
+                  <table data-testid="stats-table">
+                    <thead>
+                      <tr>
+                        {headers.map((name, i) => (
+                          <th key={i}>
+                            <button
+                              className="flat"
+                              onClick={() => order({ i, d: sort.i === i ? -sort.d : 1 })}
+                            >
+                              {name}
+                              {i === sort.i ? (sort.d > 0 ? ' ↑' : ' ↓') : ''}
+                            </button>
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {table.map((row, i) => (
+                        <tr key={i}>
+                          {row.map((v, j) => (
+                            <td key={j}>{typeof v === 'string' ? v : num(v, j === 1 ? 0 : 2)}</td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            </>
+          ) : (
+            (error ?? 'Computing statistics…')
+          )}
+        </>
       )}
     </div>
   );

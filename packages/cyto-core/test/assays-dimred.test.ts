@@ -13,6 +13,7 @@ import {
   CYTO_TOOL_NAMES,
   evaluate4PL,
   executeCytoTool,
+  findUmapAbParams,
   interpolate4PL,
   parseFcs,
   runFlowSom,
@@ -99,12 +100,19 @@ describe('Specialized assays, high-dimensional analysis, and 16-tool registry', 
     expect(pca.explainedVarianceRatio![0]).toBeGreaterThanOrEqual(pca.explainedVarianceRatio![1]);
     expect(pca.explainedVarianceRatio![1]).toBeGreaterThanOrEqual(pca.explainedVarianceRatio![2]);
 
-    // UMAP strict determinism
-    const umap1 = runUmap(ds, { channels: markerChannels, maxEvents: 250, nEpochs: 30, seed: 99 });
-    const umap2 = runUmap(ds, { channels: markerChannels, maxEvents: 250, nEpochs: 30, seed: 99 });
+    // UMAP strict determinism and minDist curve parameter sensitivity
+    const [aTight, bTight] = findUmapAbParams(1.0, 0.05);
+    const [aWide, bWide] = findUmapAbParams(1.0, 0.5);
+    expect(aTight).toBeGreaterThan(aWide);
+    expect(bWide).toBeGreaterThan(bTight);
+
+    const umap1 = runUmap(ds, { channels: markerChannels, maxEvents: 250, nEpochs: 30, minDist: 0.1, seed: 99 });
+    const umap2 = runUmap(ds, { channels: markerChannels, maxEvents: 250, nEpochs: 30, minDist: 0.1, seed: 99 });
+    const umapWide = runUmap(ds, { channels: markerChannels, maxEvents: 250, nEpochs: 30, minDist: 0.6, seed: 99 });
     expect(umap1.embedding[0].length).toBe(250);
     expect(Array.from(umap1.embedding[0])).toEqual(Array.from(umap2.embedding[0]));
     expect(Array.from(umap1.embedding[1])).toEqual(Array.from(umap2.embedding[1]));
+    expect(Array.from(umap1.embedding[0])).not.toEqual(Array.from(umapWide.embedding[0]));
 
     const som = runFlowSom(ds, {
       channels: markerChannels,

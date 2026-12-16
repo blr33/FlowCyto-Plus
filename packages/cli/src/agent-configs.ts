@@ -104,6 +104,7 @@ function mergeJsonMcpConfig(existingContent: string | null): string {
       args: [],
       env: {
         FLOWCYTO_WS_PORT: '47831',
+        FLOWCYTO_WS_URL: 'ws://127.0.0.1:47831',
       },
     },
   };
@@ -117,18 +118,24 @@ function mergeCodexTomlConfig(existingContent: string | null): string {
     'command = "flowcyto-mcp"',
     'args = []',
     '',
+    '[mcp_servers.flowcyto.env]',
+    'FLOWCYTO_WS_PORT = "47831"',
+    'FLOWCYTO_WS_URL = "ws://127.0.0.1:47831"',
+    '',
   ].join('\n');
 
   if (!existingContent || existingContent.trim().length === 0) {
     return `# FlowCyto MCP server configuration for OpenAI Codex\n${block}`;
   }
 
-  // Replace existing [mcp_servers.flowcyto] section if present, else append cleanly
+  // Replace existing [mcp_servers.flowcyto] (and optional [mcp_servers.flowcyto.env]) if present
+  const envSectionRegex = /^\[mcp_servers\.flowcyto\.env\][^\S\r\n]*\r?\n(?:(?!^\[)[\s\S]*?)*/m;
+  const cleaned = existingContent.replace(envSectionRegex, '');
   const sectionRegex = /^\[mcp_servers\.flowcyto\][^\S\r\n]*\r?\n(?:(?!^\[)[\s\S]*?)*/m;
-  if (sectionRegex.test(existingContent)) {
-    return existingContent.replace(sectionRegex, block).trimEnd() + '\n';
+  if (sectionRegex.test(cleaned)) {
+    return cleaned.replace(sectionRegex, block).trimEnd() + '\n';
   }
-  return existingContent.trimEnd() + '\n\n' + block;
+  return cleaned.trimEnd() + '\n\n' + block;
 }
 
 /** Non-destructively merge a managed FlowCyto connector block into a Markdown guide for ChatGPT MCP. */

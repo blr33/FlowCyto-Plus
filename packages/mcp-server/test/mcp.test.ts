@@ -9,9 +9,12 @@ import { generatePbmcStarterBundle } from '@flowcyto/cyto-data';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   CanvasWsBridge,
+  createWsBridgeOrRelay,
+  FlowCytoMcpEngine,
   isAllowedOrigin,
   pushWsBridgeEvent,
   resolveSafeWorkspacePath,
+  resolveWsBridgeEndpoint,
   startHttpMcpServer,
   type RunningHttpMcpServer,
 } from '../src/index.js';
@@ -218,7 +221,12 @@ describe('@flowcyto/mcp-server', () => {
     expect(init.result.serverInfo.name).toBe('flowcyto-mcp');
 
     const toolsList = await sendRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
-    expect(toolsList.result.tools).toHaveLength(16);
+    expect(toolsList.result.tools).toHaveLength(20);
+    const toolNames = toolsList.result.tools.map((t: any) => t.name);
+    expect(toolNames).toContain('list_files');
+    expect(toolNames).toContain('load_folder');
+    expect(toolNames).toContain('load_workspace');
+    expect(toolNames).toContain('save_workspace');
 
     const inspectRes = await sendRpc({
       jsonrpc: '2.0',
@@ -334,7 +342,7 @@ describe('@flowcyto/mcp-server', () => {
     // Health endpoint
     const health = await fetch(`${baseUrl}/health`);
     expect(health.status).toBe(200);
-    expect((await health.json()).tools).toBe(16);
+    expect((await health.json()).tools).toBe(20);
 
     // Reject missing/wrong Bearer token -> 401
     const unauth = await fetch(`${baseUrl}/mcp`, {
@@ -409,5 +417,374 @@ describe('@flowcyto/mcp-server', () => {
     const types = studioClient.messages.map((m: any) => m.type);
     expect(types).toContain('sample:load');
     expect(types).toContain('gate:propose');
+    const proposeEvt: any = studioClient.messages.find((m: any) => m.type === 'gate:propose');
+    expect(Array.isArray(proposeEvt.payload.gates)).toBe(true);
+    expect(proposeEvt.payload.gates.length).toBeGreaterThan(0);
+    expect(Array.isArray(proposeEvt.payload.proposals)).toBe(true);
+    expect(proposeEvt.payload.workspace).toBeDefined();
+    expect(proposeEvt.payload.samplePath).toBe('local.fcs');
+  });
+
+  it('falls back to WS client relay on EADDRINUSE, reassembles RFC 6455 fragmented frames, and parses WS env vars', async () => {
+    // 1. Env var parsing
+    expect(resolveWsBridgeEndpoint({ env: {} })).toEqual({
+      host: '127.0.0.1',
+      port: 47831,
+      url: 'ws://127.0.0.1:47831',
+    });
+    expect(resolveWsBridgeEndpoint({ env: { FLOWCYTO_WS_PORT: '48888' } })).toEqual({
+      host: '127.0.0.1',
+      port: 48888,
+      url: 'ws://127.0.0.1:48888',
+    });
+    expect(
+      resolveWsBridgeEndpoint({ env: { FLOWCYTO_WS_URL: 'ws://localhost:49999' } }),
+    ).toEqual({
+      host: 'localhost',
+      port: 49999,
+      url: 'ws://localhost:49999',
+    });
+
+    // 2. Host WS bridge (simulating FlowCyto.app Desktop) + client fallback on EADDRINUSE
+    const hostBridge = new CanvasWsBridge({ port: 0, maxPayloadBytes: 512_000 });
+    const hostPort = await hostBridge.start();
+    const studioClient = await connectRawWs({ port: hostPort, origin: 'tauri://localhost' });
+    expect(studioClient.statusCode).toBe(101);
+    cleanups.push(async () => {
+      studioClient.socket.destroy();
+      await hostBridge.stop();
+    });
+
+    const fallback = await createWsBridgeOrRelay({ host: '127.0.0.1', port: hostPort });
+    expect(fallback.mode).toBe('client');
+    expect(fallback.port).toBe(hostPort);
+
+    const tmpRoot = makeTempDir('flowcyto-mcp-relay-');
+    cleanups.push(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+    const engine = new FlowCytoMcpEngine({
+      workspaceRoot: tmpRoot,
+      wsBridge: fallback.bridge,
+      preloadStarterFixture: true,
+    });
+
+    const applyResp = engine.handleRequest({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'apply_template',
+        arguments: { templateId: 'pbmc-10color-standard', applyToWorkspace: true },
+      },
+    });
+    expect(applyResp?.error).toBeUndefined();
+    await fallback.bridge.flush?.();
+
+    const deadline = Date.now() + 2000;
+    while (studioClient.messages.length < 1 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(studioClient.messages.length).toBeGreaterThanOrEqual(1);
+    const updateMsg: any = studioClient.messages.find((m: any) => m.type === 'workspace:update');
+    expect(updateMsg).toBeDefined();
+    expect(updateMsg.payload.tool).toBe('apply_template');
+    expect(Array.isArray(updateMsg.payload.gates)).toBe(true);
+    expect(updateMsg.payload.gates.length).toBeGreaterThan(0);
+    expect(updateMsg.payload.workspace.gates.length).toBe(updateMsg.payload.gates.length);
+
+    // 3. RFC 6455 fragmented frame reassembly (FIN=0 + 0x0 continuation frames) & maxPayloadBytes cap
+    const fragBridge = new CanvasWsBridge({ port: 0, maxPayloadBytes: 256 });
+    const fragPort = await fragBridge.start();
+    const receiver = await connectRawWs({ port: fragPort, origin: 'http://localhost:5173' });
+    const sender = await connectRawWs({ port: fragPort, origin: 'http://localhost:5173' });
+    cleanups.push(async () => {
+      receiver.socket.destroy();
+      sender.socket.destroy();
+      await fragBridge.stop();
+    });
+
+    const makeClientFrame = (fin: boolean, opcode: number, data: Buffer): Buffer => {
+      const maskKey = crypto.randomBytes(4);
+      const header = Buffer.alloc(2);
+      header[0] = (fin ? 0x80 : 0x00) | (opcode & 0x0f);
+      header[1] = 0x80 | data.length;
+      const masked = Buffer.alloc(data.length);
+      for (let i = 0; i < data.length; i++) masked[i] = data[i] ^ maskKey[i & 3];
+      return Buffer.concat([header, maskKey, masked]);
+    };
+
+    const fullMsg = JSON.stringify({
+      type: 'plot:focus',
+      payload: { xChannel: 'FSC-A', yChannel: 'SSC-A' },
+    });
+    const part1 = Buffer.from(fullMsg.slice(0, 15), 'utf8');
+    const part2 = Buffer.from(fullMsg.slice(15, 35), 'utf8');
+    const part3 = Buffer.from(fullMsg.slice(35), 'utf8');
+
+    sender.socket.write(makeClientFrame(false, 0x1, part1));
+    sender.socket.write(makeClientFrame(false, 0x0, part2));
+    sender.socket.write(makeClientFrame(true, 0x0, part3));
+
+    const fragDeadline = Date.now() + 2000;
+    while ((receiver.messages.length < 1 || sender.messages.length < 1) && Date.now() < fragDeadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    expect((receiver.messages[0] as any).type).toBe('plot:focus');
+    expect((receiver.messages[0] as any).payload.xChannel).toBe('FSC-A');
+    expect((sender.messages[0] as any).type).toBe('ack');
+    expect((sender.messages[0] as any).event).toBe('plot:focus');
+    expect((sender.messages[0] as any).status).toBe('ok');
+
+    // Oversized fragmented message exceeding maxPayloadBytes (256) must close client with 1009
+    const badSender = await connectRawWs({ port: fragPort, origin: 'http://localhost:5173' });
+    let closedByServer = false;
+    badSender.socket.on('close', () => {
+      closedByServer = true;
+    });
+    cleanups.push(() => badSender.socket.destroy());
+
+    // 100 + 100 + 100 = 300 > 256
+    badSender.socket.write(makeClientFrame(false, 0x1, Buffer.alloc(100, 0x61)));
+    badSender.socket.write(makeClientFrame(false, 0x0, Buffer.alloc(100, 0x62)));
+    badSender.socket.write(makeClientFrame(true, 0x0, Buffer.alloc(100, 0x63)));
+
+    const closeDeadline = Date.now() + 1500;
+    while (!closedByServer && Date.now() < closeDeadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    expect(closedByServer).toBe(true);
+  });
+
+  it('supports list_files, load_folder, load_workspace, save_workspace, outPath, auto-loaded singleStainMap, and --no-fixtures', async () => {
+    const tmpRoot = makeTempDir('flowcyto-mcp-ws-');
+    cleanups.push(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+
+    const pbmc = generatePbmcStarterBundle(300);
+    const dataDir = path.join(tmpRoot, 'cohort');
+    const ctrlDir = path.join(tmpRoot, 'controls');
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(ctrlDir, { recursive: true });
+    fs.writeFileSync(path.join(dataDir, 'donor1.fcs'), pbmc.files['PBMC_Healthy_Donor1.fcs']);
+    fs.writeFileSync(path.join(dataDir, 'donor2.fcs'), pbmc.files['PBMC_Stimulated_Donor1.fcs']);
+    fs.writeFileSync(path.join(ctrlDir, 'unstained.fcs'), pbmc.files['Unstained_Control.fcs']);
+    fs.writeFileSync(path.join(ctrlDir, 'comp_fitc.fcs'), pbmc.files['Comp_FITCA.fcs']);
+    fs.writeFileSync(path.join(ctrlDir, 'comp_pe.fcs'), pbmc.files['Comp_PEA.fcs']);
+
+    // 1. Clean empty session with preloadStarterFixture: false (mirrors --no-fixtures)
+    const receivedEvents: any[] = [];
+    const bridge = new CanvasWsBridge({ port: 0 });
+    const wsPort = await bridge.start();
+    const client = await connectRawWs({ port: wsPort, origin: 'http://localhost:5173' });
+    cleanups.push(async () => {
+      client.socket.destroy();
+      await bridge.stop();
+    });
+
+    const engine = new FlowCytoMcpEngine({
+      workspaceRoot: tmpRoot,
+      wsBridge: bridge,
+      preloadStarterFixture: false,
+    });
+    expect(engine.context.datasets.size).toBe(0);
+
+    // 2. list_files
+    const listRes: any = engine.handleRequest({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'list_files', arguments: {} },
+    });
+    expect(listRes.error).toBeUndefined();
+    expect(listRes.result.structuredContent.count).toBe(5);
+    expect(listRes.result.structuredContent.files.map((f: any) => f.path)).toContain('cohort/donor1.fcs');
+
+    // list_files blocks path traversal
+    const listEscape: any = engine.handleRequest({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'list_files', arguments: { dir: '../../etc' } },
+    });
+    expect(listEscape.error.code).toBe(-32003);
+
+    // 3. load_folder loads all FCS in cohort/ and emits sample:load over WS
+    const folderRes: any = engine.handleRequest({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'load_folder', arguments: { dir: 'cohort' } },
+    });
+    expect(folderRes.error).toBeUndefined();
+    expect(folderRes.result.structuredContent.loadedCount).toBe(2);
+    expect(engine.context.datasets.has('donor1.fcs')).toBe(true);
+    expect(engine.context.datasets.has('donor2.fcs')).toBe(true);
+
+    // 4. Auto-load singleStainMap & unstainedId paths directly in compensate
+    const compRes: any = engine.handleRequest({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: {
+        name: 'compensate',
+        arguments: {
+          sampleId: 'donor1.fcs',
+          unstainedId: 'controls/unstained.fcs',
+          singleStainMap: {
+            'FITC-A': 'controls/comp_fitc.fcs',
+            'PE-A': 'controls/comp_pe.fcs',
+          },
+        },
+      },
+    });
+    expect(compRes.error).toBeUndefined();
+    expect(compRes.result.structuredContent.channels).toContain('FITC-A');
+    expect(compRes.result.structuredContent.channels).toContain('PE-A');
+
+    // 5. Propose gates + save_workspace + load_workspace round-trip
+    engine.handleRequest({
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'tools/call',
+      params: {
+        name: 'propose_gates',
+        arguments: { sampleId: 'donor1.fcs', applyToWorkspace: true },
+      },
+    });
+    const gateCountBefore = engine.context.workspace.gates.length;
+    expect(gateCountBefore).toBeGreaterThan(0);
+
+    const saveRes: any = engine.handleRequest({
+      jsonrpc: '2.0',
+      id: 6,
+      method: 'tools/call',
+      params: { name: 'save_workspace', arguments: { filePath: 'saved/study.flowcyto.json' } },
+    });
+    expect(saveRes.error).toBeUndefined();
+    expect(saveRes.result.structuredContent.bytes).toBeGreaterThan(0);
+    expect(fs.existsSync(path.join(tmpRoot, 'saved', 'study.flowcyto.json'))).toBe(true);
+
+    // Load saved workspace into a fresh empty engine
+    const engine2 = new FlowCytoMcpEngine({
+      workspaceRoot: tmpRoot,
+      preloadStarterFixture: false,
+    });
+    const loadWsRes: any = engine2.handleRequest({
+      jsonrpc: '2.0',
+      id: 7,
+      method: 'tools/call',
+      params: { name: 'load_workspace', arguments: { filePath: 'saved/study.flowcyto.json' } },
+    });
+    expect(loadWsRes.error).toBeUndefined();
+    expect(loadWsRes.result.structuredContent.gateCount).toBe(gateCountBefore);
+
+    // 6. outPath in convert & plot writes binary files to disk and returns { outPath, bytes } (no inline base64!)
+    const fcsOutRes: any = engine.handleRequest({
+      jsonrpc: '2.0',
+      id: 8,
+      method: 'tools/call',
+      params: {
+        name: 'convert',
+        arguments: { sampleId: 'donor1.fcs', to: 'fcs31', outPath: 'exports/out.fcs' },
+      },
+    });
+    expect(fcsOutRes.error).toBeUndefined();
+    expect(fcsOutRes.result.structuredContent.outPath).toBe('exports/out.fcs');
+    expect(fcsOutRes.result.structuredContent.bytes).toBeGreaterThan(100);
+    expect(fcsOutRes.result.structuredContent.base64).toBeUndefined();
+    expect(fs.existsSync(path.join(tmpRoot, 'exports', 'out.fcs'))).toBe(true);
+
+    const pdfOutRes: any = engine.handleRequest({
+      jsonrpc: '2.0',
+      id: 9,
+      method: 'tools/call',
+      params: {
+        name: 'plot',
+        arguments: {
+          sampleId: 'donor1.fcs',
+          xChannel: 'FSC-A',
+          yChannel: 'SSC-A',
+          format: 'pdf',
+          outPath: 'exports/scatter.pdf',
+        },
+      },
+    });
+    expect(pdfOutRes.error).toBeUndefined();
+    expect(pdfOutRes.result.structuredContent.outPath).toBe('exports/scatter.pdf');
+    expect(pdfOutRes.result.structuredContent.bytes).toBeGreaterThan(100);
+    expect(
+      fs.readFileSync(path.join(tmpRoot, 'exports', 'scatter.pdf'), 'utf8').startsWith('%PDF-1.4'),
+    ).toBe(true);
+
+    const pngOutRes: any = engine.handleRequest({
+      jsonrpc: '2.0',
+      id: 10,
+      method: 'tools/call',
+      params: {
+        name: 'plot',
+        arguments: {
+          sampleId: 'donor1.fcs',
+          xChannel: 'FSC-A',
+          yChannel: 'SSC-A',
+          format: 'png',
+          outPath: 'exports/scatter.png',
+        },
+      },
+    });
+    expect(pngOutRes.error).toBeUndefined();
+    expect(pngOutRes.result.structuredContent.outPath).toBe('exports/scatter.png');
+    expect(
+      fs.readFileSync(path.join(tmpRoot, 'exports', 'scatter.png')).subarray(0, 4),
+    ).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+    // outPath traversal must be blocked
+    const escapeOut: any = engine.handleRequest({
+      jsonrpc: '2.0',
+      id: 11,
+      method: 'tools/call',
+      params: {
+        name: 'plot',
+        arguments: {
+          sampleId: 'donor1.fcs',
+          xChannel: 'FSC-A',
+          format: 'pdf',
+          outPath: '../../evil.pdf',
+        },
+      },
+    });
+    expect(escapeOut.error.code).toBe(-32003);
+
+    // Verify sample:load events arrived on WS client
+    const wsDeadline = Date.now() + 1500;
+    while (client.messages.length < 2 && Date.now() < wsDeadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    receivedEvents.push(...client.messages);
+    expect(receivedEvents.filter((m) => m.type === 'sample:load').length).toBeGreaterThanOrEqual(2);
+
+    // 7. STDIO CLI with --no-fixtures starts empty
+    const proc = spawn(process.execPath, [MCP_BIN, '--no-ws', '--no-fixtures', '--workspace-root', tmpRoot], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    cleanups.push(() => proc.kill());
+    const resp = await new Promise<any>((resolve, reject) => {
+      let rx = '';
+      const timer = setTimeout(() => reject(new Error('--no-fixtures STDIO timed out')), 5000);
+      proc.stdout.on('data', (chunk: Buffer) => {
+        rx += chunk.toString('utf8');
+        if (rx.includes('\n')) {
+          clearTimeout(timer);
+          resolve(JSON.parse(rx.split('\n')[0]));
+        }
+      });
+      proc.stdin.write(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 99,
+          method: 'resources/read',
+          params: { uri: 'flowcyto://workspace/current' },
+        }) + '\n',
+      );
+    });
+    const emptyWs = JSON.parse(resp.result.contents[0].text);
+    expect(emptyWs.samples).toHaveLength(0);
   });
 });

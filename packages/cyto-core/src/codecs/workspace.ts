@@ -144,7 +144,7 @@ export const FlowCytoWorkspaceSchema = z.object({
       signatures: z.array(z.array(z.number())),
       includeAutofluorescence: z.boolean(),
       conditionNumber: z.number(),
-      method: z.enum(['ols', 'nnls']),
+      method: z.enum(['ols', 'wls', 'nnls']),
     }),
   ),
   layouts: z.array(

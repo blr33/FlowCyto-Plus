@@ -150,7 +150,7 @@ export const TOOL_SCHEMAS = {
     unstainedId: z.string().optional(),
     singleStainMap: z.record(z.string(), z.string()),
     detectors: z.array(z.string()).optional(),
-    method: z.enum(['ols', 'nnls']).optional(),
+    method: z.enum(['ols', 'wls', 'nnls']).optional(),
     includeAutofluorescence: z.boolean().optional(),
     outputSampleId: z.string().optional(),
   }),
@@ -350,7 +350,7 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
   unmix: {
     name: 'unmix',
     description:
-      'Extract full-spectrum reference signatures (with optional Autofluorescence endmember) and unmix via OLS or Lawson-Hanson NNLS.',
+      'Extract full-spectrum reference signatures (with optional Autofluorescence endmember) and unmix via OLS, Weighted Least Squares (WLS), or Lawson-Hanson NNLS.',
     inputSchema: TOOL_SCHEMAS.unmix,
     execute(input, ctx) {
       const ds = getDataset(ctx, input.sampleId);

@@ -4,32 +4,12 @@ import {
   transformColumn,
   resolveChannelIndex,
   buildColormapLut,
-  type FcsDataset,
 } from '@flowcyto/cyto-core';
+import { viewKey } from '../store/model';
 import { useStudio } from '../store/workspaceStore';
 import { run, useResult } from '../store/compute';
 import { num } from './UI';
 const color = (i: number) => 'hsl(' + ((194 + i * 137) % 360) + ' 71% 56%)';
-export function clusterData(data: FcsDataset, indices: Uint32Array, ids: Int32Array, channel: string) {
-  const values = new Float32Array(data.eventCount).fill(-1);
-  indices.forEach((event, i) => (values[event] = ids[i]));
-  return {
-    ...data,
-    channels: [
-      ...data.channels,
-      {
-        ...data.channels[0],
-        index: data.channels.length + 1,
-        name: channel,
-        stain: channel,
-        label: channel,
-        range: Math.max(...ids) + 1,
-        isScatterOrTime: false,
-      },
-    ],
-    columns: [...data.columns, values],
-  };
-}
 export function HighDimExplorer() {
   const s = useStudio(),
     { data } = s;
@@ -43,8 +23,11 @@ export function HighDimExplorer() {
   const [config, set] = useState({ method, cluster, n, channels, id: s.gateId });
   const mask = s.mask(config.id);
   const { value, error } = useResult(
-    () => run('dim', data, config.channels, config.n, config.method, config.cluster, mask),
-    [data, config, mask],
+    async () =>
+      s.ev && (config.id === 'root' || mask)
+        ? run('dim', data, config.channels, config.n, config.method, config.cluster, mask)
+        : undefined,
+    [data, config, mask, !!s.ev],
   );
   const canvas = useRef<HTMLCanvasElement>(null),
     points = useRef<number[][]>([]);
@@ -60,15 +43,18 @@ export function HighDimExplorer() {
     const idx = resolveChannelIndex(data, colorBy);
     const expr =
       colorBy && idx >= 0
-        ? transformColumn(data.columns[idx], defaultTransformForChannel(data.channels[idx], data.modality))
+        ? transformColumn(
+            Float32Array.from(embedding.sampleIndices, (event) => data.columns[idx][event]),
+            defaultTransformForChannel(data.channels[idx], data.modality),
+          )
         : null;
     const lut = buildColormapLut('turbo');
     ctx.clearRect(0, 0, 900, 720);
-    points.current = Array.from(embedding.sampleIndices, (event, i) => {
+    points.current = Array.from(embedding.sampleIndices, (_, i) => {
       const a = 40 + (820 * (x[i] - minX)) / w,
         b = 680 - (640 * (y[i] - minY)) / h,
         id = clusters.clusterIds[i];
-      const k = expr ? 3 * Math.max(0, Math.min(255, Math.round(expr[event] * 255))) : 0;
+      const k = expr ? 3 * Math.max(0, Math.min(255, Math.round(expr[i] * 255))) : 0;
       ctx.fillStyle = expr ? 'rgb(' + lut.slice(k, k + 3).join(',') + ')' : color(id);
       ctx.globalAlpha = selected === id ? 1 : 0.56;
       ctx.beginPath();
@@ -81,32 +67,49 @@ export function HighDimExplorer() {
     if (!value) return;
     const { clusterIds, sampleIndices, method } = value.clusters;
     const channel = 'Cluster_' + Date.now();
-    const next = clusterData(data, sampleIndices, clusterIds, channel);
-    const g = {
-      id: channel,
-      name: method + ' ' + (selected + 1) + ' (sampled)',
-      type: 'range' as const,
-      xChannel: channel,
-      min: selected - 0.5,
-      max: selected + 0.5,
-      parentId: config.id === 'root' ? null : config.id,
-      coordinateSpace: 'raw' as const,
-    };
-    s.setStudy({
-      ...s.study,
-      samples: s.study.samples.map((a, i) =>
-        i === s.index ? { ...a, data: next, gates: [...a.gates, g] } : a,
-      ),
+    void s.task(async () => {
+      const { derived, channel: ch, column } = await run('promote', data, sampleIndices, clusterIds, channel);
+      const tx = { type: 'linear' as const, min: -0.5, max: value.clusters.clusterCount - 0.5 };
+      const sampled = {
+        id: channel + '_sample',
+        name: method + ' subsample',
+        type: 'range' as const,
+        xChannel: channel,
+        xTransform: tx,
+        min: -0.5,
+        max: tx.max,
+        parentId: config.id === 'root' ? null : config.id,
+        coordinateSpace: 'raw' as const,
+        metadata: { rationale: 'Fixed event membership · seed 42 · ' + config.channels.join(', ') },
+      };
+      const g = {
+        ...sampled,
+        id: channel,
+        name: method + ' ' + (selected + 1) + ' (sampled)',
+        min: selected - 0.5,
+        max: selected + 0.5,
+        parentId: sampled.id,
+      };
+      const gates = [...s.gates, sampled, g];
+      const next = { ...data, channels: [...data.channels, ch], columns: [...data.columns, column] };
+      const samples = s.study.samples.map((a, i) =>
+        i === s.index ? { ...a, data: next, derived: [...(a.derived ?? []), derived] } : a,
+      );
+      const views = {
+        ...s.study.views,
+        [viewKey(s.index, g.id)]: s.view,
+        [viewKey(s.index, sampled.id)]: s.view,
+      };
+      s.commit(gates, s.gates, { ...s.study, samples, views });
+      s.select(g.id, gates, s.view);
+      s.setTab('canvas');
+      s.notify(
+        num(value.clusters.clusterSizes[selected]) +
+          ' of ' +
+          num(sampleIndices.length) +
+          ' subsampled events. Membership is frozen.',
+      );
     });
-    s.select(g.id, [...s.gates, g], {
-      type: 'histogram',
-      x: channel,
-      y: data.channels[0].name,
-      tx: { type: 'linear', min: -0.5, max: value.clusters.clusterCount - 0.5 },
-      ty: s.view.ty,
-    });
-    s.setTab('canvas');
-    s.notify('Sampled events only. Cluster labels are session-local.');
   }
   const c = value?.clusters;
   return (
@@ -177,7 +180,7 @@ export function HighDimExplorer() {
                 const r = e.currentTarget.getBoundingClientRect(),
                   x = ((e.clientX - r.left) * 900) / r.width,
                   y = ((e.clientY - r.top) * 720) / r.height;
-                let best = Infinity;
+                let best = 14;
                 for (const [a, b, id] of points.current) {
                   const d = Math.hypot(a - x, b - y);
                   if (d < best) {
@@ -234,7 +237,9 @@ export function HighDimExplorer() {
               </table>
             </div>
             <p>
-              Cluster {selected + 1} · {num(c.clusterSizes[selected])} sampled events
+              Cluster {selected + 1} · {num(c.clusterSizes[selected])} sampled events of{' '}
+              {num(c.sampleIndices.length)} ·{' '}
+              {num((100 * c.clusterSizes[selected]) / c.sampleIndices.length, 1)}% of subsample
             </p>
             <button data-testid="promote-cluster" onClick={promote}>
               Promote Cluster to Gate

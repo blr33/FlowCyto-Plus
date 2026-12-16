@@ -9,9 +9,12 @@ import {
   applyCompensation,
   computeSpilloverFromControls,
   computeSpilloverSpreadingMatrix,
+  createNnlsScratch,
   extractSpectralSignatures,
   parseFcs,
+  solveNnlsFromGram,
   unmixSpectral,
+  writeFcs,
   type FcsDataset,
 } from '../src/index.js';
 
@@ -132,5 +135,74 @@ describe('Fluorescence compensation and full-spectrum OLS/NNLS unmixing', () => 
     afMean /= ols.dataset.eventCount;
     expect(afMean).toBeGreaterThan(1000);
     expect(afMean).toBeLessThan(1800);
+
+    // Run Poisson-weighted WLS unmixing
+    const wls = unmixSpectral(sample, model, 'wls');
+    expect(wls.method).toBe('wls');
+    expect(wls.dataset.keywords.FLOWCYTO_UNMIX_METHOD).toBe('wls');
+    expect(wls.meanRmsResidual).toBeLessThan(90);
+    const wlsAfIdx = wls.dataset.channels.findIndex((c) => c.name === 'Autofluorescence');
+    let wlsAfMean = 0;
+    for (let e = 0; e < wls.dataset.eventCount; e++) wlsAfMean += wls.dataset.columns[wlsAfIdx][e];
+    wlsAfMean /= wls.dataset.eventCount;
+    expect(wlsAfMean).toBeGreaterThan(1000);
+    expect(wlsAfMean).toBeLessThan(1800);
+
+    // Verify preallocated NNLS scratch matches fresh NNLS exactly
+    const G = [new Float64Array([4, 1]), new Float64Array([1, 3])];
+    const c = new Float64Array([5, -2]);
+    const x1 = new Float64Array(2);
+    const x2 = new Float64Array(2);
+    solveNnlsFromGram(G, c, x1);
+    solveNnlsFromGram(G, c, x2, createNnlsScratch(2));
+    expect(x2[0]).toBeCloseTo(x1[0], 10);
+    expect(x2[1]).toBe(0);
+  });
+
+  it('prevents double-compensation on export/re-import and resists single bright aggregate outliers in controls', () => {
+    const bundle = generatePbmcStarterBundle(2000);
+    const raw = parseFcs(bundle.files['PBMC_Healthy_Donor1.fcs']);
+    expect(raw.spillover).toBeDefined();
+
+    // Double-compensation prevention
+    const compDs = applyCompensation(raw, raw.spillover!);
+    expect(compDs.spillover).toBeUndefined();
+    expect(compDs.keywords.$SPILLOVER).toBeUndefined();
+    expect(compDs.keywords.$SPILL).toBeUndefined();
+    expect(compDs.keywords.SPILL).toBeUndefined();
+    expect(compDs.keywords.FLOWCYTO_COMPENSATED).toBe('true');
+    expect(compDs.keywords.FLOWCYTO_APPLIED_SPILLOVER).toBeDefined();
+
+    const exported = writeFcs(compDs, { version: 'FCS3.1' });
+    const reopened = parseFcs(exported);
+    expect(reopened.spillover).toBeUndefined();
+    expect(reopened.keywords.$SPILLOVER).toBeUndefined();
+    expect(reopened.keywords.FLOWCYTO_COMPENSATED).toBe('true');
+
+    // Inject extreme bright aggregate outliers (2,500,000) into single-stain controls
+    const unstained = parseFcs(bundle.files['Unstained_Control.fcs']);
+    const singleStains: Record<string, FcsDataset> = {};
+    for (const ch of PBMC_COMP_CHANNELS) {
+      const safe = ch.replace(/[^a-zA-Z0-9]/g, '');
+      const ctrl = parseFcs(bundle.files[`Comp_${safe}.fcs`]);
+      const cols = ctrl.columns.map((col) => Float32Array.from(col));
+      const pIdx = ctrl.channels.findIndex((c) => c.name === ch);
+      // Spike 3 extreme bright aggregate events that would destroy linear unclipped Otsu
+      cols[pIdx][0] = 2_500_000;
+      cols[pIdx][1] = 3_000_000;
+      cols[pIdx][2] = 4_000_000;
+      singleStains[ch] = { ...ctrl, columns: cols };
+    }
+
+    const comp = computeSpilloverFromControls({
+      unstained,
+      singleStains,
+      channels: PBMC_COMP_CHANNELS,
+    });
+    for (let r = 0; r < 8; r++) {
+      for (let c = 0; c < 8; c++) {
+        expect(Math.abs(comp.spillover[r][c] - PBMC_GROUND_TRUTH_SPILLOVER[r][c])).toBeLessThan(0.025);
+      }
+    }
   });
 });

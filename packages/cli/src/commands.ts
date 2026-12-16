@@ -1,6 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  analyzeCellCycle,
+  analyzeMultiplexBeads,
+  analyzeProliferation,
   applyCompensation,
   applyGateTemplate,
   buildCompensationMatrix,
@@ -48,7 +51,7 @@ import {
   parseCustomTemplatesPack,
   type GatingTemplatePack,
 } from '@flowcyto/cyto-data';
-import { pushWsBridgeEvent, runMcpCli } from '@flowcyto/mcp-server';
+import { pushWsBridgeEvent, resolveWsBridgeEndpoint, runMcpCli } from '@flowcyto/mcp-server';
 import {
   ALL_AGENT_TARGETS,
   installAgentConfigs,
@@ -80,6 +83,7 @@ export interface ParsedCliArgs {
   sync: boolean;
   quiet: boolean;
   workspacePath?: string;
+  wsHost: string;
   wsPort: number;
 }
 
@@ -87,6 +91,7 @@ const VALUE_FLAGS = new Set([
   'workspace',
   'workspace-root',
   'ws-port',
+  'ws-url',
   'min-good',
   'bins',
   'flow-z',
@@ -97,6 +102,7 @@ const VALUE_FLAGS = new Set([
   'method',
   'add',
   'fmo',
+  'unstained',
   'max-fmo-pct',
   'template',
   'format',
@@ -116,6 +122,14 @@ const VALUE_FLAGS = new Set([
   'target',
   'config-dir',
   'gate',
+  'dna-channel',
+  'dye-channel',
+  'max-generations',
+  'undivided-peak',
+  'apc-channel',
+  'pe-channel',
+  'analyte-count',
+  'analyte-names',
 ]);
 
 export function parseCliArgs(argv: string[]): ParsedCliArgs {
@@ -152,7 +166,11 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
   }
 
   const command = positionals.shift() ?? 'help';
-  const wsPort = Number.parseInt(String(flags['ws-port'] ?? '47831'), 10) || 47831;
+  const rawWsPort = typeof flags['ws-port'] === 'string' ? Number.parseInt(flags['ws-port'], 10) : undefined;
+  const wsEndpoint = resolveWsBridgeEndpoint({
+    port: rawWsPort !== undefined && Number.isFinite(rawWsPort) ? rawWsPort : undefined,
+    wsUrl: typeof flags['ws-url'] === 'string' ? flags['ws-url'] : undefined,
+  });
 
   return {
     command,
@@ -162,7 +180,8 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
     sync: Boolean(flags.sync),
     quiet: Boolean(flags.quiet),
     workspacePath: typeof flags.workspace === 'string' ? flags.workspace : undefined,
-    wsPort,
+    wsHost: wsEndpoint.host,
+    wsPort: wsEndpoint.port,
   };
 }
 
@@ -203,10 +222,93 @@ async function maybeSync(
   payload: unknown,
 ): Promise<void> {
   if (!parsed.sync) return;
-  const res = await pushWsBridgeEvent({ type, payload }, { port: parsed.wsPort, timeoutMs: 1500 });
+  const res = await pushWsBridgeEvent(
+    { type, payload },
+    { host: parsed.wsHost, port: parsed.wsPort, timeoutMs: 1500 },
+  );
   if (!res.ok && !parsed.quiet) {
     process.stderr.write(`[flowcyto --sync] warning: ${res.error ?? 'bridge unavailable'}\n`);
   }
+}
+
+/**
+ * Apply the workspace's active compensation matrix (or embedded `$SPILLOVER` if present)
+ * unless the user explicitly passed `--raw`.
+ */
+function maybeCompensateDataset(
+  ds: FcsDataset,
+  ws: FlowCytoWorkspace,
+  rawFlag: boolean,
+): FcsDataset {
+  if (rawFlag) return ds;
+  const sampleRef = ws.samples.find(
+    (s) => s.name === ds.sampleName || s.id === ds.sampleName,
+  );
+  const preferredMat = sampleRef?.compensationId
+    ? ws.compensationMatrices.find((m) => m.id === sampleRef.compensationId)
+    : ws.compensationMatrices[ws.compensationMatrices.length - 1];
+
+  if (preferredMat) {
+    const overlap = preferredMat.channels.filter((ch) =>
+      ds.channels.some((c) => c.name === ch || c.stain === ch),
+    ).length;
+    if (overlap >= 2) {
+      return applyCompensation(ds, preferredMat);
+    }
+  }
+
+  if (ds.spillover) {
+    const embedded = buildCompensationMatrix(
+      ds.spillover,
+      `embedded_${ds.sampleName}`,
+      `${ds.sampleName} Embedded`,
+    );
+    return applyCompensation(ds, embedded);
+  }
+
+  return ds;
+}
+
+/** Parse `--fmo` specifier (`file.fcs` or `CH=file.fcs[,CH2=file2.fcs]`) into a channel-keyed FMO map. */
+function resolveFmoDatasets(
+  ds: FcsDataset,
+  fmoSpec: string,
+  ws: FlowCytoWorkspace,
+  rawFlag: boolean,
+): Record<string, FcsDataset> {
+  const map: Record<string, FcsDataset> = {};
+  const entries = fmoSpec.split(',').map((s) => s.trim()).filter(Boolean);
+  for (const entry of entries) {
+    const eqIdx = entry.indexOf('=');
+    if (eqIdx > 0 && !fs.existsSync(path.resolve(entry))) {
+      const chKey = entry.slice(0, eqIdx).trim();
+      const filePath = entry.slice(eqIdx + 1).trim();
+      const fmoDs = maybeCompensateDataset(loadDatasetFile(filePath), ws, rawFlag);
+      map[chKey] = fmoDs;
+      continue;
+    }
+    const fmoDs = maybeCompensateDataset(loadDatasetFile(entry), ws, rawFlag);
+    const base = path.basename(entry, path.extname(entry)).toLowerCase();
+    const normBase = base.replace(/[^a-z0-9]/g, '');
+    const matched = ds.channels.find((c) => {
+      if (c.isScatterOrTime) return false;
+      const normName = c.name.toLowerCase().replace(/[^a-z0-9]/g, '');
+      const baseName = c.name.toLowerCase().replace(/[-_][ahw]$/i, '').replace(/[^a-z0-9]/g, '');
+      const normStain = c.stain.toLowerCase().replace(/[^a-z0-9]/g, '');
+      return (
+        (normName.length >= 2 && normBase.includes(normName)) ||
+        (baseName.length >= 2 && normBase.includes(baseName)) ||
+        (normStain.length >= 2 && normBase.includes(normStain))
+      );
+    });
+    if (matched) {
+      map[matched.name] = fmoDs;
+      if (matched.stain) map[matched.stain] = fmoDs;
+    } else {
+      map[path.basename(entry)] = fmoDs;
+    }
+  }
+  return map;
 }
 
 function emitOutput(parsed: ParsedCliArgs, data: unknown, humanText: string): void {
@@ -255,10 +357,13 @@ Commands:
   qc <files...>                 PeacoQC time-series QC (--min-good 0.85, exit 3 on fail)
   compensate <sample>           Compute/apply compensation (--controls <dir> | --matrix <file>)
   unmix <sample>                Full-spectrum OLS/NNLS unmixing (--controls <dir> --method nnls)
-  gate <sample>                 Propose, add, evaluate gates, or audit FMO (--propose | --fmo)
-  apply-template <files...>     Headless batch template pipeline (--template <id|json> --out <dir>)
-  stats <files...>              Population stats (--format table|csv|tsv|prism|json)
+  gate <sample>                 Propose, add, evaluate gates, or audit FMO (--propose [--fmo <f>] [--unstained <f>])
+  apply-template <files...>     Headless batch template pipeline (--template <id|json> --out <dir> [--raw])
+  stats <files...>              Population stats (--format table|csv|tsv|prism|json [--raw])
   dimred <sample>               PCA, UMAP, FlowSOM, or Leiden (--method pca|umap|flowsom|leiden)
+  cell-cycle <sample>           DNA content cell-cycle model (--dna-channel <ch> [--gate <id>])
+  proliferation <sample>        CFSE/CTV generation proliferation model (--dye-channel <ch> [--max-generations <n>])
+  bead-assay <sample>           Multiplex cytokine bead assay (--apc-channel <ch> --pe-channel <ch>)
   plot <sample>                 Export plot (--x <ch> [--y <ch>] --format svg|png|pdf|ascii)
   convert <input>               Convert to fcs31|csv|anndata|r-script|wsp|gatingml|acs
   migrate <input>               Migrate FlowJo .wsp / Gating-ML / matrices to .flowcyto.json
@@ -323,7 +428,10 @@ export async function runCli(argv: string[]): Promise<number> {
           asciiPlot: ascii,
         };
       });
-      await maybeSync(parsed, 'sample:load', summaries[0]);
+      await maybeSync(parsed, 'sample:load', {
+        ...summaries[0],
+        samplePath: path.resolve(summaries[0].file),
+      });
       const payload = summaries.length === 1 ? summaries[0] : { files: summaries };
       const human = summaries
         .map(
@@ -368,7 +476,14 @@ export async function runCli(argv: string[]): Promise<number> {
         };
       });
       const allPassed = results.every((r) => r.passed);
-      await maybeSync(parsed, 'qc:highlight', { allPassed, results });
+      await maybeSync(parsed, 'qc:highlight', {
+        allPassed,
+        sampleName: results[0]?.sampleName,
+        samplePath: results[0] ? path.resolve(results[0].file) : undefined,
+        qc: results[0],
+        anomalousIntervals: results[0]?.anomalousIntervals ?? [],
+        results,
+      });
       const payload = { allPassed, minGoodFraction: minGood, results };
       const human = results
         .map(
@@ -418,12 +533,25 @@ export async function runCli(argv: string[]): Promise<number> {
       }
 
       const compensated = applyCompensation(ds, comp);
+      const ws = loadWorkspaceOrNew(parsed.workspacePath);
+      ws.compensationMatrices = [
+        ...ws.compensationMatrices.filter((m) => m.id !== comp.id),
+        comp,
+      ];
+      saveWorkspaceIfRequested(parsed.workspacePath, ws);
       const outPath = strFlag(flags, 'out');
       if (outPath) {
         fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
         fs.writeFileSync(path.resolve(outPath), writeFcs(compensated, { version: 'FCS3.1' }));
       }
-      await maybeSync(parsed, 'workspace:update', { tool: 'compensate', sample: ds.sampleName });
+      await maybeSync(parsed, 'workspace:update', {
+        tool: 'compensate',
+        sampleName: ds.sampleName,
+        samplePath: path.resolve(positionals[0]),
+        compensationMatrix: comp,
+        gates: ws.gates,
+        workspace: ws,
+      });
       const payload = {
         sampleName: ds.sampleName,
         channels: comp.channels,
@@ -473,12 +601,24 @@ export async function runCli(argv: string[]): Promise<number> {
         method,
       });
       const res = unmixSpectral(ds, model, method);
+      const ws = loadWorkspaceOrNew(parsed.workspacePath);
+      ws.unmixingModels = [...ws.unmixingModels.filter((m) => m.id !== model.id), model];
+      saveWorkspaceIfRequested(parsed.workspacePath, ws);
       const outPath = strFlag(flags, 'out');
       if (outPath) {
         fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
         fs.writeFileSync(path.resolve(outPath), writeFcs(res.dataset, { version: 'FCS3.1' }));
       }
-      await maybeSync(parsed, 'workspace:update', { tool: 'unmix', method, endmembers: model.endmembers });
+      await maybeSync(parsed, 'workspace:update', {
+        tool: 'unmix',
+        sampleName: ds.sampleName,
+        samplePath: path.resolve(positionals[0]),
+        method,
+        endmembers: model.endmembers,
+        unmixingModel: model,
+        gates: ws.gates,
+        workspace: ws,
+      });
       const payload = {
         sampleName: ds.sampleName,
         method,
@@ -497,21 +637,79 @@ export async function runCli(argv: string[]): Promise<number> {
 
     case 'gate': {
       if (positionals.length === 0) {
-        throw new CliError('Usage: flowcyto gate <sample.fcs> [--propose | --add <json> | --fmo <fmo.fcs>]', EXIT_USAGE);
+        throw new CliError(
+          'Usage: flowcyto gate <sample.fcs> [--propose [--fmo <fmo.fcs>] [--unstained <file.fcs>] | --add <json> | --fmo <fmo.fcs>]',
+          EXIT_USAGE,
+        );
       }
+      const samplePath = path.resolve(positionals[0]);
+      const rawFlag = Boolean(flags.raw);
       const ds = loadDatasetFile(positionals[0]);
       const ws = loadWorkspaceOrNew(parsed.workspacePath);
 
       if (flags.propose) {
-        const proposals = proposeGatingStrategy(ds, { transforms: ws.transforms });
+        const unstainedPath = strFlag(flags, 'unstained');
+        const unstainedDataset = unstainedPath
+          ? maybeCompensateDataset(loadDatasetFile(unstainedPath), ws, rawFlag)
+          : undefined;
+        const fmoSpec = strFlag(flags, 'fmo');
+        const fmoDatasets = fmoSpec ? resolveFmoDatasets(ds, fmoSpec, ws, rawFlag) : undefined;
+
+        const proposals = proposeGatingStrategy(ds, {
+          transforms: ws.transforms,
+          unstainedDataset,
+          fmoDatasets,
+        });
         ws.gates = proposals.map((p) => p.gate);
         saveWorkspaceIfRequested(parsed.workspacePath, ws);
-        await maybeSync(parsed, 'gate:propose', { sampleName: ds.sampleName, proposals });
+
+        // If FMO controls were provided, also audit matching proposed gates for leakage
+        const fmoChecks: ReturnType<typeof checkFmoBoundary>[] = [];
+        if (fmoDatasets) {
+          const maxFmoPct = numFlag(flags, 'max-fmo-pct', 1.0);
+          for (const p of proposals) {
+            if (p.gate.type === 'boolean') continue;
+            const ch = p.gate.xChannel;
+            const fmoDs =
+              fmoDatasets[ch] ??
+              Object.entries(fmoDatasets).find(
+                ([k]) => k.toLowerCase() === ch.toLowerCase(),
+              )?.[1];
+            if (fmoDs) {
+              fmoChecks.push(
+                checkFmoBoundary({
+                  fmoDataset: fmoDs,
+                  gate: p.gate,
+                  allGates: ws.gates,
+                  maxAllowedPct: maxFmoPct,
+                  transforms: ws.transforms,
+                }),
+              );
+            }
+          }
+        }
+
+        await maybeSync(parsed, 'gate:propose', {
+          sampleName: ds.sampleName,
+          samplePath,
+          gates: ws.gates,
+          proposals,
+          fmoChecks: fmoChecks.length > 0 ? fmoChecks : undefined,
+          workspace: ws,
+        });
         emitOutput(
           parsed,
-          { sampleName: ds.sampleName, proposedCount: proposals.length, proposals },
+          {
+            sampleName: ds.sampleName,
+            proposedCount: proposals.length,
+            proposals,
+            ...(fmoChecks.length > 0 ? { fmoChecks } : {}),
+          },
           proposals
-            .map((p) => `${p.gate.id}: ${p.gate.name} (${p.estimatedCount} events, ${p.estimatedPctParent}% parent, conf=${p.confidence})`)
+            .map(
+              (p) =>
+                `${p.gate.id}: ${p.gate.name} (${p.estimatedCount} events, ${p.estimatedPctParent}% parent, conf=${p.confidence})`,
+            )
             .join('\n'),
         );
         return EXIT_OK;
@@ -539,7 +737,10 @@ export async function runCli(argv: string[]): Promise<number> {
         const targetGate =
           (gateId ? ws.gates.find((g) => g.id === gateId) : ws.gates[ws.gates.length - 1]) ?? null;
         if (!targetGate) {
-          throw new CliError('No gate found in workspace to audit against FMO (use --add or --workspace)', EXIT_USAGE);
+          throw new CliError(
+            'No gate found in workspace to audit against FMO (use --add or --workspace)',
+            EXIT_USAGE,
+          );
         }
         const fmoRes = checkFmoBoundary({
           fmoDataset: fmoDs,
@@ -548,12 +749,28 @@ export async function runCli(argv: string[]): Promise<number> {
           maxAllowedPct: numFlag(flags, 'max-fmo-pct', 1.0),
           transforms: ws.transforms,
         });
+        await maybeSync(parsed, 'workspace:update', {
+          tool: 'gate',
+          action: 'check_fmo',
+          sampleName: ds.sampleName,
+          samplePath,
+          gates: ws.gates,
+          workspace: ws,
+          fmoCheck: fmoRes,
+        });
         emitOutput(parsed, fmoRes, fmoRes.message);
         return EXIT_OK;
       }
 
       const ev = evaluateGateDag(ds, ws.gates, { transforms: ws.transforms });
-      await maybeSync(parsed, 'workspace:update', { tool: 'gate', counts: Object.fromEntries(ev.counts) });
+      await maybeSync(parsed, 'workspace:update', {
+        tool: 'gate',
+        sampleName: ds.sampleName,
+        samplePath,
+        gates: ws.gates,
+        workspace: ws,
+        counts: Object.fromEntries(ev.counts),
+      });
       const payload = {
         sampleName: ds.sampleName,
         gateCount: ws.gates.length,
@@ -573,7 +790,7 @@ export async function runCli(argv: string[]): Promise<number> {
       const templateArg = strFlag(flags, 'template');
       if (positionals.length === 0 || !templateArg) {
         throw new CliError(
-          'Usage: flowcyto apply-template <files...> --template <id-or-json> [--out <dir>]',
+          'Usage: flowcyto apply-template <files...> --template <id-or-json> [--out <dir>] [--raw]',
           EXIT_USAGE,
         );
       }
@@ -588,15 +805,25 @@ export async function runCli(argv: string[]): Promise<number> {
         throw new CliError(`Unknown template "${templateArg}"`, EXIT_USAGE);
       }
 
+      const ws = loadWorkspaceOrNew(parsed.workspacePath);
+      const rawFlag = Boolean(flags.raw);
       const files = positionals.flatMap(listFcsFiles);
       const outDir = strFlag(flags, 'out');
       if (outDir) fs.mkdirSync(path.resolve(outDir), { recursive: true });
 
+      let lastGates: GateNode[] = [];
+      let lastSampleName = '';
+      let lastSamplePath = '';
       const batchResults = files.map((fp) => {
-        const ds = loadDatasetFile(fp);
-        const applied = applyGateTemplate(ds, pack!);
+        const rawDs = loadDatasetFile(fp);
+        const ds = maybeCompensateDataset(rawDs, ws, rawFlag);
+        const applied = applyGateTemplate(ds, pack!, { transforms: ws.transforms });
+        lastGates = applied.gates;
+        lastSampleName = ds.sampleName;
+        lastSamplePath = path.resolve(fp);
         const stats = computePopulationStats(ds, applied.gates, {
           evaluation: applied.evaluation,
+          transforms: ws.transforms,
         });
         if (outDir) {
           const base = path.basename(fp, path.extname(fp));
@@ -609,10 +836,24 @@ export async function runCli(argv: string[]): Promise<number> {
         return {
           file: fp,
           sampleName: ds.sampleName,
+          compensated: !rawFlag && ds !== rawDs,
           appliedGates: applied.gates.length,
           skippedSteps: applied.skippedSteps,
           counts: Object.fromEntries(applied.evaluation.counts.entries()),
         };
+      });
+
+      if (lastGates.length > 0) {
+        ws.gates = lastGates;
+        saveWorkspaceIfRequested(parsed.workspacePath, ws);
+      }
+      await maybeSync(parsed, 'workspace:update', {
+        tool: 'apply_template',
+        templateId: pack.id,
+        sampleName: lastSampleName,
+        samplePath: lastSamplePath,
+        gates: lastGates,
+        workspace: ws,
       });
 
       const payload = { templateId: pack.id, sampleCount: batchResults.length, samples: batchResults };
@@ -626,20 +867,25 @@ export async function runCli(argv: string[]): Promise<number> {
 
     case 'stats': {
       if (positionals.length === 0) {
-        throw new CliError('Usage: flowcyto stats <files...> [--format table|csv|tsv|prism|json]', EXIT_USAGE);
+        throw new CliError(
+          'Usage: flowcyto stats <files...> [--format table|csv|tsv|prism|json] [--raw]',
+          EXIT_USAGE,
+        );
       }
       const ws = loadWorkspaceOrNew(parsed.workspacePath);
+      const rawFlag = Boolean(flags.raw);
       const format = strFlag(flags, 'format') ?? (parsed.json ? 'json' : 'table');
       const channels = strFlag(flags, 'channels')?.split(',').map((s) => s.trim()).filter(Boolean);
       const files = positionals.flatMap(listFcsFiles);
 
       const perSample = files.map((fp) => {
-        const ds = loadDatasetFile(fp);
+        const rawDs = loadDatasetFile(fp);
+        const ds = maybeCompensateDataset(rawDs, ws, rawFlag);
         const stats = computePopulationStats(ds, ws.gates, {
           channels,
           transforms: ws.transforms,
         });
-        return { sampleName: ds.sampleName, stats };
+        return { sampleName: ds.sampleName, compensated: !rawFlag && ds !== rawDs, stats };
       });
 
       if (format === 'csv' || format === 'tsv') {
@@ -722,6 +968,91 @@ export async function runCli(argv: string[]): Promise<number> {
       return EXIT_OK;
     }
 
+    case 'cell-cycle': {
+      if (positionals.length === 0) {
+        throw new CliError(
+          'Usage: flowcyto cell-cycle <sample.fcs> [--dna-channel <ch>] [--gate <id>] [--workspace <file>] [--json]',
+          EXIT_USAGE,
+        );
+      }
+      const ws = loadWorkspaceOrNew(parsed.workspacePath);
+      const ds = loadDatasetFile(positionals[0]);
+      const gateId = strFlag(flags, 'gate');
+      let mask: Uint8Array | null = null;
+      if (gateId) {
+        const ev = evaluateGateDag(ds, ws.gates, { transforms: ws.transforms });
+        mask = ev.masks.get(gateId) ?? null;
+      }
+      const res = analyzeCellCycle(ds, {
+        dnaChannel: strFlag(flags, 'dna-channel'),
+        mask,
+      });
+      emitOutput(
+        parsed,
+        { sampleName: ds.sampleName, ...res },
+        `${ds.sampleName} (${res.dnaChannel}): G0/G1=${res.pctG0G1.toFixed(1)}%, S=${res.pctS.toFixed(1)}%, G2/M=${res.pctG2M.toFixed(1)}%, G2/G1=${res.g2g1Ratio.toFixed(2)}, CV_G1=${res.cvG1.toFixed(2)}%`,
+      );
+      return EXIT_OK;
+    }
+
+    case 'proliferation': {
+      if (positionals.length === 0) {
+        throw new CliError(
+          'Usage: flowcyto proliferation <sample.fcs> [--dye-channel <ch>] [--max-generations <n>] [--undivided-peak <v>] [--gate <id>] [--json]',
+          EXIT_USAGE,
+        );
+      }
+      const ws = loadWorkspaceOrNew(parsed.workspacePath);
+      const ds = loadDatasetFile(positionals[0]);
+      const gateId = strFlag(flags, 'gate');
+      let mask: Uint8Array | null = null;
+      if (gateId) {
+        const ev = evaluateGateDag(ds, ws.gates, { transforms: ws.transforms });
+        mask = ev.masks.get(gateId) ?? null;
+      }
+      const res = analyzeProliferation(ds, {
+        dyeChannel: strFlag(flags, 'dye-channel'),
+        maxGenerations: numFlag(flags, 'max-generations'),
+        undividedPeak: numFlag(flags, 'undivided-peak'),
+        mask,
+      });
+      emitOutput(
+        parsed,
+        { sampleName: ds.sampleName, ...res },
+        `${ds.sampleName} (${res.dyeChannel}): DivIdx=${res.divisionIndex.toFixed(3)}, ProlifIdx=${res.proliferationIndex.toFixed(3)}, %Divided=${res.percentDivided.toFixed(1)}% (${res.generations.length} generations)`,
+      );
+      return EXIT_OK;
+    }
+
+    case 'bead-assay': {
+      if (positionals.length === 0) {
+        throw new CliError(
+          'Usage: flowcyto bead-assay <sample.fcs> [--apc-channel <ch>] [--pe-channel <ch>] [--analyte-count <n>] [--analyte-names a,b,c] [--json]',
+          EXIT_USAGE,
+        );
+      }
+      const ds = loadDatasetFile(positionals[0]);
+      const analyteNames = strFlag(flags, 'analyte-names')
+        ?.split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = analyzeMultiplexBeads(ds, {
+        apcChannel: strFlag(flags, 'apc-channel'),
+        peChannel: strFlag(flags, 'pe-channel'),
+        analyteCount: numFlag(flags, 'analyte-count'),
+        analyteNames,
+      });
+      const human = [
+        `${ds.sampleName} (${res.apcChannel} -> ${res.peChannel}, ${res.analytes.length} analytes):`,
+        ...res.analytes.map(
+          (a) =>
+            `  ${a.name.padEnd(16)} count=${String(a.count).padStart(5)}  median=${a.peMedian.toFixed(1).padStart(8)}  gMFI=${a.peGMFI.toFixed(1).padStart(8)}  rCV=${a.peRCV.toFixed(1)}%`,
+        ),
+      ].join('\n');
+      emitOutput(parsed, { sampleName: ds.sampleName, ...res }, human);
+      return EXIT_OK;
+    }
+
     case 'plot': {
       if (positionals.length === 0) {
         throw new CliError('Usage: flowcyto plot <sample.fcs> --x <ch> [--y <ch>] [--format svg|png|pdf|ascii]', EXIT_USAGE);
@@ -735,7 +1066,13 @@ export async function runCli(argv: string[]): Promise<number> {
       const plotType = strFlag(flags, 'plot-type') as 'density' | 'contour' | 'histogram' | undefined;
       const outPath = strFlag(flags, 'out');
 
-      await maybeSync(parsed, 'plot:focus', { sampleName: ds.sampleName, xChannel, yChannel });
+      await maybeSync(parsed, 'plot:focus', {
+        sampleName: ds.sampleName,
+        samplePath: path.resolve(positionals[0]),
+        channel: xChannel,
+        xChannel,
+        yChannel,
+      });
 
       if (format === 'ascii') {
         const ascii = renderAsciiPlot(ds, { xChannel, yChannel });
@@ -892,11 +1229,24 @@ export async function runCli(argv: string[]): Promise<number> {
       if (positionals.length < 2) {
         throw new CliError('Usage: flowcyto diff <a.fcs|a.flowcyto.json> <b.fcs|b.flowcyto.json>', EXIT_USAGE);
       }
-      const [aPath, bPath] = positionals;
-      const isWs = aPath.endsWith('.json') && bPath.endsWith('.json');
+      // Git external diff driver invokes: <path> <old-file> <old-hex> <old-mode> <new-file> <new-hex> <new-mode>
+      const isGitDriver = positionals.length === 7;
+      const logicalPath = isGitDriver ? positionals[0] : undefined;
+      const aPath = isGitDriver ? positionals[1] : positionals[0];
+      const bPath = isGitDriver ? positionals[4] : positionals[1];
+
+      const isWs =
+        Boolean(logicalPath && logicalPath.toLowerCase().endsWith('.json')) ||
+        (aPath.toLowerCase().endsWith('.json') && bPath.toLowerCase().endsWith('.json'));
       if (isWs) {
-        const wsA = parseWorkspaceJson(fs.readFileSync(path.resolve(aPath), 'utf8'));
-        const wsB = parseWorkspaceJson(fs.readFileSync(path.resolve(bPath), 'utf8'));
+        const readWsOrEmpty = (p: string): FlowCytoWorkspace => {
+          if (p === '/dev/null' || p.toLowerCase() === 'nul') {
+            return createEmptyWorkspace(logicalPath ?? 'empty');
+          }
+          return parseWorkspaceJson(fs.readFileSync(path.resolve(p), 'utf8'));
+        };
+        const wsA = readWsOrEmpty(aPath);
+        const wsB = readWsOrEmpty(bPath);
         const diff = diffWorkspaces(wsA, wsB);
         emitOutput(
           parsed,
@@ -924,8 +1274,10 @@ export async function runCli(argv: string[]): Promise<number> {
       const passthrough: string[] = [];
       if (flags.http) passthrough.push('--http');
       if (flags['no-ws']) passthrough.push('--no-ws');
+      if (flags['no-fixtures']) passthrough.push('--no-fixtures');
       if (strFlag(flags, 'port')) passthrough.push('--port', strFlag(flags, 'port')!);
       if (strFlag(flags, 'ws-port')) passthrough.push('--ws-port', strFlag(flags, 'ws-port')!);
+      if (strFlag(flags, 'ws-url')) passthrough.push('--ws-url', strFlag(flags, 'ws-url')!);
       if (strFlag(flags, 'token')) passthrough.push('--token', strFlag(flags, 'token')!);
       if (strFlag(flags, 'workspace-root')) {
         passthrough.push('--workspace-root', strFlag(flags, 'workspace-root')!);

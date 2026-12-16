@@ -21,6 +21,40 @@ export interface QcOptions {
   channels?: string[];
 }
 
+const ACQUISITION_COUNTER_RE =
+  /^(time|event[\s_-]*#|event[\s_-]*num(?:ber)?|event[\s_-]*id|index|sample[\s_-]*id)$/i;
+
+const NON_SIGNAL_QC_RE =
+  /^(time|fsc|ssc|fs|ss|event[\s_-]*length|event[\s_-]*#|event[\s_-]*num(?:ber)?|event[\s_-]*id|index|sample[\s_-]*id|center|offset|width|residual)/i;
+
+/**
+ * Detect strictly or near-monotonically increasing acquisition counter columns
+ * (e.g., BD Aria/FACSDiva `Event #`, acquisition index, or time-like counters)
+ * where >= 98% of consecutive steps are non-decreasing and > 50% of values are unique.
+ */
+function isMonotonicCounterColumn(col: Float32Array): boolean {
+  const n = col.length;
+  if (n < 20) return false;
+  let nonDecreasing = 0;
+  let strictlyIncreasing = 0;
+  for (let i = 1; i < n; i++) {
+    const prev = col[i - 1];
+    const curr = col[i];
+    if (curr >= prev) nonDecreasing++;
+    if (curr > prev) strictlyIncreasing++;
+  }
+  if (nonDecreasing / (n - 1) < 0.98) return false;
+  if (strictlyIncreasing / (n - 1) > 0.52) return true;
+  const step = n > 50_000 ? Math.floor(n / 50_000) : 1;
+  const uniq = new Set<number>();
+  let sampled = 0;
+  for (let i = 0; i < n; i += step) {
+    uniq.add(col[i]);
+    sampled++;
+  }
+  return uniq.size > 0.5 * sampled;
+}
+
 function median(arr: Float64Array): number {
   if (arr.length === 0) return 0;
   const sorted = Float64Array.from(arr).sort();
@@ -79,7 +113,12 @@ export function runTimeSeriesQc(dataset: FcsDataset, options: QcOptions = {}): Q
     for (let i = 0; i < n; i++) timeCol[i] = i;
   }
 
-  // Determine signal channels to monitor
+  // Pre-detect monotonic acquisition counter columns so they are excluded from both signal-drift & margin QC
+  const monotonicFlags = dataset.channels.map((ch, i) =>
+    ACQUISITION_COUNTER_RE.test(ch.name.trim()) || isMonotonicCounterColumn(dataset.columns[i]),
+  );
+
+  // Determine signal channels to monitor (exclude Time, scatter, acquisition metadata, and monotonic counters)
   const monitoredIndices: number[] = [];
   if (options.channels && options.channels.length > 0) {
     for (const name of options.channels) {
@@ -89,7 +128,10 @@ export function runTimeSeriesQc(dataset: FcsDataset, options: QcOptions = {}): Q
   } else {
     for (let i = 0; i < dataset.channels.length; i++) {
       const ch = dataset.channels[i];
-      if (!ch.isScatterOrTime) monitoredIndices.push(i);
+      if (ch.isScatterOrTime) continue;
+      if (NON_SIGNAL_QC_RE.test(ch.name.trim())) continue;
+      if (monotonicFlags[i]) continue;
+      monitoredIndices.push(i);
     }
   }
 
@@ -99,7 +141,7 @@ export function runTimeSeriesQc(dataset: FcsDataset, options: QcOptions = {}): Q
   if (checkMargins) {
     for (let c = 0; c < dataset.channels.length; c++) {
       const ch = dataset.channels[c];
-      if (/^time$/i.test(ch.name)) continue;
+      if (/^time$/i.test(ch.name) || monotonicFlags[c]) continue;
       const col = dataset.columns[c];
       const upperMargin = ch.range * 0.999;
       const isScatter = /^(FSC|SSC|FS|SS)/i.test(ch.name);

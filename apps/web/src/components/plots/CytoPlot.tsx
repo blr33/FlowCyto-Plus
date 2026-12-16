@@ -11,13 +11,13 @@ import { run, useResult } from '../../store/compute';
 import type { jobs, View } from '../../workers/engine';
 import { useStudio, viewFor } from '../../store/workspaceStore';
 import { GateOverlay } from './GateOverlay';
-import { pct } from '../UI';
+import { quadrantLabels } from '../../store/gates';
 
 type Raster = ReturnType<typeof jobs.plot>;
 export function paint(canvas: HTMLCanvasElement, r: Raster, lutName: ColormapName, v: View, light: boolean) {
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
-  const size = r.lines || r.contours ? 768 : 256;
+  const size = r.lines || r.contours ? 768 : Math.sqrt(r.counts.length);
   canvas.width = canvas.height = size;
   const lut = buildColormapLut(lutName);
   if (r.lines) {
@@ -43,13 +43,13 @@ export function paint(canvas: HTMLCanvasElement, r: Raster, lutName: ColormapNam
   }
   const { counts, density, contours } = r;
   if (!contours) {
-    const img = ctx.createImageData(256, 256);
+    const img = ctx.createImageData(size, size);
     let max = 0;
     if (density) for (const z of density) max = Math.max(max, z);
     for (let i = 0; i < counts.length; i++) {
       const z = density?.[i] ?? counts[i];
       if (!z || (!counts[i] && z < 0.042)) continue;
-      const off = (i ^ 0xff00) * 4;
+      const off = (i ^ (size * (size - 1))) * 4;
       if (!density)
         img.data.set(
           r.overlay?.[i] ? [241, 153, 47, 255] : light ? [50, 65, 109, 180] : [204, 207, 231, 180],
@@ -120,9 +120,8 @@ export function CytoPlot({
     { data, light } = s;
   const canvas = useRef<HTMLCanvasElement>(null);
   const drawing = !small && s.tool !== 'select';
-  const parent = drawing ? gate?.id : gate?.parentId;
-  const mask = s.mask(parent),
-    selected = s.mask(gate?.id);
+  const selected = s.mask(gate?.id);
+  const overlay = v.type === 'dot' || v.type === 'ridge';
   const hist = v.type === 'histogram' || v.type === 'ridge';
   const x = data.channels[resolveChannelIndex(data, v.x)],
     y = data.channels[resolveChannelIndex(data, v.y)];
@@ -131,21 +130,27 @@ export function CytoPlot({
     gate.type !== 'boolean' &&
     resolveChannelIndex(data, gate.xChannel) === x?.index - 1 &&
     (gate.type === 'range' || (!hist && resolveChannelIndex(data, gate.yChannel) === y?.index - 1));
+  // When viewing a gate on its defining axes, plot its parent population so all sibling
+  // clusters (e.g. all 4 quadrants, doublets vs singlets) remain visible around the boundary.
+  // When viewing a 1D histogram of a 2D gate or exploring other axes, plot the selected child.
+  // A tool change never alters which population is plotted.
+  const mask = overlay || compatible ? s.mask(gate?.parentId) : selected;
   const original = viewFor(data, gate);
   const shown = compatible && !drawing ? gate : undefined;
-  // Preserve identity only for bit-identical parent masks. Equal counts alone
-  // do not imply the same set of events after a gate edit.
-  const stable = useRef<Uint8Array>(undefined);
-  if (
-    mask !== stable.current &&
-    (!mask || mask.length !== stable.current?.length || mask.some((b, i) => b !== stable.current![i]))
-  )
-    stable.current = mask;
-  const overlay = v.type === 'dot' || v.type === 'ridge';
+  const ready = !!s.ev && (!gate || !!selected);
   const { value, error } = useResult(
-    () => run('plot', data, v, mask, selected),
-    [data, JSON.stringify(v), stable.current, overlay ? selected : null],
-    true,
+    async () =>
+      ready
+        ? run(
+            'plot',
+            data,
+            v,
+            mask,
+            overlay ? selected : undefined,
+            !small && v.type === 'density' ? 512 : 256,
+          )
+        : undefined,
+    [data, ready, small, JSON.stringify(v), mask, overlay ? selected : null],
   );
   useEffect(() => {
     if (canvas.current && value) paint(canvas.current, value, lut, v, light);
@@ -159,7 +164,24 @@ export function CytoPlot({
           <Ticks spec={v.tx} small={small} />
           {!hist && <Ticks spec={v.ty} y small={small} />}
         </svg>
-        <canvas ref={canvas} aria-label={v.x + ' by ' + v.y} className="absolute inset-0 w-full h-full" />
+        <canvas
+          data-events={value?.events}
+          ref={canvas}
+          aria-label={v.x + ' by ' + v.y}
+          className="absolute inset-0 w-full h-full"
+        />
+        {!small &&
+          value &&
+          (value.edgeX > value.events * 0.01 || (!hist && value.edgeY > value.events * 0.01)) && (
+            <code className="marginPill" title="Fraction of plotted events at or beyond the axis limits">
+              Edge{' '}
+              {value.edgeX > value.events * 0.01 &&
+                'X ' + ((100 * value.edgeX) / value.events).toFixed(1) + '% '}
+              {!hist &&
+                value.edgeY > value.events * 0.01 &&
+                'Y ' + ((100 * value.edgeY) / value.events).toFixed(1) + '%'}
+            </code>
+          )}
         {error && <span className="warn">{error}</span>}
         {fmo !== undefined && (
           <div className="threshold" style={{ bottom: fmo * 100 + '%' }}>
@@ -168,27 +190,19 @@ export function CytoPlot({
         )}
         {shown?.type === 'quadrant' &&
           !small &&
-          s.gates
-            .filter(
-              (g) =>
-                g.type === 'quadrant' &&
-                g.xChannel === shown.xChannel &&
-                g.yChannel === shown.yChannel &&
-                g.parentId === shown.parentId,
-            )
-            .map(
-              (g) =>
-                g.type === 'quadrant' && (
-                  <button
-                    key={g.id}
-                    title={'Double-click to open ' + g.name}
-                    onDoubleClick={() => s.openPlot(g.id, v)}
-                    className={'quad ' + g.region + (g.id === shown.id ? ' picked' : '')}
-                  >
-                    {g.region}　{pct(s.count(g.id), s.count(parent))}
-                  </button>
-                ),
-            )}
+          quadrantLabels(s.gates, shown, s.count).map(
+            ({ g, label }) =>
+              g.type === 'quadrant' && (
+                <button
+                  key={g.id}
+                  title={'Double-click to open ' + g.name}
+                  onDoubleClick={() => s.openPlot(g.id, v)}
+                  className={'quad ' + g.region + (g.id === shown.id ? ' picked' : '')}
+                >
+                  {g.region}　{label}
+                </button>
+              ),
+          )}
         <GateOverlay saved={original} current={v} gate={shown} studio={small ? undefined : s} />
         <b className="xlabel">{axes(x.name, x.stain)}</b>
         <b className="ylabel">

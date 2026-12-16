@@ -15,6 +15,8 @@ import {
   computePopulationStats,
   computeStainIndex,
   evaluateGateDag,
+  exportPrismPzfx,
+  exportStatsTable,
   invertMatrix,
   parseFcs,
   type FcsDataset,
@@ -300,7 +302,7 @@ describe('Adversarial scientific, codec, and numerical edge cases', () => {
     ).toThrow(/Cycle detected/);
   });
 
-  it('(f) returns safe finite zeros (no NaN or Infinity) for 0-event empty gate statistics', () => {
+  it('(f) returns NaN (not fake zeros) for undefined 0-event empty gate statistics and blank CSV/Prism cells', () => {
     const ds: FcsDataset = {
       version: 'FCS3.1',
       keywords: { $PAR: '2', $TOT: '20' },
@@ -384,16 +386,28 @@ describe('Adversarial scientific, codec, and numerical edge cases', () => {
           ch.p75,
           ch.p95,
         ]) {
-          expect(Number.isFinite(metric)).toBe(true);
-          expect(metric).toBe(0);
+          expect(Number.isNaN(metric)).toBe(true);
         }
       }
     }
 
+    // Exported CSV/TSV must emit empty cells (never "0" or "NaN") for 0-event channel stats
+    const csv = exportStatsTable(stats, 'csv', ds.sampleName);
+    expect(csv).not.toContain('NaN');
+    const emptyRow = csv.trim().split('\n')[2];
+    const cols = emptyRow.split(',');
+    // Trailing 8 columns = 2 channels x (MFI, gMFI, Median, rSD) must all be empty strings
+    expect(cols.slice(-8)).toEqual(['', '', '', '', '', '', '', '']);
+
+    // Prism export must never emit "NaN"
+    const pzfx = exportPrismPzfx([{ groupName: 'G1', samples: [{ sampleName: ds.sampleName, stats }] }]);
+    expect(pzfx).not.toContain('NaN');
+
     const emptyMask = new Uint8Array(20);
-    const si = computeStainIndex(ds.columns[1], emptyMask, emptyMask);
-    expect(Number.isFinite(si)).toBe(true);
-    expect(si).toBe(0);
+    const nonEmptyMask = new Uint8Array(20).fill(1);
+    expect(Number.isNaN(computeStainIndex(ds.columns[1], emptyMask, emptyMask))).toBe(true);
+    expect(Number.isNaN(computeStainIndex(ds.columns[1], nonEmptyMask, emptyMask))).toBe(true);
+    expect(Number.isNaN(computeStainIndex(ds.columns[1], emptyMask, nonEmptyMask))).toBe(true);
   });
 
   it('(g) parses, validates, merges, and executes custom .flowcyto/templates.json & fluorophores.json packs', () => {

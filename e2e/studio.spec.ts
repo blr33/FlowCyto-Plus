@@ -137,7 +137,7 @@ test('recomputes Aurora signatures with both solvers and toggles autofluorescenc
   await af.click();
   await expect(af).not.toBeChecked();
   await expect(column).toHaveCount(0);
-  for (const method of ['nnls', 'ols']) {
+  for (const method of ['wls', 'nnls', 'ols']) {
     await page.getByTestId('solver-' + method).click();
     await expect(page.getByTestId('repl-drawer')).toContainText(method.toUpperCase() + ' unmixed');
   }
@@ -242,9 +242,11 @@ test('synchronizes live quadrant edits, undo, axes, QC and theme in both directi
   await expectPainted(plot.locator('canvas'), 1);
   await plot.setViewportSize({ width: 520, height: 440 });
   await expect(plot.getByTestId('primary-plot')).toBeInViewport({ ratio: 1 });
+  await plot.getByTestId('scale-x').click();
   for (const key of ['transform-select', 'lut-select', 'plot-type']) {
     expect(await plot.getByTestId(key).evaluate((el) => el.clientWidth)).toBeGreaterThan(60);
   }
+  await plot.getByTestId('scale-x').click();
   await plot.setViewportSize({ width: 840, height: 700 });
   const handle = plot.getByTestId('gate-handle');
   await handle.hover();
@@ -411,7 +413,9 @@ test('uses Tauri commands, ignores duplicate events and never echoes received ed
   expect(revisions).toEqual([1, 6]);
 });
 
-test('drags the interior body of rectangle and polygon gates FlowJo-style and restores with Undo', async ({ page }) => {
+test('drags the interior body of rectangle and polygon gates FlowJo-style and restores with Undo', async ({
+  page,
+}) => {
   // Test rectangle gate body drag (T Cells)
   await page.getByTestId('gate-ai_t_cells').click();
   await expect(page.getByTestId('gate-count')).toHaveText('5,495');
@@ -463,4 +467,321 @@ test('drags the interior body of rectangle and polygon gates FlowJo-style and re
   await expect(page.getByTestId('gate-count')).not.toHaveText('10,428');
   await page.getByRole('button', { name: 'Undo' }).click();
   await expect(page.getByTestId('gate-count')).toHaveText('10,428');
+});
+
+async function checkPartition(page: Page) {
+  const labels = page.locator('.primaryPlot .quad');
+  await expect(labels).toHaveCount(4);
+  await expect
+    .poll(async () =>
+      (await labels.allTextContents()).reduce((n, v) => n + Math.round(parseFloat(v.slice(2)) * 10), 0),
+    )
+    .toBe(1000);
+}
+
+for (const [width, height] of [
+  [1280, 800],
+  [1920, 1080],
+]) {
+  test.describe('Studio authoring at ' + width + ' × ' + height, () => {
+    test.use({ viewport: { width, height } });
+    test('Aurora empty stats, linked quadrant drag and manual partition', async ({ page }) => {
+      const id = (key: string) => page.getByTestId(key);
+      await choose(page, 'spectral');
+      await id('gate-ai_auto_pe_bv421_q2').click();
+      await expect(id('gate-count')).toHaveText('0');
+      await expect(page.locator('.metrics code').nth(3)).toHaveText('—');
+      await id('tab-stats').click();
+      const empty = id('stats-table').locator('tbody tr').filter({ hasText: '(Q2)' });
+      await expect(empty.locator('td').nth(4)).toHaveText('—');
+      await expect(empty.locator('td').last()).toHaveText('—');
+      await expect(empty).not.toContainText('NaN');
+      await id('tab-canvas').click();
+      const canvas = id('primary-plot');
+      const area = (await canvas.locator('.gateOverlay').boundingBox())!;
+      const before = await page.locator('.quad').allTextContents();
+      await canvas.getByTestId('gate-handle').hover();
+      await page.mouse.down();
+      await page.mouse.move(area.x + area.width * 0.5, area.y + area.height * 0.5, { steps: 6 });
+      await page.mouse.up();
+      await expect.poll(() => page.locator('.quad').allTextContents()).not.toEqual(before);
+      await checkPartition(page);
+      await page.getByRole('button', { name: /All Events.*6,000/ }).click();
+      await id('tool-quadrant').click();
+      await canvas.locator('.gateOverlay').click();
+      await expect(page.locator('.population').filter({ hasText: /Quadrant Q[1-4]/ })).toHaveCount(4);
+      await checkPartition(page);
+      await page.keyboard.press('Delete');
+      await expect(page.locator('.population').filter({ hasText: /Quadrant Q[1-4]/ })).toHaveCount(0);
+      await page.keyboard.press('Control+z');
+      await expect(page.locator('.population').filter({ hasText: /Quadrant Q[1-4]/ })).toHaveCount(4);
+    });
+
+    test('selected histogram stays stable and inspector, scales, group and preview work', async ({
+      page,
+    }) => {
+      const id = (key: string) => page.getByTestId(key);
+      const canvas = id('primary-plot').locator('canvas');
+      await expect(canvas).toHaveAttribute('width', '512');
+      await expect(canvas).toHaveAttribute('data-events', '3370');
+      await id('tool-rectangle').click();
+      await expect(canvas).toHaveAttribute('data-events', '3370');
+      await id('plot-type').selectOption('histogram');
+      await expect(canvas).toHaveAttribute('width', '768');
+      await expect(canvas).toHaveAttribute('data-events', '1061');
+      const raster = () => canvas.evaluate((el: HTMLCanvasElement) => el.toDataURL());
+      const before = await raster();
+      await id('tool-range').click();
+      await expect(canvas).toHaveAttribute('data-events', '1061');
+      expect(await raster()).toBe(before);
+      await page.keyboard.press('Escape');
+      await id('plot-type').selectOption('density');
+      await id('scale-x').click();
+      await id('transform-select').selectOption('linear');
+      await expect(id('transform-y')).toHaveValue('logicle');
+      await id('scale-y').click();
+      await id('transform-y').selectOption('arcsinh');
+      await expect(id('transform-select')).toHaveValue('linear');
+      await id('gate-inspector').click();
+      const rename = page.getByLabel('Rename gate');
+      await rename.fill('Memory test');
+      await rename.press('Enter');
+      await expect(id('gate-ai_cd4_cm')).toContainText('Memory test');
+      await page.getByLabel('Boolean operation').selectOption('OR');
+      await page.locator('.gateChoices').getByText('Naive · Q2').click();
+      await page.getByRole('button', { name: 'Create Boolean gate' }).click();
+      await expect(page.locator('.population.active')).toContainText('Memory test OR');
+      await page.keyboard.press('Delete');
+      await expect(page.locator('.population').filter({ hasText: 'Memory test OR' })).toHaveCount(0);
+      await page.keyboard.press('Control+z');
+      await expect(page.locator('.population').filter({ hasText: 'Memory test OR' })).toHaveCount(1);
+      await id('gate-ai_cd4_cm').click();
+      await id('sample-1').click();
+      await expect(page.locator('.population.active')).toContainText('CD4 Memory');
+      await id('sample-0').click();
+      await id('apply-group').click();
+      await expect(page.getByRole('status')).toContainText('Applied');
+      await id('sample-1').click();
+      await expect(id('gate-ai_cd4_cm')).toContainText('Memory test');
+      await page.getByRole('button', { name: 'Undo' }).click();
+      await expect(id('gate-ai_cd4_cm')).toContainText('CD4 Memory');
+      await id('tab-stats').click();
+      await page.getByRole('button', { name: 'Batch Group Table' }).click();
+      await expect(id('batch-table').locator('tbody tr')).toHaveCount(2);
+      await expect(id('batch-table')).toContainText('MFI');
+      await id('tab-compensation').click();
+      await expectPainted(id('comp-preview').locator('canvas'), 2);
+      await page.getByLabel('Preview X').selectOption('APC-A');
+      await expect(page.getByLabel('Preview X')).toHaveValue('APC-A');
+      for (const tab of ['compensation', 'stats', 'layout', 'canvas']) {
+        await id('tab-' + tab).click();
+        await page.locator('main h1').first().waitFor();
+        const overflow = await page
+          .locator('html,body,.app,main,.page,.workspace,.options,.primaryPlot,.plotHeader')
+          .evaluateAll((nodes) =>
+            nodes.filter((el) => el.scrollWidth > el.clientWidth + 1).map((el) => el.className),
+          );
+        expect(overflow).toEqual([]);
+      }
+    });
+  });
+}
+
+test('persists promoted subsamples, axes, QC, and layout after loading another fixture', async ({ page }) => {
+  const id = (key: string) => page.getByTestId(key);
+  await page.getByRole('button', { name: /All Events.*12,000/ }).click();
+  await id('exclude-qc').check();
+  await id('tab-highdim').click();
+  await id('promote-cluster').click();
+  await expect(page.locator('.population.active')).toContainText('sampled');
+  await expect(id('gate-count')).not.toHaveText('0');
+  const count = await id('gate-count').innerText();
+  await id('scale-y').click();
+  await id('transform-y').selectOption('log10');
+  await id('tab-layout').click();
+  await page.getByLabel('Panel 1 title').fill('Durable panel');
+  await page.getByRole('button', { name: 'Add panel' }).click();
+  await expect(page.getByLabel('Panel 5 title')).toBeVisible();
+  await id('tab-stats').click();
+  const pending = page.waitForEvent('download');
+  await page.getByRole('button', { name: '.flowcyto.json', exact: true }).click();
+  const file = await pending;
+  const saved = await file.path();
+  await choose(page, 'cycle');
+  await id('import-migrate').click();
+  const { readFile } = await import('node:fs/promises');
+  await id('file-input').setInputFiles({
+    name: file.suggestedFilename(),
+    mimeType: 'application/json',
+    buffer: await readFile(saved),
+  });
+  await expect(id('gate-count')).toHaveText(count);
+  await expect(id('exclude-qc')).toBeChecked();
+  await expect(id('transform-y')).toHaveValue('log10');
+  await id('tab-layout').click();
+  await expect(page.getByLabel('Panel 1 title')).toHaveValue('Durable panel');
+  await expect(page.getByLabel('Panel 5 title')).toBeVisible();
+});
+
+test('bridge routes a sample, plot, gate, proposal and nested QC payload to the correct sample', async ({
+  page,
+}) => {
+  const id = (key: string) => page.getByTestId(key);
+  let send: (type: string, payload: Record<string, unknown>) => void;
+  await page.routeWebSocket('ws://127.0.0.1:47831/**', (ws) => {
+    send = (type, payload) => ws.send(JSON.stringify({ type, payload }));
+  });
+  await page.reload();
+  await expect(id('repl-drawer')).toContainText('Bridge connected');
+  const sampleName = 'PBMC_Stimulated_Donor1.fcs';
+  send!('sample:load', { sampleName, samplePath: 'stim.fcs' });
+  send!('plot:focus', { sampleName, xChannel: 'PE-A', yChannel: 'APC-A' });
+  await expect(id('sample-1')).toHaveClass(/active/);
+  await expect(page.getByLabel('X channel')).toHaveValue('PE-A');
+  const gate = {
+    id: 'incoming',
+    parentId: null,
+    type: 'range',
+    xChannel: 'PE-A',
+    min: 0.1,
+    max: 0.4,
+    name: 'Bridge range',
+  };
+  send!('workspace:update', { sampleName, gates: [gate] });
+  await expect(id('gate-incoming')).toBeVisible();
+  send!('gate:propose', {
+    sampleName,
+    workspace: { gates: [] },
+    proposals: [{ gate: { ...gate, id: 'review' }, confidence: 0.93, rationale: 'Review this range' }],
+  });
+  await expect(id('proposal-modal')).toContainText('Review this range');
+  await id('accept-proposals').click();
+  await expect(id('gate-review')).toBeVisible();
+  send!('qc:highlight', { sampleName, qc: { anomalousIntervals: [{ startBin: 3 }] } });
+  await expect(page.getByLabel('QC bin 4', { exact: true })).toHaveClass(/pin/);
+  await id('sample-0').click();
+  await expect(id('gate-review')).toHaveCount(0);
+});
+
+test('native file startup and Finder events, vault round trip and installer preview', async ({ page }) => {
+  const bytes = Array.from(Object.values(generatePbmcStarterBundle(240).files)[0]);
+  await page.addInitScript((bytes) => {
+    let saved: unknown;
+    const calls: string[] = [];
+    Object.assign(window, {
+      calls,
+      __TAURI__: {
+        core: {
+          invoke: async (command: string, args: Record<string, unknown>) => {
+            calls.push(command);
+            if (command === 'get_opened_files') return [{ path: '/example.fcs', name: 'example.fcs' }];
+            if (command === 'read_opened_file') return bytes;
+            if (command === 'vault_get_root') return '/vault';
+            if (command === 'vault_list_fcs') return [{ relativePath: 'sample.fcs' }];
+            if (command === 'vault_write_workspace') saved = args.workspace;
+            if (command === 'vault_read_workspace') return saved;
+            if (command === 'install_agent_configs') return [{ configPath: '/preview' }];
+          },
+        },
+        event: {
+          listen: async (event: string, fn: (detail: unknown) => void) => {
+            window.addEventListener(event, (e) => fn((e as CustomEvent).detail));
+          },
+        },
+      },
+    });
+  }, bytes);
+  await page.reload();
+  const id = (key: string) => page.getByTestId(key);
+  await expect(id('fixture-switcher')).toHaveValue('local');
+  await expect(id('gate-count')).toHaveText('240');
+  await expect(page.getByLabel('X channel')).toHaveValue('FSC-A');
+  await expect(page.getByLabel('Y channel')).toHaveValue('SSC-A');
+  await id('exclude-qc').check();
+  await id('import-migrate').click();
+  await page.getByRole('button', { name: 'Save to Vault' }).click();
+  await expect(id('migration-modal')).toContainText('Saved workspace');
+  page.once('dialog', (dialog) => dialog.accept());
+  await page.getByRole('button', { name: 'Install AI Agents' }).click();
+  await expect(id('migration-modal')).toContainText('Installed for codex');
+  await page.keyboard.press('Escape');
+  await id('exclude-qc').uncheck();
+  await id('import-migrate').click();
+  await page.getByRole('button', { name: 'Open from Vault' }).click();
+  await expect(id('exclude-qc')).toBeChecked();
+  await page.evaluate(() =>
+    window.dispatchEvent(
+      new CustomEvent('flowcyto:open-file', {
+        detail: { payload: { name: 'later.fcs', path: '/later.fcs' } },
+      }),
+    ),
+  );
+  await expect(id('exclude-qc')).not.toBeChecked();
+});
+
+test('edits polygon vertices, rotates and nudges an ellipse, then drills down', async ({ page }) => {
+  const id = (key: string) => page.getByTestId(key);
+  const handles = id('primary-plot').getByTestId('gate-handle');
+  const overlay = id('primary-plot').locator('.gateOverlay');
+  await id('gate-ai_singlets').click();
+  const n = await handles.count();
+  const [a, b] = await Promise.all([handles.nth(0).boundingBox(), handles.nth(1).boundingBox()]);
+  await page.keyboard.down('Shift');
+  await page.mouse.click((a!.x + b!.x + a!.width) / 2, (a!.y + b!.y + a!.height) / 2);
+  await page.keyboard.up('Shift');
+  await expect(handles).toHaveCount(n + 1);
+  await handles.nth(1).click({ modifiers: ['Alt'] });
+  await expect(handles).toHaveCount(n);
+  await id('tool-ellipse').click();
+  const box = (await overlay.boundingBox())!;
+  const x = box.x + box.width / 2,
+    y = box.y + box.height / 2;
+  await page.mouse.move(x - 90, y - 55);
+  await page.mouse.down();
+  await page.mouse.move(x + 90, y + 55);
+  await page.mouse.up();
+  await expect(handles).toHaveCount(4);
+  await page.getByTitle('Rotate ellipse').hover();
+  await page.mouse.down();
+  await page.mouse.move(x - 60, y - 50, { steps: 4 });
+  await page.mouse.up();
+  await expect(overlay.locator('ellipse')).not.toHaveAttribute('transform', /^rotate\(0 /);
+  const left = (await handles.nth(2).boundingBox())!.x;
+  await page.keyboard.press('Shift+ArrowRight');
+  await expect.poll(async () => (await handles.nth(2).boundingBox())!.x).toBeGreaterThan(left + 3);
+  const [graph] = await Promise.all([page.waitForEvent('popup'), page.mouse.dblclick(x + 32, y)]);
+  await expect(graph.getByLabel('Population', { exact: true }).locator('option:checked')).toContainText(
+    'Ellipse',
+  );
+  await id('popout-primary').click();
+  expect(page.context().pages()).toHaveLength(2);
+});
+
+test('traps modal focus, restores the trigger and recalls QC-filtered console stats', async ({ page }) => {
+  const id = (key: string) => page.getByTestId(key);
+  for (const [trigger, modal] of [
+    ['import-migrate', 'migration-modal'],
+    ['ai-propose-gates', 'proposal-modal'],
+  ]) {
+    await id(trigger).click();
+    await expect(id(modal)).toBeVisible();
+    for (const key of ['Shift+Tab', 'Tab', 'Tab', 'Tab', 'Tab', 'Tab']) {
+      await page.keyboard.press(key);
+      expect(await id(modal).evaluate((node) => node.contains(document.activeElement))).toBe(true);
+    }
+    await page.keyboard.press('Escape');
+    await expect(id(trigger)).toBeFocused();
+  }
+  await id('exclude-qc').check();
+  await id('repl-toggle').click();
+  const input = id('repl-input');
+  await input.fill('stats');
+  await input.press('Enter');
+  await expect(page.locator('.answer tbody tr').first()).toContainText('11,100');
+  await input.press('ArrowUp');
+  await expect(input).toHaveValue('stats');
+  await input.press('ArrowDown');
+  await expect(input).toHaveValue('');
+  await page.getByLabel('Raw JSON').check();
+  await expect(page.locator('.answer pre')).toContainText('"count": 11100');
 });

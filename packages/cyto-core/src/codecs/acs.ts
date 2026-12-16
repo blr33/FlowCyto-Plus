@@ -1,11 +1,265 @@
 /**
  * Pure TypeScript Archival Cytometry Standard (.acs) reader & writer.
- * Implements a zero-dependency ZIP archive (Store method 0 + CRC32) containing
- * the ISAC `TOC.xml` manifest alongside `.fcs`, `.wsp`, Gating-ML, and `.flowcyto.json` files.
+ * Implements a zero-dependency ZIP archive (Store method 0 + RFC 1951 Deflate method 8 inflate + CRC32)
+ * containing the ISAC `TOC.xml` manifest alongside `.fcs`, `.wsp`, Gating-ML, and `.flowcyto.json` files.
  */
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder('utf-8');
+
+const LEN_BASE = new Uint16Array([
+  3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+  163, 195, 227, 258,
+]);
+const LEN_EXTRA = new Uint8Array([
+  0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+]);
+const DIST_BASE = new Uint16Array([
+  1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049,
+  3073, 4097, 6145, 8193, 12289, 16385, 24577,
+]);
+const DIST_EXTRA = new Uint8Array([
+  0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+]);
+const CODE_LEN_ORDER = new Uint8Array([
+  16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+]);
+
+interface HuffmanTable {
+  table: Int32Array;
+  bits: number;
+  mask: number;
+}
+
+function reverseBits(code: number, len: number): number {
+  let rev = 0;
+  for (let i = 0; i < len; i++) {
+    rev = (rev << 1) | (code & 1);
+    code >>>= 1;
+  }
+  return rev;
+}
+
+function buildHuffmanTable(lengths: Uint8Array, count: number): HuffmanTable {
+  let maxBits = 0;
+  const blCount = new Uint16Array(16);
+  for (let i = 0; i < count; i++) {
+    const l = lengths[i];
+    if (l > 0) {
+      blCount[l]++;
+      if (l > maxBits) maxBits = l;
+    }
+  }
+  if (maxBits === 0) {
+    return { table: new Int32Array(1), bits: 0, mask: 0 };
+  }
+
+  const nextCode = new Uint16Array(16);
+  let code = 0;
+  for (let bits = 1; bits <= maxBits; bits++) {
+    code = (code + blCount[bits - 1]) << 1;
+    nextCode[bits] = code;
+  }
+
+  const tableSize = 1 << maxBits;
+  const table = new Int32Array(tableSize);
+  for (let sym = 0; sym < count; sym++) {
+    const len = lengths[sym];
+    if (len === 0) continue;
+    const c = nextCode[len]++;
+    const rev = reverseBits(c, len);
+    const step = 1 << len;
+    const entry = (sym << 5) | len;
+    for (let idx = rev; idx < tableSize; idx += step) {
+      table[idx] = entry;
+    }
+  }
+
+  return { table, bits: maxBits, mask: tableSize - 1 };
+}
+
+const FIXED_LIT_TABLE: HuffmanTable = (() => {
+  const lens = new Uint8Array(288);
+  lens.fill(8, 0, 144);
+  lens.fill(9, 144, 256);
+  lens.fill(7, 256, 280);
+  lens.fill(8, 280, 288);
+  return buildHuffmanTable(lens, 288);
+})();
+
+const FIXED_DIST_TABLE: HuffmanTable = (() => {
+  const lens = new Uint8Array(32);
+  lens.fill(5);
+  return buildHuffmanTable(lens, 32);
+})();
+
+/**
+ * Pure-TypeScript RFC 1951 raw DEFLATE decompressor (supports stored, fixed Huffman,
+ * and dynamic Huffman blocks with zero Node-only dependencies for browser/worker parity).
+ */
+export function inflateRaw(src: Uint8Array, expectedSize = 0): Uint8Array {
+  const srcLen = src.length;
+  let inPos = 0;
+  let bitBuf = 0;
+  let bitCnt = 0;
+
+  let out = new Uint8Array(Math.max(256, expectedSize > 0 ? expectedSize : srcLen * 2));
+  let outPos = 0;
+
+  const ensureOut = (extra: number) => {
+    const needed = outPos + extra;
+    if (needed <= out.length) return;
+    let newLen = out.length * 2;
+    while (newLen < needed) newLen *= 2;
+    const next = new Uint8Array(newLen);
+    next.set(out.subarray(0, outPos));
+    out = next;
+  };
+
+  const readBits = (n: number): number => {
+    while (bitCnt < n) {
+      if (inPos >= srcLen) throw new Error('Unexpected end of DEFLATE stream');
+      bitBuf |= src[inPos++] << bitCnt;
+      bitCnt += 8;
+    }
+    const val = bitBuf & ((1 << n) - 1);
+    bitBuf >>>= n;
+    bitCnt -= n;
+    return val;
+  };
+
+  const alignByte = () => {
+    const drop = bitCnt & 7;
+    if (drop > 0) {
+      bitBuf >>>= drop;
+      bitCnt -= drop;
+    }
+    while (bitCnt >= 8) {
+      inPos--;
+      bitCnt -= 8;
+    }
+    bitBuf = 0;
+    bitCnt = 0;
+  };
+
+  const decodeSym = (ht: HuffmanTable): number => {
+    while (bitCnt < ht.bits && inPos < srcLen) {
+      bitBuf |= src[inPos++] << bitCnt;
+      bitCnt += 8;
+    }
+    const entry = ht.table[bitBuf & ht.mask];
+    const len = entry & 0x1f;
+    if (len === 0 || len > bitCnt) {
+      throw new Error('Invalid or truncated DEFLATE Huffman code');
+    }
+    bitBuf >>>= len;
+    bitCnt -= len;
+    return entry >>> 5;
+  };
+
+  let isFinal = 0;
+  while (isFinal === 0) {
+    isFinal = readBits(1);
+    const btype = readBits(2);
+
+    if (btype === 0) {
+      // Uncompressed stored block
+      alignByte();
+      if (inPos + 4 > srcLen) throw new Error('Truncated DEFLATE stored block header');
+      const len = src[inPos] | (src[inPos + 1] << 8);
+      const nlen = src[inPos + 2] | (src[inPos + 3] << 8);
+      inPos += 4;
+      if ((len ^ nlen) !== 0xffff) {
+        throw new Error('Corrupt DEFLATE stored block length complement');
+      }
+      if (inPos + len > srcLen) {
+        throw new Error('Truncated DEFLATE stored block payload');
+      }
+      ensureOut(len);
+      out.set(src.subarray(inPos, inPos + len), outPos);
+      inPos += len;
+      outPos += len;
+    } else if (btype === 1 || btype === 2) {
+      let litTable = FIXED_LIT_TABLE;
+      let distTable = FIXED_DIST_TABLE;
+
+      if (btype === 2) {
+        const hlit = readBits(5) + 257;
+        const hdist = readBits(5) + 1;
+        const hclen = readBits(4) + 4;
+        const codeLens = new Uint8Array(19);
+        for (let i = 0; i < hclen; i++) {
+          codeLens[CODE_LEN_ORDER[i]] = readBits(3);
+        }
+        const clTable = buildHuffmanTable(codeLens, 19);
+
+        const totalCodes = hlit + hdist;
+        const lengths = new Uint8Array(totalCodes);
+        let idx = 0;
+        while (idx < totalCodes) {
+          const sym = decodeSym(clTable);
+          if (sym < 16) {
+            lengths[idx++] = sym;
+          } else if (sym === 16) {
+            if (idx === 0) throw new Error('Invalid DEFLATE repeat-previous length at index 0');
+            const repeat = readBits(2) + 3;
+            const prev = lengths[idx - 1];
+            for (let r = 0; r < repeat && idx < totalCodes; r++) lengths[idx++] = prev;
+          } else if (sym === 17) {
+            const repeat = readBits(3) + 3;
+            for (let r = 0; r < repeat && idx < totalCodes; r++) lengths[idx++] = 0;
+          } else if (sym === 18) {
+            const repeat = readBits(7) + 11;
+            for (let r = 0; r < repeat && idx < totalCodes; r++) lengths[idx++] = 0;
+          } else {
+            throw new Error(`Invalid DEFLATE code-length symbol ${sym}`);
+          }
+        }
+
+        litTable = buildHuffmanTable(lengths.subarray(0, hlit), hlit);
+        distTable = buildHuffmanTable(lengths.subarray(hlit, totalCodes), hdist);
+      }
+
+      // Decode LZ77 literal/length + distance pairs until EOB (256)
+      for (;;) {
+        const sym = decodeSym(litTable);
+        if (sym < 256) {
+          ensureOut(1);
+          out[outPos++] = sym;
+        } else if (sym === 256) {
+          break;
+        } else {
+          const lenIdx = sym - 257;
+          if (lenIdx < 0 || lenIdx >= LEN_BASE.length) {
+            throw new Error(`Invalid DEFLATE length symbol ${sym}`);
+          }
+          const extraLen = LEN_EXTRA[lenIdx];
+          const matchLen = LEN_BASE[lenIdx] + (extraLen > 0 ? readBits(extraLen) : 0);
+
+          const distSym = decodeSym(distTable);
+          if (distSym >= DIST_BASE.length) {
+            throw new Error(`Invalid DEFLATE distance symbol ${distSym}`);
+          }
+          const extraDist = DIST_EXTRA[distSym];
+          const dist = DIST_BASE[distSym] + (extraDist > 0 ? readBits(extraDist) : 0);
+          if (dist > outPos) {
+            throw new Error(`DEFLATE back-reference distance ${dist} exceeds output position ${outPos}`);
+          }
+
+          ensureOut(matchLen);
+          let copySrc = outPos - dist;
+          for (let k = 0; k < matchLen; k++) {
+            out[outPos++] = out[copySrc++];
+          }
+        }
+      }
+    } else {
+      throw new Error(`Invalid DEFLATE block type ${btype}`);
+    }
+  }
+
+  return out.subarray(0, outPos);
+}
 
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -117,7 +371,7 @@ export function createZipArchive(entries: readonly ZipEntry[]): Uint8Array {
   return out;
 }
 
-/** Extract entries from a ZIP archive (supports Store method 0; validates CRC32). */
+/** Extract entries from a ZIP archive (supports Store method 0 and Deflate method 8; validates CRC32). */
 export function extractZipArchive(input: Uint8Array | ArrayBuffer): Record<string, Uint8Array> {
   const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -147,6 +401,7 @@ export function extractZipArchive(input: Uint8Array | ArrayBuffer): Record<strin
     const method = view.getUint16(pos + 10, true);
     const expectedCrc = view.getUint32(pos + 16, true);
     const compSize = view.getUint32(pos + 20, true);
+    const uncompSize = view.getUint32(pos + 24, true);
     const nameLen = view.getUint16(pos + 28, true);
     const extraLen = view.getUint16(pos + 30, true);
     const commentLen = view.getUint16(pos + 32, true);
@@ -155,9 +410,9 @@ export function extractZipArchive(input: Uint8Array | ArrayBuffer): Record<strin
     const name = textDecoder.decode(bytes.subarray(pos + 46, pos + 46 + nameLen));
     pos += 46 + nameLen + extraLen + commentLen;
 
-    if (method !== 0) {
+    if (method !== 0 && method !== 8) {
       throw new Error(
-        `Unsupported ZIP compression method ${method} for entry "${name}" (pure-TS ACS supports Store method 0)`,
+        `Unsupported ZIP compression method ${method} for entry "${name}" (supports Store method 0 and Deflate method 8)`,
       );
     }
 
@@ -167,7 +422,11 @@ export function extractZipArchive(input: Uint8Array | ArrayBuffer): Record<strin
     const localNameLen = view.getUint16(localOffset + 26, true);
     const localExtraLen = view.getUint16(localOffset + 28, true);
     const dataStart = localOffset + 30 + localNameLen + localExtraLen;
-    const data = bytes.slice(dataStart, dataStart + compSize);
+    const rawSlice = bytes.subarray(dataStart, dataStart + compSize);
+    const data =
+      method === 8
+        ? new Uint8Array(inflateRaw(rawSlice, uncompSize))
+        : bytes.slice(dataStart, dataStart + compSize);
 
     const actualCrc = crc32(data);
     if (actualCrc !== expectedCrc) {

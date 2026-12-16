@@ -173,9 +173,10 @@ pub fn merge_json_mcp_config(
     servers_map.insert(
         "flowcyto".to_string(),
         json!({
-            "command": "npx",
-            "args": ["-y", "@flowcyto/mcp-server"],
+            "command": "flowcyto-mcp",
+            "args": [],
             "env": {
+                "FLOWCYTO_WS_PORT": "47831",
                 "FLOWCYTO_WS_URL": "ws://127.0.0.1:47831"
             }
         }),
@@ -215,13 +216,12 @@ pub fn merge_toml_codex_config(
     }
 
     let mut flowcyto = Table::new();
-    flowcyto["command"] = toml_edit::value("npx");
-    let mut args = Array::new();
-    args.push("-y");
-    args.push("@flowcyto/mcp-server");
+    flowcyto["command"] = toml_edit::value("flowcyto-mcp");
+    let args = Array::new();
     flowcyto["args"] = toml_edit::value(args);
 
     let mut env_tbl = Table::new();
+    env_tbl["FLOWCYTO_WS_PORT"] = toml_edit::value("47831");
     env_tbl["FLOWCYTO_WS_URL"] = toml_edit::value("ws://127.0.0.1:47831");
     flowcyto["env"] = Item::Table(env_tbl);
 
@@ -460,10 +460,15 @@ mod tests {
         let merged: Value = serde_json::from_str(&fs::read_to_string(&target_path).unwrap()).unwrap();
         assert_eq!(merged["theme"], "dark");
         assert_eq!(merged["mcpServers"]["filesystem"]["command"], "npx");
-        assert_eq!(merged["mcpServers"]["flowcyto"]["command"], "npx");
+        assert_eq!(merged["mcpServers"]["flowcyto"]["command"], "flowcyto-mcp");
+        assert_eq!(merged["mcpServers"]["flowcyto"]["args"], json!([]));
         assert_eq!(
-            merged["mcpServers"]["flowcyto"]["args"],
-            json!(["-y", "@flowcyto/mcp-server"])
+            merged["mcpServers"]["flowcyto"]["env"]["FLOWCYTO_WS_PORT"],
+            "47831"
+        );
+        assert_eq!(
+            merged["mcpServers"]["flowcyto"]["env"]["FLOWCYTO_WS_URL"],
+            "ws://127.0.0.1:47831"
         );
     }
 
@@ -492,7 +497,9 @@ args = ["-y", "@modelcontextprotocol/server-github"]
         assert!(updated.contains("model = \"gpt-5\""));
         assert!(updated.contains("[mcp_servers.github]"));
         assert!(updated.contains("[mcp_servers.flowcyto]"));
-        assert!(updated.contains("@flowcyto/mcp-server"));
+        assert!(updated.contains("command = \"flowcyto-mcp\""));
+        assert!(updated.contains("FLOWCYTO_WS_PORT = \"47831\""));
+        assert!(updated.contains("FLOWCYTO_WS_URL = \"ws://127.0.0.1:47831\""));
     }
 
     #[test]

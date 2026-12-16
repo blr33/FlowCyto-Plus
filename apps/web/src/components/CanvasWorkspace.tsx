@@ -4,12 +4,12 @@ import {
   resolveChannelIndex,
   forwardTransformValue,
   type GateNode,
-  type TransformSpec,
   type ColormapName,
 } from '@flowcyto/cyto-core';
 import { popout } from '../store/windowManager';
 import { useStudio, viewFor, type Drawing } from '../store/workspaceStore';
 import { useResult, run } from '../store/compute';
+import { AxisScale, GateInspector } from './GateInspector';
 import { CytoPlot } from './plots/CytoPlot';
 import { Channel, Icon, num, pct } from './UI';
 import type { View } from '../workers/engine';
@@ -22,7 +22,6 @@ const modes = {
   histogram: '1D Histogram',
   ridge: 'Ridge / Joyplot',
 };
-const scales = { logicle: 'Logicle', arcsinh: 'Arcsinh', linear: 'Linear', log10: 'Log10' };
 const tools: Drawing[] = ['select', 'polygon', 'rectangle', 'ellipse', 'quadrant', 'range'];
 function Ribbon() {
   const s = useStudio(),
@@ -225,36 +224,12 @@ function Options({ ctrl }: { ctrl: boolean }) {
     const t = defaultTransformForChannel(data.channels[resolveChannelIndex(data, ch)], data.modality);
     setView({ ...v, [k]: ch, ['t' + k]: t });
   }
-  function scale(t: TransformSpec['type']) {
-    const make = (name: string): TransformSpec => {
-      const range = data.channels[resolveChannelIndex(data, name)].range || 262144;
-      if (t === 'logicle') return { type: t, W: 0.5, T: range, M: 4.5, A: 0 };
-      if (t === 'arcsinh') return { type: t, cofactor: 5, min: -5, max: range };
-      if (t === 'linear') return { type: t, min: 0, max: range };
-      return { type: t, maxDecade: Math.log10(range) };
-    };
-    setView({ ...v, tx: make(v.x), ty: make(v.y) });
-  }
-
   return (
     <div className="row options card">
       <Channel axis="X" ds={data} value={v.x} onChange={(a) => axis('x', a)} />
+      <AxisScale axis="x" />
       <Channel axis="Y" ds={data} value={v.y} onChange={(a) => axis('y', a)} />
-      <select
-        aria-label="Transform"
-        data-testid="transform-select"
-        value={v.tx.type === v.ty.type ? v.tx.type : ''}
-        onChange={(e) => scale(e.target.value as TransformSpec['type'])}
-      >
-        <option disabled value="">
-          Mixed
-        </option>
-        {Object.entries(scales).map(([k, l]) => (
-          <option key={k} value={k}>
-            {l}
-          </option>
-        ))}
-      </select>
+      <AxisScale axis="y" />
       <select
         aria-label="Plot type"
         data-testid="plot-type"
@@ -420,7 +395,11 @@ function Metrics() {
         <code data-testid="gate-count">{num(count)}</code>
       </div>
       <div>
-        <h3>% Parent</h3>
+        <h3>
+          {gate?.parentId?.startsWith('Cluster_')
+            ? '% of ' + num(s.count(gate.parentId)) + ' sampled'
+            : '% Parent'}
+        </h3>
         <code>{pct(count, s.count(gate?.parentId))}</code>
       </div>
       <div>
@@ -484,6 +463,7 @@ function PlotHeader() {
         </select>
       )}
       <div className="ml-auto" />
+      <GateInspector key={s.gateId} />
       <div className="row tools">
         {tools.map((t) => (
           <button
@@ -493,16 +473,22 @@ function PlotHeader() {
             title={t === 'range' ? '1D range' : t === 'select' ? 'Select / Drag' : t}
             aria-label={t}
             onClick={() => {
-              if (t === 'range') setView({ ...v, type: 'histogram' });
-              else if (t !== 'select' && ['ridge', 'histogram'].includes(v.type))
-                setView({ ...v, type: 'density' });
+              if (t !== 'range' && t !== 'select' && ['ridge', 'histogram'].includes(v.type)) {
+                s.notify('Choose a 2D plot to draw a ' + t + ' gate. Range gates work on this plot.');
+                return;
+              }
               s.setTool(t);
             }}
           >
             <Icon name={t} size={17} />
           </button>
         ))}
-        <button data-testid="delete-gate" title="Delete gate" disabled={!gate} onClick={s.remove}>
+        <button
+          data-testid="delete-gate"
+          title={gate?.type === 'quadrant' ? 'Delete linked quadrants' : 'Delete gate'}
+          disabled={!gate}
+          onClick={s.remove}
+        >
           <Icon name="trash" />
         </button>
       </div>
@@ -582,9 +568,9 @@ export function CanvasWorkspace() {
               {s.tool === 'polygon'
                 ? 'Click vertices, double-click to close'
                 : s.tool === 'quadrant'
-                  ? 'Click the Q2 split point'
+                  ? 'Click to split into Q1–Q4'
                   : 'Drag to draw'}{' '}
-              · Parent {gate?.name ?? 'All Events'} · Esc cancels
+              · Child of {gate?.name ?? 'All Events'} · Esc cancels
             </div>
           ) : (
             <Metrics />

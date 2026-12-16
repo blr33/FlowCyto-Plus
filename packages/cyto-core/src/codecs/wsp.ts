@@ -1,9 +1,13 @@
 import type {
+  BooleanGateNode,
   GateNode,
   SpilloverMatrixData,
   TransformSpec,
 } from '../types.js';
 import {
+  fasinhCofactorToM,
+  fasinhMToCofactor,
+  normalizeLogicleParams,
   parseGatingMlGateNode,
   serializeGatingMlGate,
 } from './gatingml.js';
@@ -74,8 +78,11 @@ function serializeWspTransforms(
     switch (spec.type) {
       case 'logicle':
         return `${indent}  <transforms:biex transforms:length="256" transforms:maxRange="${spec.T}" transforms:neg="${spec.A}" transforms:width="${spec.W}" transforms:pos="${spec.M}">${paramXml}</transforms:biex>`;
-      case 'arcsinh':
-        return `${indent}  <transforms:fasinh transforms:T="${spec.max ?? 10000}" transforms:M="${spec.cofactor}" transforms:A="${spec.min ?? 0}">${paramXml}</transforms:fasinh>`;
+      case 'arcsinh': {
+        const T = spec.max ?? 10000;
+        const M = fasinhCofactorToM(T, spec.cofactor);
+        return `${indent}  <transforms:fasinh transforms:T="${T}" transforms:M="${M}" transforms:A="${spec.min ?? 0}">${paramXml}</transforms:fasinh>`;
+      }
       case 'linear':
         return `${indent}  <transforms:linear transforms:minRange="${spec.min ?? 0}" transforms:maxRange="${spec.max ?? 262144}">${paramXml}</transforms:linear>`;
       case 'log10':
@@ -138,8 +145,9 @@ ${txXml}
     </Sample>`;
   });
 
+  const modDate = new Date().toISOString();
   return `<?xml version="1.0" encoding="UTF-8"?>
-<Workspace version="20.0" modDate="2026-12-16T00:00:00Z" flowJoVersion="10.10.0"
+<Workspace version="20.0" modDate="${escapeXml(modDate)}" flowJoVersion="10.10.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
   xmlns:gating="http://www.isac-net.org/std/Gating-ML/v2.0/gating"
   xmlns:transforms="http://www.isac-net.org/std/Gating-ML/v2.0/transformations"
@@ -197,19 +205,32 @@ function parseWspTransforms(txRoot: XmlNode | undefined): Record<string, Transfo
     if (!ch) continue;
     const tag = child.localName.toLowerCase();
     if (tag === 'biex' || tag === 'logicle') {
+      const norm = normalizeLogicleParams(
+        Number.parseFloat(getAttr(child, 'maxRange') ?? getAttr(child, 'T') ?? '262144'),
+        Number.parseFloat(getAttr(child, 'width') ?? getAttr(child, 'W') ?? '0.5'),
+        Number.parseFloat(getAttr(child, 'pos') ?? getAttr(child, 'M') ?? '4.5'),
+        Number.parseFloat(getAttr(child, 'neg') ?? getAttr(child, 'A') ?? '0'),
+      );
       out[ch] = {
         type: 'logicle',
-        T: Number.parseFloat(getAttr(child, 'maxRange') ?? getAttr(child, 'T') ?? '262144'),
-        W: Number.parseFloat(getAttr(child, 'width') ?? getAttr(child, 'W') ?? '0.5'),
-        M: Number.parseFloat(getAttr(child, 'pos') ?? getAttr(child, 'M') ?? '4.5'),
-        A: Number.parseFloat(getAttr(child, 'neg') ?? getAttr(child, 'A') ?? '0'),
+        ...norm,
       };
     } else if (tag === 'fasinh' || tag === 'arcsinh') {
+      const T = Number.parseFloat(getAttr(child, 'T') ?? '10000');
+      const A = Number.parseFloat(getAttr(child, 'A') ?? '0');
+      const explicitCf = getAttr(child, 'cofactor');
+      const rawM = getAttr(child, 'M');
+      const cofactor =
+        explicitCf !== undefined
+          ? Number.parseFloat(explicitCf)
+          : rawM !== undefined
+            ? fasinhMToCofactor(T, Number.parseFloat(rawM))
+            : 5;
       out[ch] = {
         type: 'arcsinh',
-        cofactor: Number.parseFloat(getAttr(child, 'M') ?? getAttr(child, 'cofactor') ?? '5'),
-        min: Number.parseFloat(getAttr(child, 'A') ?? '0'),
-        max: Number.parseFloat(getAttr(child, 'T') ?? '10000'),
+        cofactor,
+        min: A,
+        max: T,
       };
     } else if (tag === 'linear' || tag === 'flin') {
       out[ch] = {
@@ -230,41 +251,101 @@ function parseWspTransforms(txRoot: XmlNode | undefined): Record<string, Transfo
   return out;
 }
 
+interface PopulationParseContext {
+  out: GateNode[];
+  pathToId: Map<string, string>;
+  nameToId: Map<string, string>;
+  pendingBoolNodes: Array<{ gate: BooleanGateNode; rawRefs: string[] }>;
+}
+
 function collectPopulations(
   parentNode: XmlNode,
   parentGateId: string | null,
-  out: GateNode[],
+  parentPath: string,
+  ctx: PopulationParseContext,
 ): void {
   const sub = findChild(parentNode, 'Subpopulations');
   if (!sub) return;
 
-  for (const pop of findChildren(sub, 'Population')) {
-    const popName = getAttr(pop, 'name') ?? 'Population';
-    const gateWrap = findChild(pop, 'Gate');
-    let thisGateId: string | null = parentGateId;
+  for (const child of sub.children) {
+    const local = child.localName;
+    if (local === 'Population') {
+      const popName = getAttr(child, 'name') ?? 'Population';
+      const curPath = parentPath ? `${parentPath}/${popName}` : popName;
+      const gateWrap = findChild(child, 'Gate');
+      let thisGateId: string | null = parentGateId;
 
-    if (gateWrap) {
-      const wrapId = getAttr(gateWrap, 'id');
-      const inner = gateWrap.children.find((c) =>
-        [
-          'PolygonGate',
-          'RectangleGate',
-          'EllipsoidGate',
-          'QuadrantGate',
-          'BooleanGate',
-        ].includes(c.localName),
-      );
-      if (inner) {
-        const parsed = parseGatingMlGateNode(inner, wrapId, parentGateId, popName);
-        for (const g of parsed) {
-          g.metadata = { ...g.metadata, proposedBy: 'wsp' };
-          out.push(g);
-          thisGateId = g.id;
+      if (gateWrap) {
+        const wrapId = getAttr(gateWrap, 'id');
+        const inner = gateWrap.children.find((c) =>
+          [
+            'PolygonGate',
+            'RectangleGate',
+            'EllipsoidGate',
+            'QuadrantGate',
+            'BooleanGate',
+          ].includes(c.localName),
+        );
+        if (inner) {
+          const parsed = parseGatingMlGateNode(inner, wrapId, parentGateId, popName);
+          for (const g of parsed) {
+            g.metadata = { ...g.metadata, proposedBy: 'wsp' };
+            ctx.out.push(g);
+            thisGateId = g.id;
+            ctx.pathToId.set(curPath, g.id);
+            ctx.nameToId.set(popName, g.id);
+          }
         }
       }
-    }
 
-    collectPopulations(pop, thisGateId, out);
+      collectPopulations(child, thisGateId, curPath, ctx);
+    } else if (local === 'AndNode' || local === 'OrNode' || local === 'NotNode') {
+      const op: BooleanGateNode['op'] =
+        local === 'AndNode' ? 'AND' : local === 'OrNode' ? 'OR' : 'NOT';
+      const popName = getAttr(child, 'name') ?? `${op} Gate`;
+      const curPath = parentPath ? `${parentPath}/${popName}` : popName;
+      const gateWrap = findChild(child, 'Gate');
+      const gateId =
+        getAttr(child, 'id') ??
+        (gateWrap ? getAttr(gateWrap, 'id') : undefined) ??
+        `wsp_${op.toLowerCase()}_${ctx.out.length + 1}`;
+
+      const rawRefs: string[] = [];
+      const depsNode = findChild(child, 'Dependents');
+      if (depsNode) {
+        for (const dep of findChildren(depsNode, 'Dependent')) {
+          const ref = getAttr(dep, 'ref') ?? getAttr(dep, 'name') ?? '';
+          if (ref.trim()) rawRefs.push(ref.trim());
+        }
+      }
+      // Also support nested <Gate><BooleanGate> refs if present
+      if (rawRefs.length === 0 && gateWrap) {
+        const innerBool = findChild(gateWrap, 'BooleanGate');
+        if (innerBool) {
+          const parsed = parseGatingMlGateNode(innerBool, gateId, parentGateId, popName);
+          if (parsed[0] && parsed[0].type === 'boolean') {
+            rawRefs.push(...parsed[0].refs);
+          }
+        }
+      }
+
+      const boolGate: BooleanGateNode = {
+        id: gateId,
+        name: popName,
+        parentId: parentGateId,
+        type: 'boolean',
+        op,
+        refs: [...rawRefs],
+        coordinateSpace: 'raw',
+        metadata: { proposedBy: 'wsp' },
+      };
+      ctx.out.push(boolGate);
+      ctx.pathToId.set(curPath, gateId);
+      ctx.nameToId.set(popName, gateId);
+      ctx.pendingBoolNodes.push({ gate: boolGate, rawRefs });
+
+      collectPopulations(child, gateId, curPath, ctx);
+    }
   }
 }
 
@@ -309,7 +390,26 @@ export function parseWsp(xml: string): WspWorkspaceData {
 
     const gates: GateNode[] = [];
     if (sampleNode) {
-      collectPopulations(sampleNode, null, gates);
+      const ctx: PopulationParseContext = {
+        out: gates,
+        pathToId: new Map(),
+        nameToId: new Map(),
+        pendingBoolNodes: [],
+      };
+      collectPopulations(sampleNode, null, '', ctx);
+      const idSet = new Set(gates.map((g) => g.id));
+      for (const { gate, rawRefs } of ctx.pendingBoolNodes) {
+        gate.refs = rawRefs.map((raw) => {
+          if (idSet.has(raw)) return raw;
+          const cleanPath = raw.replace(/^\/+/, '');
+          const byPath = ctx.pathToId.get(cleanPath);
+          if (byPath) return byPath;
+          const lastSeg = cleanPath.split('/').pop() ?? cleanPath;
+          const byName = ctx.nameToId.get(cleanPath) ?? ctx.nameToId.get(lastSeg);
+          if (byName) return byName;
+          return raw;
+        });
+      }
     }
 
     samples.push({

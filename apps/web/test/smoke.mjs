@@ -105,8 +105,10 @@ try {
   await page.waitForTimeout(150);
   for (const k of ['contour', 'dot', 'zebra', 'ridge', 'histogram', 'density'])
     await id('plot-type').selectOption(k);
+  await click('scale-x');
   for (const name of ['arcsinh', 'linear', 'log10', 'logicle'])
     await id('transform-select').selectOption(name);
+  await click('scale-x');
   await click('fmo-toggle');
   await click('grid-toggle');
   await screenshot('grid');

@@ -24,7 +24,12 @@ export function WorkspaceTree() {
             }}
           >
             <Icon name={g.type === 'boolean' ? 'layers' : g.type} size={13} />
-            <span className="truncate">{g.name}</span>
+            <span
+              className="truncate"
+              style={g.color ? { borderLeft: '3px solid ' + g.color, paddingLeft: 4 } : undefined}
+            >
+              {g.name}
+            </span>
             <code>{pct(s.count(g.id), s.count(id))}</code>
           </button>
           {rows(g.id, level + 1)}
@@ -34,7 +39,7 @@ export function WorkspaceTree() {
     <aside>
       <div className="workspace-head">
         <div className="row spread">
-          <h3>Workspace</h3>
+          <h3>Workspace{s.dirty ? ' •' : ''}</h3>
           <span className="badge">{study.fixture === 'local' ? 'Local' : 'Synthetic'}</span>
         </div>
         <select

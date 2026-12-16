@@ -46,7 +46,7 @@ export function run<K extends Job>(
     let ref, drop;
     const payload: unknown[] = [...args];
     const first = args[0];
-    if (typeof first === 'object' && 'columns' in first) {
+    if (typeof first === 'object' && ('columns' in first || key === 'figure')) {
       ref = refs.get(first);
       if (ref) payload[0] = null;
       else {

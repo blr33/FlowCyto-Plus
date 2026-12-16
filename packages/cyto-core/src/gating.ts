@@ -21,27 +21,65 @@ export interface GateEvaluationResult {
   counts: Map<string, number>;
 }
 
+const COMP_PREFIX_RE = /^(?:FJComp-|Comp-|Unmixed-)/i;
+
+function stripCompPrefix(name: string): string {
+  return name.trim().replace(COMP_PREFIX_RE, '');
+}
+
 /** Resolve a channel name/stain/ontology alias to its 0-based column index in a dataset. */
 export function resolveChannelIndex(dataset: FcsDataset, query: string): number {
+  if (!query || !query.trim()) return -1;
+  const trimmed = query.trim();
+
   const exact = dataset.channels.findIndex(
-    (c) => c.name === query || c.stain === query || c.label === query,
+    (c) =>
+      c.name === trimmed ||
+      (c.stain.length > 0 && c.stain === trimmed) ||
+      c.label === trimmed,
   );
   if (exact >= 0) return exact;
 
-  const norm = query.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
-  const ci = dataset.channels.findIndex(
-    (c) =>
-      c.name.toLowerCase().replace(/[^a-z0-9]/g, '') === norm ||
-      c.stain.toLowerCase().replace(/[^a-z0-9]/g, '') === norm,
-  );
-  if (ci >= 0) return ci;
+  const stripped = stripCompPrefix(trimmed);
+  if (stripped && stripped !== trimmed) {
+    const exactStripped = dataset.channels.findIndex(
+      (c) =>
+        c.name === stripped ||
+        stripCompPrefix(c.name) === stripped ||
+        (c.stain.length > 0 && c.stain === stripped) ||
+        c.label === stripped,
+    );
+    if (exactStripped >= 0) return exactStripped;
+  }
 
-  // Ontology fallback
-  const targetOnt = matchMarkerOntology(query);
+  const norm = trimmed.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const strippedNorm = stripped.toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (norm.length > 0) {
+    const ci = dataset.channels.findIndex((c) => {
+      const cNameNorm = c.name.toLowerCase().replace(/[^a-z0-9]/g, '');
+      const cNameStrippedNorm = stripCompPrefix(c.name).toLowerCase().replace(/[^a-z0-9]/g, '');
+      const cStainNorm = c.stain.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+      return (
+        cNameNorm === norm ||
+        (strippedNorm.length > 0 &&
+          (cNameNorm === strippedNorm || cNameStrippedNorm === strippedNorm)) ||
+        (cStainNorm.length > 0 &&
+          (cStainNorm === norm || (strippedNorm.length > 0 && cStainNorm === strippedNorm)))
+      );
+    });
+    if (ci >= 0) return ci;
+  }
+
+  // Ontology fallback (try both raw query and prefix-stripped query)
+  const targetOnt =
+    matchMarkerOntology(trimmed) ?? (stripped !== trimmed ? matchMarkerOntology(stripped) : undefined);
   if (targetOnt) {
     for (let i = 0; i < dataset.channels.length; i++) {
       const ch = dataset.channels[i];
-      const ont = matchMarkerOntology(ch.stain || ch.name) ?? matchMarkerOntology(ch.name);
+      const ont =
+        (ch.stain ? matchMarkerOntology(ch.stain) : undefined) ??
+        matchMarkerOntology(ch.name) ??
+        matchMarkerOntology(stripCompPrefix(ch.name));
       if (ont && ont.id === targetOnt.id) return i;
     }
   }
@@ -102,6 +140,217 @@ function pointInPolygon(
   return inside;
 }
 
+function evaluateSingleGate(
+  n: number,
+  gate: GateNode,
+  parentMask: Uint8Array | null,
+  masks: Map<string, Uint8Array>,
+  getColumn: (
+    channelName: string,
+    space: 'display' | 'raw',
+    explicitTransform?: TransformSpec,
+  ) => Float32Array,
+): { mask: Uint8Array; count: number } {
+  const out = new Uint8Array(n);
+  let count = 0;
+  const space = gate.coordinateSpace ?? 'display';
+
+  if (gate.type === 'boolean') {
+    const refMasks = gate.refs.map((r) => {
+      const m = masks.get(r);
+      if (!m) {
+        throw new Error(`Boolean gate "${gate.id}" references unknown gate "${r}"`);
+      }
+      return m;
+    });
+    if (gate.op === 'AND') {
+      for (let i = 0; i < n; i++) {
+        if (parentMask && parentMask[i] === 0) continue;
+        let ok = 1;
+        for (let r = 0; r < refMasks.length; r++) {
+          if (refMasks[r][i] === 0) {
+            ok = 0;
+            break;
+          }
+        }
+        if (ok) {
+          out[i] = 1;
+          count++;
+        }
+      }
+    } else if (gate.op === 'OR') {
+      for (let i = 0; i < n; i++) {
+        if (parentMask && parentMask[i] === 0) continue;
+        let ok = 0;
+        for (let r = 0; r < refMasks.length; r++) {
+          if (refMasks[r][i] !== 0) {
+            ok = 1;
+            break;
+          }
+        }
+        if (ok) {
+          out[i] = 1;
+          count++;
+        }
+      }
+    } else {
+      // NOT (exclude union of refs, constrained to parent)
+      for (let i = 0; i < n; i++) {
+        if (parentMask && parentMask[i] === 0) continue;
+        let inAny = 0;
+        for (let r = 0; r < refMasks.length; r++) {
+          if (refMasks[r][i] !== 0) {
+            inAny = 1;
+            break;
+          }
+        }
+        if (!inAny) {
+          out[i] = 1;
+          count++;
+        }
+      }
+    }
+  } else if (gate.type === 'range') {
+    const xCol = getColumn(gate.xChannel, space, gate.xTransform);
+    const lo = Math.min(gate.min, gate.max);
+    const hi = Math.max(gate.min, gate.max);
+    for (let i = 0; i < n; i++) {
+      if (parentMask && parentMask[i] === 0) continue;
+      const x = xCol[i];
+      if (x >= lo && x <= hi) {
+        out[i] = 1;
+        count++;
+      }
+    }
+  } else if (gate.type === 'rectangle') {
+    const xCol = getColumn(gate.xChannel, space, gate.xTransform);
+    const yCol = getColumn(gate.yChannel, space, gate.yTransform);
+    const xLo = Math.min(gate.xMin, gate.xMax);
+    const xHi = Math.max(gate.xMin, gate.xMax);
+    const yLo = Math.min(gate.yMin, gate.yMax);
+    const yHi = Math.max(gate.yMin, gate.yMax);
+    for (let i = 0; i < n; i++) {
+      if (parentMask && parentMask[i] === 0) continue;
+      const x = xCol[i];
+      const y = yCol[i];
+      if (x >= xLo && x <= xHi && y >= yLo && y <= yHi) {
+        out[i] = 1;
+        count++;
+      }
+    }
+  } else if (gate.type === 'polygon') {
+    const xCol = getColumn(gate.xChannel, space, gate.xTransform);
+    const yCol = getColumn(gate.yChannel, space, gate.yTransform);
+    const nv = gate.vertices.length;
+    const vx = new Float64Array(nv);
+    const vy = new Float64Array(nv);
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (let k = 0; k < nv; k++) {
+      const px = gate.vertices[k][0];
+      const py = gate.vertices[k][1];
+      vx[k] = px;
+      vy[k] = py;
+      if (px < minX) minX = px;
+      if (px > maxX) maxX = px;
+      if (py < minY) minY = py;
+      if (py > maxY) maxY = py;
+    }
+    for (let i = 0; i < n; i++) {
+      if (parentMask && parentMask[i] === 0) continue;
+      const x = xCol[i];
+      const y = yCol[i];
+      if (x < minX || x > maxX || y < minY || y > maxY) continue;
+      if (pointInPolygon(x, y, vx, vy, nv)) {
+        out[i] = 1;
+        count++;
+      }
+    }
+  } else if (gate.type === 'ellipse') {
+    const xCol = getColumn(gate.xChannel, space, gate.xTransform);
+    const yCol = getColumn(gate.yChannel, space, gate.yTransform);
+    const cos = Math.cos(gate.angleRad);
+    const sin = Math.sin(gate.angleRad);
+    const invRx = 1 / Math.max(1e-12, gate.rx);
+    const invRy = 1 / Math.max(1e-12, gate.ry);
+    const cx = gate.cx;
+    const cy = gate.cy;
+
+    for (let i = 0; i < n; i++) {
+      if (parentMask && parentMask[i] === 0) continue;
+      const dx = xCol[i] - cx;
+      const dy = yCol[i] - cy;
+      const u = (dx * cos + dy * sin) * invRx;
+      const v = (-dx * sin + dy * cos) * invRy;
+      if (u * u + v * v <= 1.0) {
+        out[i] = 1;
+        count++;
+      }
+    }
+  } else if (gate.type === 'quadrant') {
+    const xCol = getColumn(gate.xChannel, space, gate.xTransform);
+    const yCol = getColumn(gate.yChannel, space, gate.yTransform);
+    const cx = gate.cx;
+    const cy = gate.cy;
+    const reg = gate.region ?? 'Q2';
+
+    for (let i = 0; i < n; i++) {
+      if (parentMask && parentMask[i] === 0) continue;
+      const x = xCol[i];
+      const y = yCol[i];
+      const match =
+        reg === 'Q1'
+          ? x < cx && y >= cy
+          : reg === 'Q2'
+            ? x >= cx && y >= cy
+            : reg === 'Q3'
+              ? x >= cx && y < cy
+              : x < cx && y < cy;
+      if (match) {
+        out[i] = 1;
+        count++;
+      }
+    }
+  }
+
+  return { mask: out, count };
+}
+
+function createColumnAccessor(
+  dataset: FcsDataset,
+  transforms?: Record<string, TransformSpec>,
+): (channelName: string, space: 'display' | 'raw', explicitTransform?: TransformSpec) => Float32Array {
+  const txCache = new Map<string, Float32Array>();
+  return (
+    channelName: string,
+    space: 'display' | 'raw',
+    explicitTransform?: TransformSpec,
+  ): Float32Array => {
+    const idx = resolveChannelIndex(dataset, channelName);
+    if (idx < 0) {
+      throw new Error(`Channel "${channelName}" not found in dataset "${dataset.sampleName}"`);
+    }
+    const rawCol = dataset.columns[idx];
+    if (space === 'raw') return rawCol;
+
+    const ch: ChannelMeta = dataset.channels[idx];
+    const tx =
+      explicitTransform ??
+      transforms?.[ch.name] ??
+      transforms?.[channelName] ??
+      defaultTransformForChannel(ch, dataset.modality);
+    const cacheKey = `${idx}:${JSON.stringify(tx)}`;
+    let cached = txCache.get(cacheKey);
+    if (!cached) {
+      cached = transformColumn(rawCol, tx);
+      txCache.set(cacheKey, cached);
+    }
+    return cached;
+  };
+}
+
 /**
  * Evaluate a complete hierarchical gating DAG against a columnar FcsDataset.
  * Uses transformed Float32Array column caching and compact Uint8Array event masks.
@@ -127,203 +376,12 @@ export function evaluateGateDag(
   }
   counts.set('root', rootCount);
 
-  // Cache transformed display columns by key
-  const txCache = new Map<string, Float32Array>();
-
-  const getColumn = (
-    channelName: string,
-    space: 'display' | 'raw',
-    explicitTransform?: TransformSpec,
-  ): Float32Array => {
-    const idx = resolveChannelIndex(dataset, channelName);
-    if (idx < 0) {
-      throw new Error(`Channel "${channelName}" not found in dataset "${dataset.sampleName}"`);
-    }
-    const rawCol = dataset.columns[idx];
-    if (space === 'raw') return rawCol;
-
-    const ch: ChannelMeta = dataset.channels[idx];
-    const tx =
-      explicitTransform ??
-      options.transforms?.[ch.name] ??
-      options.transforms?.[channelName] ??
-      defaultTransformForChannel(ch, dataset.modality);
-    const cacheKey = `${idx}:${JSON.stringify(tx)}`;
-    let cached = txCache.get(cacheKey);
-    if (!cached) {
-      cached = transformColumn(rawCol, tx);
-      txCache.set(cacheKey, cached);
-    }
-    return cached;
-  };
+  const getColumn = createColumnAccessor(dataset, options.transforms);
 
   for (const gate of sorted) {
     const parentMask = gate.parentId ? masks.get(gate.parentId) ?? rootMask : rootMask;
-    const out = new Uint8Array(n);
-    let count = 0;
-    const space = gate.coordinateSpace ?? 'display';
-
-    if (gate.type === 'boolean') {
-      const refMasks = gate.refs.map((r) => {
-        const m = masks.get(r);
-        if (!m) {
-          throw new Error(`Boolean gate "${gate.id}" references unknown gate "${r}"`);
-        }
-        return m;
-      });
-      if (gate.op === 'AND') {
-        for (let i = 0; i < n; i++) {
-          if (parentMask && parentMask[i] === 0) continue;
-          let ok = 1;
-          for (let r = 0; r < refMasks.length; r++) {
-            if (refMasks[r][i] === 0) {
-              ok = 0;
-              break;
-            }
-          }
-          if (ok) {
-            out[i] = 1;
-            count++;
-          }
-        }
-      } else if (gate.op === 'OR') {
-        for (let i = 0; i < n; i++) {
-          if (parentMask && parentMask[i] === 0) continue;
-          let ok = 0;
-          for (let r = 0; r < refMasks.length; r++) {
-            if (refMasks[r][i] !== 0) {
-              ok = 1;
-              break;
-            }
-          }
-          if (ok) {
-            out[i] = 1;
-            count++;
-          }
-        }
-      } else {
-        // NOT (exclude union of refs, constrained to parent)
-        for (let i = 0; i < n; i++) {
-          if (parentMask && parentMask[i] === 0) continue;
-          let inAny = 0;
-          for (let r = 0; r < refMasks.length; r++) {
-            if (refMasks[r][i] !== 0) {
-              inAny = 1;
-              break;
-            }
-          }
-          if (!inAny) {
-            out[i] = 1;
-            count++;
-          }
-        }
-      }
-    } else if (gate.type === 'range') {
-      const xCol = getColumn(gate.xChannel, space, gate.xTransform);
-      const lo = Math.min(gate.min, gate.max);
-      const hi = Math.max(gate.min, gate.max);
-      for (let i = 0; i < n; i++) {
-        if (parentMask && parentMask[i] === 0) continue;
-        const x = xCol[i];
-        if (x >= lo && x <= hi) {
-          out[i] = 1;
-          count++;
-        }
-      }
-    } else if (gate.type === 'rectangle') {
-      const xCol = getColumn(gate.xChannel, space, gate.xTransform);
-      const yCol = getColumn(gate.yChannel, space, gate.yTransform);
-      const xLo = Math.min(gate.xMin, gate.xMax);
-      const xHi = Math.max(gate.xMin, gate.xMax);
-      const yLo = Math.min(gate.yMin, gate.yMax);
-      const yHi = Math.max(gate.yMin, gate.yMax);
-      for (let i = 0; i < n; i++) {
-        if (parentMask && parentMask[i] === 0) continue;
-        const x = xCol[i];
-        const y = yCol[i];
-        if (x >= xLo && x <= xHi && y >= yLo && y <= yHi) {
-          out[i] = 1;
-          count++;
-        }
-      }
-    } else if (gate.type === 'polygon') {
-      const xCol = getColumn(gate.xChannel, space, gate.xTransform);
-      const yCol = getColumn(gate.yChannel, space, gate.yTransform);
-      const nv = gate.vertices.length;
-      const vx = new Float64Array(nv);
-      const vy = new Float64Array(nv);
-      let minX = Infinity;
-      let maxX = -Infinity;
-      let minY = Infinity;
-      let maxY = -Infinity;
-      for (let k = 0; k < nv; k++) {
-        const px = gate.vertices[k][0];
-        const py = gate.vertices[k][1];
-        vx[k] = px;
-        vy[k] = py;
-        if (px < minX) minX = px;
-        if (px > maxX) maxX = px;
-        if (py < minY) minY = py;
-        if (py > maxY) maxY = py;
-      }
-      for (let i = 0; i < n; i++) {
-        if (parentMask && parentMask[i] === 0) continue;
-        const x = xCol[i];
-        const y = yCol[i];
-        if (x < minX || x > maxX || y < minY || y > maxY) continue;
-        if (pointInPolygon(x, y, vx, vy, nv)) {
-          out[i] = 1;
-          count++;
-        }
-      }
-    } else if (gate.type === 'ellipse') {
-      const xCol = getColumn(gate.xChannel, space, gate.xTransform);
-      const yCol = getColumn(gate.yChannel, space, gate.yTransform);
-      const cos = Math.cos(gate.angleRad);
-      const sin = Math.sin(gate.angleRad);
-      const invRx = 1 / Math.max(1e-12, gate.rx);
-      const invRy = 1 / Math.max(1e-12, gate.ry);
-      const cx = gate.cx;
-      const cy = gate.cy;
-
-      for (let i = 0; i < n; i++) {
-        if (parentMask && parentMask[i] === 0) continue;
-        const dx = xCol[i] - cx;
-        const dy = yCol[i] - cy;
-        const u = (dx * cos + dy * sin) * invRx;
-        const v = (-dx * sin + dy * cos) * invRy;
-        if (u * u + v * v <= 1.0) {
-          out[i] = 1;
-          count++;
-        }
-      }
-    } else if (gate.type === 'quadrant') {
-      const xCol = getColumn(gate.xChannel, space, gate.xTransform);
-      const yCol = getColumn(gate.yChannel, space, gate.yTransform);
-      const cx = gate.cx;
-      const cy = gate.cy;
-      const reg = gate.region ?? 'Q2';
-
-      for (let i = 0; i < n; i++) {
-        if (parentMask && parentMask[i] === 0) continue;
-        const x = xCol[i];
-        const y = yCol[i];
-        const match =
-          reg === 'Q1'
-            ? x < cx && y >= cy
-            : reg === 'Q2'
-              ? x >= cx && y >= cy
-              : reg === 'Q3'
-                ? x >= cx && y < cy
-                : x < cx && y < cy;
-        if (match) {
-          out[i] = 1;
-          count++;
-        }
-      }
-    }
-
-    masks.set(gate.id, out);
+    const { mask, count } = evaluateSingleGate(n, gate, parentMask, masks, getColumn);
+    masks.set(gate.id, mask);
     counts.set(gate.id, count);
   }
 
@@ -821,17 +879,60 @@ function fitLymphocyteScatterPolygon(
   };
 }
 
-/** Compute the (1 - maxAllowedPct/100) quantile display threshold from an FMO or unstained control. */
+/**
+ * Compute the (1 - maxAllowedPct/100) quantile display threshold from an FMO or unstained control.
+ * When `parentMask` or `parentGates` + `parentGateId` is supplied, evaluates parent cleanup/lineage
+ * gates on the control dataset first so debris, doublets, and dead cells do not bias the cutoff.
+ */
 function computeControlThreshold(
   control: FcsDataset | undefined,
   channelName: string,
   tx: TransformSpec,
   maxAllowedPct = 1.0,
+  options: {
+    parentMask?: Uint8Array | null;
+    parentGates?: readonly GateNode[];
+    parentGateId?: string | null;
+    transforms?: Record<string, TransformSpec>;
+  } = {},
 ): number | undefined {
   if (!control) return undefined;
   const idx = resolveChannelIndex(control, channelName);
   if (idx < 0) return undefined;
-  const sorted = collectTransformedSorted(control.columns[idx], null, tx);
+
+  let ctrlMask = options.parentMask ?? null;
+  if (!ctrlMask && options.parentGates && options.parentGates.length > 0 && options.parentGateId) {
+    // Collect ancestor chain of parentGateId so only relevant parent gates are evaluated on the control
+    const byId = new Map(options.parentGates.map((g) => [g.id, g]));
+    const needed: GateNode[] = [];
+    const seen = new Set<string>();
+    const collect = (id: string) => {
+      if (seen.has(id)) return;
+      const g = byId.get(id);
+      if (!g) return;
+      seen.add(id);
+      if (g.parentId) collect(g.parentId);
+      if (g.type === 'boolean') {
+        for (const r of g.refs) collect(r);
+      }
+      needed.push(g);
+    };
+    collect(options.parentGateId);
+    if (needed.length > 0) {
+      try {
+        const ev = evaluateGateDag(control, needed, { transforms: options.transforms });
+        const m = ev.masks.get(options.parentGateId);
+        const cnt = ev.counts.get(options.parentGateId) ?? 0;
+        if (m && cnt >= 20) {
+          ctrlMask = m;
+        }
+      } catch {
+        // Control may lack an upstream lineage channel; fall back gracefully to ungated control
+      }
+    }
+  }
+
+  const sorted = collectTransformedSorted(control.columns[idx], ctrlMask, tx);
   if (sorted.length < 20) return undefined;
   return quantileSorted(sorted, Math.max(0.5, Math.min(0.999, 1 - maxAllowedPct / 100)));
 }
@@ -971,18 +1072,26 @@ export function proposeGatingStrategy(
 
   const anchoredThreshold = (
     ch: ChannelMeta,
-    mask: Uint8Array | null,
+    parentGateId: string | null,
     split: BimodalSplit,
   ): { threshold: number; anchoredBy?: string } => {
     const tx = getTx(ch);
-    const fmoCut = computeControlThreshold(fmoFor(ch), ch.name, tx, 1.0);
+    const fmoCut = computeControlThreshold(fmoFor(ch), ch.name, tx, 1.0, {
+      parentGates: builtGates,
+      parentGateId,
+      transforms: options.transforms,
+    });
     if (fmoCut !== undefined) {
       return {
         threshold: clamp01(Math.max(split.threshold, fmoCut)),
         anchoredBy: `FMO P99 (${fmoCut.toFixed(2)})`,
       };
     }
-    const unstainedCut = computeControlThreshold(options.unstainedDataset, ch.name, tx, 1.0);
+    const unstainedCut = computeControlThreshold(options.unstainedDataset, ch.name, tx, 1.0, {
+      parentGates: builtGates,
+      parentGateId,
+      transforms: options.transforms,
+    });
     if (unstainedCut !== undefined && !split.isBimodal) {
       return {
         threshold: clamp01(unstainedCut),
@@ -992,17 +1101,32 @@ export function proposeGatingStrategy(
     return { threshold: clamp01(split.threshold) };
   };
 
+  // Incremental DAG evaluation cache: O(G * N) instead of O(G^2 * N)
+  const rootMask = options.rootMask ?? null;
+  let rootCount = dataset.eventCount;
+  if (rootMask) {
+    rootCount = 0;
+    for (let i = 0; i < dataset.eventCount; i++) if (rootMask[i]) rootCount++;
+  }
+  const incMasks = new Map<string, Uint8Array>();
+  const incCounts = new Map<string, number>([['root', rootCount]]);
+  const incGetColumn = createColumnAccessor(dataset, options.transforms);
+
   const register = (gate: GateNode, confidence: number, rationale: string): Uint8Array => {
     builtGates.push(gate);
-    const ev = evaluateGateDag(dataset, builtGates, {
-      transforms: options.transforms,
-      rootMask: options.rootMask,
-    });
-    const mask = ev.masks.get(gate.id)!;
-    const count = ev.counts.get(gate.id) ?? 0;
+    const parentMask = gate.parentId ? incMasks.get(gate.parentId) ?? rootMask : rootMask;
+    const { mask, count } = evaluateSingleGate(
+      dataset.eventCount,
+      gate,
+      parentMask,
+      incMasks,
+      incGetColumn,
+    );
+    incMasks.set(gate.id, mask);
+    incCounts.set(gate.id, count);
     const parentCount = gate.parentId
-      ? ev.counts.get(gate.parentId) ?? dataset.eventCount
-      : ev.counts.get('root') ?? dataset.eventCount;
+      ? incCounts.get(gate.parentId) ?? dataset.eventCount
+      : incCounts.get('root') ?? dataset.eventCount;
     proposed.push({
       gate: {
         ...gate,
@@ -1039,7 +1163,7 @@ export function proposeGatingStrategy(
       if (isScatterOrMetaChannel(ch) || isViabilityChannel(ch)) continue;
       const col = dataset.columns[ch.index - 1];
       const split = detectBimodalThreshold(col, parentMask, getTx(ch));
-      const { threshold, anchoredBy } = anchoredThreshold(ch, parentMask, split);
+      const { threshold, anchoredBy } = anchoredThreshold(ch, parentId, split);
       if (split.isBimodal || anchoredBy) {
         const score = split.isBimodal
           ? split.valleyDepth * 0.65 + Math.min(1, split.separation / 0.45) * 0.35
@@ -1754,7 +1878,7 @@ export function proposeGatingStrategy(
       curMask,
       getTx(cd14),
     );
-    const { threshold: cd14Cut } = anchoredThreshold(cd14, curMask, cd14Split);
+    const { threshold: cd14Cut } = anchoredThreshold(cd14, curParent, cd14Split);
     const sscSorted = collectTransformedSorted(dataset.columns[sscA.index - 1], curMask, getTx(sscA));
     const yLo = clamp01(Math.max(0.08, quantileSorted(sscSorted, 0.12)));
     const yHi = clamp01(Math.min(0.95, quantileSorted(sscSorted, 0.995) + 0.03));
@@ -1789,8 +1913,8 @@ export function proposeGatingStrategy(
       lymphMask,
       getTx(cd19),
     );
-    const { threshold: cd3Cut } = anchoredThreshold(cd3, lymphMask, cd3Split);
-    const { threshold: cd19Cut } = anchoredThreshold(cd19, lymphMask, cd19Split);
+    const { threshold: cd3Cut } = anchoredThreshold(cd3, lymphParent, cd3Split);
+    const { threshold: cd19Cut } = anchoredThreshold(cd19, lymphParent, cd19Split);
 
     const tMask = register(
       {
@@ -1836,7 +1960,7 @@ export function proposeGatingStrategy(
         lymphMask,
         getTx(cd56),
       );
-      const { threshold: cd56Cut } = anchoredThreshold(cd56, lymphMask, cd56Split);
+      const { threshold: cd56Cut } = anchoredThreshold(cd56, lymphParent, cd56Split);
       register(
         {
           id: 'ai_nk_cells',
@@ -1868,8 +1992,8 @@ export function proposeGatingStrategy(
         tMask,
         getTx(cd8),
       );
-      const { threshold: cd4Cut } = anchoredThreshold(cd4, tMask, cd4Split);
-      const { threshold: cd8Cut } = anchoredThreshold(cd8, tMask, cd8Split);
+      const { threshold: cd4Cut } = anchoredThreshold(cd4, 'ai_t_cells', cd4Split);
+      const { threshold: cd8Cut } = anchoredThreshold(cd8, 'ai_t_cells', cd8Split);
 
       const cd4Mask = register(
         {
@@ -1920,8 +2044,8 @@ export function proposeGatingStrategy(
           cd4Mask,
           getTx(ccr7),
         );
-        const { threshold: cx, anchoredBy: raAnchor } = anchoredThreshold(cd45ra, cd4Mask, raSplit);
-        const { threshold: cy, anchoredBy: ccr7Anchor } = anchoredThreshold(ccr7, cd4Mask, ccr7Split);
+        const { threshold: cx, anchoredBy: raAnchor } = anchoredThreshold(cd45ra, 'ai_cd4_t', raSplit);
+        const { threshold: cy, anchoredBy: ccr7Anchor } = anchoredThreshold(ccr7, 'ai_cd4_t', ccr7Split);
         const quads: Array<{ id: string; name: string; region: 'Q1' | 'Q2' | 'Q3' | 'Q4' }> = [
           { id: 'ai_cd4_naive', name: 'CD4 Naive (RA+ CCR7+)', region: 'Q2' },
           { id: 'ai_cd4_cm', name: 'CD4 Central Memory (RA- CCR7+)', region: 'Q1' },
@@ -2016,11 +2140,30 @@ export function applyGateTemplate(
     return { gates: mapped, evaluation, skippedSteps };
   }
 
-  // Instantiate GatingTemplatePack steps with ontology channel resolution & adaptive thresholds
+  // Instantiate GatingTemplatePack steps with ontology channel resolution, adaptive thresholds,
+  // and incremental mask caching.
   const pack = template as GatingTemplatePack;
   const gates: GateNode[] = [];
   const skippedSteps: string[] = [];
   const validIds = new Set<string>();
+  const tplMasks = new Map<string, Uint8Array>();
+  const tplCounts = new Map<string, number>();
+  const tplRootMask = options.rootMask ?? null;
+  let tplRootCount = dataset.eventCount;
+  if (tplRootMask) {
+    tplRootCount = 0;
+    for (let i = 0; i < dataset.eventCount; i++) if (tplRootMask[i]) tplRootCount++;
+  }
+  tplCounts.set('root', tplRootCount);
+  const tplGetColumn = createColumnAccessor(dataset, options.transforms);
+  const addTemplateGate = (g: GateNode) => {
+    gates.push(g);
+    const pMask = g.parentId ? tplMasks.get(g.parentId) ?? tplRootMask : tplRootMask;
+    const { mask, count } = evaluateSingleGate(dataset.eventCount, g, pMask, tplMasks, tplGetColumn);
+    tplMasks.set(g.id, mask);
+    tplCounts.set(g.id, count);
+    validIds.add(g.id);
+  };
 
   for (const step of pack.steps) {
     if (step.parentId && !validIds.has(step.parentId)) {
@@ -2030,7 +2173,7 @@ export function applyGateTemplate(
     if (step.gateType === 'boolean') {
       const refs = step.booleanRefs ?? [];
       if (refs.length > 0 && refs.every((r) => validIds.has(r))) {
-        gates.push({
+        addTemplateGate({
           id: step.id,
           name: step.name,
           parentId: step.parentId,
@@ -2039,7 +2182,6 @@ export function applyGateTemplate(
           refs,
           metadata: { proposedBy: 'template', rationale: step.description },
         });
-        validIds.add(step.id);
       } else {
         skippedSteps.push(step.id);
       }
@@ -2053,16 +2195,14 @@ export function applyGateTemplate(
     }
     const xCh = dataset.channels[xIdx];
     const xTx = options.transforms?.[xCh.name] ?? defaultTransformForChannel(xCh, dataset.modality);
-    const parentEv =
-      gates.length > 0 ? evaluateGateDag(dataset, gates, options) : undefined;
     const parentMask =
-      step.parentId && parentEv ? parentEv.masks.get(step.parentId) ?? null : options.rootMask ?? null;
+      step.parentId ? tplMasks.get(step.parentId) ?? tplRootMask : tplRootMask;
 
     if (step.gateType === 'range' || !step.yMarker) {
       const split = detectBimodalThreshold(dataset.columns[xIdx], parentMask, xTx);
       const min = step.defaultBounds?.xMin ?? split.threshold;
       const max = step.defaultBounds?.xMax ?? 1.0;
-      gates.push({
+      addTemplateGate({
         id: step.id,
         name: step.name,
         parentId: step.parentId,
@@ -2073,7 +2213,6 @@ export function applyGateTemplate(
         coordinateSpace: 'display',
         metadata: { proposedBy: 'template', rationale: step.description },
       });
-      validIds.add(step.id);
       continue;
     }
 
@@ -2110,7 +2249,7 @@ export function applyGateTemplate(
                 [0.95, 0.85],
                 [0.18, 0.85],
               ]);
-      gates.push({
+      addTemplateGate({
         id: step.id,
         name: step.name,
         parentId: step.parentId,
@@ -2122,7 +2261,7 @@ export function applyGateTemplate(
         metadata: { proposedBy: 'template', rationale: step.description },
       });
     } else if (step.gateType === 'ellipse') {
-      gates.push({
+      addTemplateGate({
         id: step.id,
         name: step.name,
         parentId: step.parentId,
@@ -2139,19 +2278,30 @@ export function applyGateTemplate(
       });
     } else if (step.gateType === 'quadrant') {
       const [cx, cy] = step.defaultBounds?.quadrantCenter ?? [xSplit.threshold, ySplit.threshold];
-      gates.push({
-        id: step.id,
-        name: step.name,
-        parentId: step.parentId,
-        type: 'quadrant',
-        xChannel: xCh.name,
-        yChannel: yCh.name,
-        cx,
-        cy,
-        region: 'Q2',
-        coordinateSpace: 'display',
-        metadata: { proposedBy: 'template', rationale: step.description },
-      });
+      const xLabel = xCh.stain || xCh.name;
+      const yLabel = yCh.stain || yCh.name;
+      const quadSpecs: Array<{ region: 'Q1' | 'Q2' | 'Q3' | 'Q4'; suffix: string }> = [
+        { region: 'Q1', suffix: `${xLabel}- ${yLabel}+` },
+        { region: 'Q2', suffix: `${xLabel}+ ${yLabel}+` },
+        { region: 'Q3', suffix: `${xLabel}+ ${yLabel}-` },
+        { region: 'Q4', suffix: `${xLabel}- ${yLabel}-` },
+      ];
+      for (const q of quadSpecs) {
+        addTemplateGate({
+          id: `${step.id}_${q.region.toLowerCase()}`,
+          name: `${step.name} ${q.region} (${q.suffix})`,
+          parentId: step.parentId,
+          type: 'quadrant',
+          xChannel: xCh.name,
+          yChannel: yCh.name,
+          cx,
+          cy,
+          region: q.region,
+          coordinateSpace: 'display',
+          metadata: { proposedBy: 'template', rationale: step.description },
+        });
+      }
+      validIds.add(step.id);
     } else {
       // Rectangle with smart polarity inference from step name (e.g. Live = negative, B cells = x- y+)
       const xNeg = /live|cisplatin-|cd3-|cd4-/i.test(step.name) || /cd3- /i.test(step.description);
@@ -2160,7 +2310,7 @@ export function applyGateTemplate(
       const xMax = step.defaultBounds?.xMax ?? (xNeg ? xSplit.threshold : 1.0);
       const yMin = step.defaultBounds?.yMin ?? (yPos ? ySplit.threshold : 0.0);
       const yMax = step.defaultBounds?.yMax ?? (yPos ? 1.0 : yCh.isScatterOrTime ? 0.9 : ySplit.threshold);
-      gates.push({
+      addTemplateGate({
         id: step.id,
         name: step.name,
         parentId: step.parentId,
@@ -2175,10 +2325,13 @@ export function applyGateTemplate(
         metadata: { proposedBy: 'template', rationale: step.description },
       });
     }
-    validIds.add(step.id);
   }
 
-  const evaluation = evaluateGateDag(dataset, gates, options);
+  const evaluation: GateEvaluationResult = {
+    order: gates.map((g) => g.id),
+    masks: tplMasks,
+    counts: tplCounts,
+  };
   return { gates, evaluation, skippedSteps };
 }
 

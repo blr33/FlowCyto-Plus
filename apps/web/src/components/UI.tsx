@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { useLayoutEffect, useRef, type ReactNode } from 'react';
 import type { FcsDataset } from '@flowcyto/cyto-core';
 const paths = {
   canvas: 'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
@@ -81,8 +81,8 @@ export function Channel({
 export const num = (n: number, d = 0) =>
   Number.isFinite(n)
     ? n.toLocaleString('en-US', { maximumFractionDigits: d, minimumFractionDigits: d })
-    : '–';
-export const pct = (n: number, total: number) => (total ? num((n / total) * 100, 1) + '%' : '–');
+    : '—';
+export const pct = (n: number, total: number) => (total ? num((n / total) * 100, 1) + '%' : '—');
 export function Modal({
   title,
   children,
@@ -94,6 +94,38 @@ export function Modal({
   close: () => void;
   id: string;
 }) {
+  const ref = useRef<HTMLElement>(null);
+  const opener = useRef(document.activeElement);
+  useLayoutEffect(() => {
+    const node = ref.current!;
+    const previous = opener.current;
+    const controls = () =>
+      Array.from(
+        node.querySelectorAll<HTMLElement>(
+          'button:enabled,input:enabled,select:enabled,textarea:enabled,[tabindex="0"]',
+        ),
+      ).filter((el) => el.getClientRects().length);
+    const focus = () =>
+      (node.querySelector<HTMLInputElement>('input[type="search"]') ?? controls()[0])?.focus();
+    focus();
+    const trap = (e: KeyboardEvent) => {
+      if (e.key !== 'Tab') return;
+      const list = controls(),
+        i = list.indexOf(document.activeElement as HTMLElement);
+      e.preventDefault();
+      list[(i + (e.shiftKey ? -1 : 1) + list.length) % list.length]?.focus();
+    };
+    const redirect = (e: FocusEvent) => {
+      if (!node.contains(e.target as Node)) focus();
+    };
+    document.addEventListener('keydown', trap);
+    document.addEventListener('focusin', redirect);
+    return () => {
+      document.removeEventListener('keydown', trap);
+      document.removeEventListener('focusin', redirect);
+      if (previous instanceof HTMLElement) previous.focus();
+    };
+  }, [id]);
   return (
     <div
       className="shade"
@@ -101,7 +133,14 @@ export function Modal({
         if (e.target === e.currentTarget) close();
       }}
     >
-      <section role="dialog" aria-modal="true" aria-label={title} className="modal card" data-testid={id}>
+      <section
+        ref={ref}
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        className="modal card"
+        data-testid={id}
+      >
         <div className="row spread">
           <h2>{title}</h2>
           <button aria-label="Close" onClick={close}>

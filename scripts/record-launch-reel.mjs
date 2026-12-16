@@ -104,7 +104,10 @@ async function capture(page, url) {
     await expect(page.locator('.answer')).toContainText(result);
     const lastLabel = await id('gate-ai_monocytes').getByText('Monocytes').boundingBox();
     const drawer = await page.locator('.drawer').boundingBox();
-    assert(lastLabel.y + lastLabel.height <= drawer.y, 'Console overlaps the last population label');
+    assert(
+      drawer.x >= lastLabel.x + lastLabel.width || lastLabel.y + lastLabel.height <= drawer.y,
+      'Console overlaps the last population label',
+    );
     await shot(command, 1000);
   }
   await click('repl-toggle');
@@ -159,6 +162,7 @@ async function capture(page, url) {
   await expect(id('export-pdf')).toBeEnabled();
   await shot('layout', 1150, 2);
   await page.getByLabel(/Overlay other sample/).check();
+  await expect(page.locator('.figure img').nth(2)).toHaveAttribute('src', /comparator-legend/);
   await shot('comparison', 1850);
 }
 

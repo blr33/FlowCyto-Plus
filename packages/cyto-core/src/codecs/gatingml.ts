@@ -63,6 +63,42 @@ export function covarianceToEllipse(
   };
 }
 
+export function fasinhCofactorToM(T: number, cofactor: number): number {
+  const safeT = T > 0 ? T : 10000;
+  const safeC = cofactor > 0 ? cofactor : 5;
+  return Math.asinh(safeT / (2 * safeC)) / Math.LN10;
+}
+
+export function fasinhMToCofactor(T: number, M: number): number {
+  const safeT = T > 0 ? T : 10000;
+  const safeM = M > 0 ? M : 4.5;
+  return safeT / (2 * Math.sinh(safeM * Math.LN10));
+}
+
+export function normalizeLogicleParams(
+  rawT: number,
+  rawW: number,
+  rawM: number,
+  rawA: number,
+): { T: number; W: number; M: number; A: number } {
+  const T = Number.isFinite(rawT) && rawT > 0 ? rawT : 262144;
+  const M = Number.isFinite(rawM) && rawM > 0 ? rawM : 4.5;
+  const maxW = Math.max(0.05, M / 2 - 0.05);
+  let W: number;
+  if (!Number.isFinite(rawW)) {
+    W = Math.min(0.5, maxW);
+  } else if (rawW < 0) {
+    // FlowJo negative width-basis conversion: W = (M - log10(T / |width|)) / 2
+    const converted = (M - Math.log10(T / Math.abs(rawW))) / 2;
+    W = Math.max(0.05, Math.min(maxW, converted));
+  } else {
+    W = Math.max(0, Math.min(M / 2 - 1e-6, rawW));
+  }
+  let A = Number.isFinite(rawA) ? rawA : 0;
+  A = Math.max(-W, Math.min(M - 2 * W, A));
+  return { T, W, M, A };
+}
+
 function serializeTransformElement(id: string, spec: TransformSpec): string {
   const eId = escapeXml(id);
   switch (spec.type) {
@@ -70,10 +106,13 @@ function serializeTransformElement(id: string, spec: TransformSpec): string {
       return `    <transforms:transformation transforms:id="${eId}">
       <transforms:logicle transforms:T="${spec.T}" transforms:W="${spec.W}" transforms:M="${spec.M}" transforms:A="${spec.A}"/>
     </transforms:transformation>`;
-    case 'arcsinh':
+    case 'arcsinh': {
+      const T = spec.max ?? 10000;
+      const M = fasinhCofactorToM(T, spec.cofactor);
       return `    <transforms:transformation transforms:id="${eId}">
-      <transforms:fasinh transforms:T="${spec.max ?? 10000}" transforms:M="${spec.cofactor}" transforms:A="${spec.min ?? 0}"/>
+      <transforms:fasinh transforms:T="${T}" transforms:M="${M}" transforms:A="${spec.min ?? 0}"/>
     </transforms:transformation>`;
+    }
     case 'linear':
       return `    <transforms:transformation transforms:id="${eId}">
       <transforms:flin transforms:T="${spec.max ?? 262144}" transforms:A="${spec.min ?? 0}"/>
@@ -88,9 +127,9 @@ function serializeTransformElement(id: string, spec: TransformSpec): string {
 export function serializeGatingMlGate(gate: GateNode, indent = '  '): string {
   const id = escapeXml(gate.id);
   const parentAttr = gate.parentId ? ` gating:parent_id="${escapeXml(gate.parentId)}"` : '';
-  const spaceAttr = gate.coordinateSpace
-    ? ` data-type:coordinateSpace="${escapeXml(gate.coordinateSpace)}"`
-    : '';
+  const spaceAttr = ` data-type:coordinateSpace="${escapeXml(gate.coordinateSpace ?? 'display')}"`;
+  const minAttr = (v: number): string => (Number.isFinite(v) ? ` gating:min="${v}"` : '');
+  const maxAttr = (v: number): string => (Number.isFinite(v) ? ` gating:max="${v}"` : '');
   const nameCustom = `${indent}  <data-type:custom_info><flowcyto:name>${escapeXml(gate.name)}</flowcyto:name>${
     gate.color ? `<flowcyto:color>${escapeXml(gate.color)}</flowcyto:color>` : ''
   }</data-type:custom_info>`;
@@ -113,13 +152,13 @@ ${indent}</gating:PolygonGate>`;
     case 'rectangle':
       return `${indent}<gating:RectangleGate gating:id="${id}"${parentAttr}${spaceAttr}>
 ${nameCustom}
-${indent}  <gating:dimension gating:min="${gate.xMin}" gating:max="${gate.xMax}"><data-type:fcs-dimension data-type:name="${escapeXml(gate.xChannel)}"/></gating:dimension>
-${indent}  <gating:dimension gating:min="${gate.yMin}" gating:max="${gate.yMax}"><data-type:fcs-dimension data-type:name="${escapeXml(gate.yChannel)}"/></gating:dimension>
+${indent}  <gating:dimension${minAttr(gate.xMin)}${maxAttr(gate.xMax)}><data-type:fcs-dimension data-type:name="${escapeXml(gate.xChannel)}"/></gating:dimension>
+${indent}  <gating:dimension${minAttr(gate.yMin)}${maxAttr(gate.yMax)}><data-type:fcs-dimension data-type:name="${escapeXml(gate.yChannel)}"/></gating:dimension>
 ${indent}</gating:RectangleGate>`;
     case 'range':
       return `${indent}<gating:RectangleGate gating:id="${id}"${parentAttr}${spaceAttr}>
 ${nameCustom}
-${indent}  <gating:dimension gating:min="${gate.min}" gating:max="${gate.max}"><data-type:fcs-dimension data-type:name="${escapeXml(gate.xChannel)}"/></gating:dimension>
+${indent}  <gating:dimension${minAttr(gate.min)}${maxAttr(gate.max)}><data-type:fcs-dimension data-type:name="${escapeXml(gate.xChannel)}"/></gating:dimension>
 ${indent}</gating:RectangleGate>`;
     case 'ellipse': {
       const [[c00, c01], [c10, c11]] = ellipseToCovariance(gate.rx, gate.ry, gate.angleRad);
@@ -206,8 +245,9 @@ export function parseGatingMlGateNode(
       ? overrideParentId
       : getAttr(node, 'parent_id') ?? null;
   const rawSpace = getAttr(node, 'coordinateSpace');
-  const coordinateSpace: GateCoordinateSpace | undefined =
-    rawSpace === 'display' || rawSpace === 'raw' ? rawSpace : undefined;
+  // Standard Gating-ML 2.0 & FlowJo .wsp gates without explicit FlowCyto display tag are in raw FCS coordinates
+  const coordinateSpace: GateCoordinateSpace =
+    rawSpace === 'display' || rawSpace === 'raw' ? rawSpace : 'raw';
 
   const customInfo = findChild(node, 'custom_info');
   const customName = customInfo ? findChild(customInfo, 'name')?.text : undefined;
@@ -274,10 +314,16 @@ export function parseGatingMlGateNode(
     }
     const xChannel = dims[0] ? getDimName(dims[0]) : 'FSC-A';
     const yChannel = dims[1] ? getDimName(dims[1]) : 'SSC-A';
-    const xMin = Number.parseFloat(getAttr(dims[0], 'min') ?? '0');
-    const xMax = Number.parseFloat(getAttr(dims[0], 'max') ?? '1');
-    const yMin = Number.parseFloat(getAttr(dims[1], 'min') ?? '0');
-    const yMax = Number.parseFloat(getAttr(dims[1], 'max') ?? '1');
+    const defaultMin = coordinateSpace === 'raw' ? -Infinity : 0;
+    const defaultMax = coordinateSpace === 'raw' ? Infinity : 1;
+    const rawXMin = dims[0] ? getAttr(dims[0], 'min') : undefined;
+    const rawXMax = dims[0] ? getAttr(dims[0], 'max') : undefined;
+    const rawYMin = dims[1] ? getAttr(dims[1], 'min') : undefined;
+    const rawYMax = dims[1] ? getAttr(dims[1], 'max') : undefined;
+    const xMin = rawXMin !== undefined ? Number.parseFloat(rawXMin) : defaultMin;
+    const xMax = rawXMax !== undefined ? Number.parseFloat(rawXMax) : defaultMax;
+    const yMin = rawYMin !== undefined ? Number.parseFloat(rawYMin) : defaultMin;
+    const yMax = rawYMax !== undefined ? Number.parseFloat(rawYMax) : defaultMax;
     const g: RectangleGateNode = {
       id: rawId,
       name,
@@ -451,24 +497,34 @@ export function parseGatingMl(xml: string): GatingMlDocument {
     for (const tx of findChildren(txBlock, 'transformation')) {
       const id = getAttr(tx, 'id') ?? '';
       if (!id) continue;
-      const logicle = findChild(tx, 'logicle');
+      const logicle = findChild(tx, 'logicle') ?? findChild(tx, 'biex');
       const fasinh = findChild(tx, 'fasinh');
       const flin = findChild(tx, 'flin');
       const flog = findChild(tx, 'flog');
       if (logicle) {
+        const norm = normalizeLogicleParams(
+          Number.parseFloat(getAttr(logicle, 'T') ?? getAttr(logicle, 'maxRange') ?? '262144'),
+          Number.parseFloat(getAttr(logicle, 'W') ?? getAttr(logicle, 'width') ?? '0.5'),
+          Number.parseFloat(getAttr(logicle, 'M') ?? getAttr(logicle, 'pos') ?? '4.5'),
+          Number.parseFloat(getAttr(logicle, 'A') ?? getAttr(logicle, 'neg') ?? '0'),
+        );
         transforms[id] = {
           type: 'logicle',
-          T: Number.parseFloat(getAttr(logicle, 'T') ?? '262144'),
-          W: Number.parseFloat(getAttr(logicle, 'W') ?? '0.5'),
-          M: Number.parseFloat(getAttr(logicle, 'M') ?? '4.5'),
-          A: Number.parseFloat(getAttr(logicle, 'A') ?? '0'),
+          ...norm,
         };
       } else if (fasinh) {
+        const T = Number.parseFloat(getAttr(fasinh, 'T') ?? '10000');
+        const M = Number.parseFloat(getAttr(fasinh, 'M') ?? '4.5');
+        const A = Number.parseFloat(getAttr(fasinh, 'A') ?? '0');
+        const explicitCf = getAttr(fasinh, 'cofactor');
         transforms[id] = {
           type: 'arcsinh',
-          cofactor: Number.parseFloat(getAttr(fasinh, 'M') ?? '5'),
-          min: Number.parseFloat(getAttr(fasinh, 'A') ?? '0'),
-          max: Number.parseFloat(getAttr(fasinh, 'T') ?? '10000'),
+          cofactor:
+            explicitCf !== undefined
+              ? Number.parseFloat(explicitCf)
+              : fasinhMToCofactor(T, M),
+          min: A,
+          max: T,
         };
       } else if (flin) {
         transforms[id] = {

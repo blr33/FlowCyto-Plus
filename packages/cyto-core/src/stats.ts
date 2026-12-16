@@ -38,17 +38,17 @@ export function computeChannelStats(
     return {
       channel: channel.name,
       stain: channel.stain,
-      mean: 0,
-      gMFI: 0,
-      median: 0,
-      sd: 0,
-      rSD: 0,
-      cv: 0,
-      rCV: 0,
-      p5: 0,
-      p25: 0,
-      p75: 0,
-      p95: 0,
+      mean: Number.NaN,
+      gMFI: Number.NaN,
+      median: Number.NaN,
+      sd: Number.NaN,
+      rSD: Number.NaN,
+      cv: Number.NaN,
+      rCV: Number.NaN,
+      p5: Number.NaN,
+      p25: Number.NaN,
+      p75: Number.NaN,
+      p95: Number.NaN,
     };
   }
 
@@ -122,6 +122,13 @@ export function computeStainIndex(
 ): number {
   const posStats = computeChannelStats(col, posMask, { name: '', stain: '' });
   const negStats = computeChannelStats(col, negMask, { name: '', stain: '' });
+  if (
+    Number.isNaN(posStats.median) ||
+    Number.isNaN(negStats.median) ||
+    Number.isNaN(negStats.rSD)
+  ) {
+    return Number.NaN;
+  }
   const denom = 2 * negStats.rSD;
   if (denom <= 1e-9) return 0;
   return (posStats.median - negStats.median) / denom;

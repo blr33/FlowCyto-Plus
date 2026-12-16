@@ -1,7 +1,9 @@
 @import 'tailwindcss';
 :root,
 html[data-font-preset='native'] {
-  --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display', 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
+  --font-sans:
+    -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display', 'Segoe UI Variable', 'Segoe UI',
+    system-ui, sans-serif;
   --font-mono: 'SF Mono', ui-monospace, 'Cascadia Mono', Menlo, Consolas, monospace;
 }
 html[data-font-preset='plex'] {
@@ -427,11 +429,7 @@ aside {
   padding: 6px 7px;
 }
 .sample .smallText {
-  font:
-    11px/1.5 -apple-system,
-    BlinkMacSystemFont,
-    Arial,
-    sans-serif;
+  font: 11px/1.5 var(--font-mono);
   text-transform: capitalize;
   margin-top: 1px;
 }
@@ -532,9 +530,7 @@ main {
   width: 100%;
 }
 .channel b {
-  font:
-    600 12px ui-monospace,
-    monospace;
+  font: 600 12px var(--font-mono);
   color: var(--ink);
 }
 .plots {
@@ -680,8 +676,8 @@ main {
 .handle {
   position: absolute;
   cursor: grab;
-  width: 11px;
-  height: 11px;
+  width: 12px;
+  height: 12px;
   transform: translate(-50%, 50%);
   border-radius: 2px;
   border: 2px solid var(--gate);
@@ -701,9 +697,7 @@ main {
 .quad,
 .threshold {
   position: absolute;
-  font:
-    11px ui-monospace,
-    monospace;
+  font: 11px var(--font-mono);
   color: var(--mute);
   padding: 3px 6px;
   border-radius: 3px;
@@ -829,16 +823,16 @@ footer button svg:first-child {
 .drawer {
   position: absolute;
   bottom: 100%;
-  left: 0;
+  left: var(--sidebar);
   right: 0;
   box-shadow: 0 -10px 28px #0002;
   padding: 10px 18px;
   display: grid;
-  gap: 10px;
+  gap: 8px;
   z-index: 5;
 }
 .answer {
-  max-height: 33vh;
+  max-height: 24vh;
   overflow: auto;
   display: flex;
   flex-wrap: wrap;
@@ -978,9 +972,7 @@ tbody tr:hover {
   padding: 3px;
   text-align: center;
   min-width: 65px;
-  font:
-    12px ui-monospace,
-    monospace;
+  font: 12px var(--font-mono);
 }
 .matrix td,
 .matrix th {
@@ -1124,9 +1116,7 @@ meter::-webkit-meter-optimum-value {
   width: min(100%, calc((100dvh - 326px) * 1.25));
 }
 .heatmap td button.flat {
-  font:
-    10px ui-monospace,
-    monospace;
+  font: 10px var(--font-mono);
   min-width: 26px;
   padding: 4px 1px;
   justify-content: center;
@@ -1343,4 +1333,186 @@ meter::-webkit-meter-optimum-value {
   .workspace .primaryPlot .plotHeader strong {
     font-size: 12px;
   }
+}
+.sample.active .smallText {
+  color: var(--text);
+}
+input[type='number'],
+.ribbon .warn,
+.ribbon .good,
+.heatmap th:first-child,
+.drawer td,
+.bridge {
+  font-family: var(--font-mono);
+}
+.handle::after {
+  content: '';
+  position: absolute;
+  inset: -7px;
+}
+.rotateHandle {
+  border-radius: 50%;
+  background: var(--gate);
+  cursor: crosshair;
+}
+.marginPill {
+  position: absolute;
+  top: 6px;
+  left: 50%;
+  transform: translateX(-50%);
+  pointer-events: none;
+  color: var(--amber);
+  background: var(--warning-bg);
+  padding: 2px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  white-space: nowrap;
+}
+.flyout {
+  position: relative;
+  flex: none;
+}
+.flyout summary {
+  display: block;
+  border-radius: 5px;
+  padding: 5px 8px;
+  border: 1px solid var(--soft);
+  font-weight: 600;
+  font-size: 12px;
+  background: var(--elev);
+}
+.flyout summary::-webkit-details-marker {
+  display: none;
+}
+.flyout[open] summary {
+  background: var(--active);
+}
+.flyout > div {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 6;
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  background: var(--elev);
+  box-shadow: 0 8px 30px #0002;
+  min-width: 174px;
+  max-height: 55vh;
+  overflow: auto;
+}
+.flyout label {
+  justify-content: space-between;
+  white-space: nowrap;
+}
+.flyout input:not([type='checkbox']) {
+  width: 100px;
+  font-family: var(--font-mono);
+}
+.inspector > div {
+  width: min(295px, 90vw);
+  left: -52px;
+  right: auto;
+}
+.inspector input[aria-label='Rename gate'] {
+  width: 100%;
+  min-width: 0;
+  font-family: var(--font-sans);
+}
+.inspector input[type='color'] {
+  padding: 2px;
+  width: 38px;
+}
+.gateChoices {
+  overflow: auto;
+  max-height: 150px;
+}
+.gateChoices label {
+  justify-content: start;
+  padding: 3px;
+}
+.graphWindow .options .channel {
+  flex-basis: calc(50% - 50px);
+}
+.graphWindow .flyout > div {
+  max-height: 40vh;
+}
+.primaryPlot .plotHeader {
+  gap: 5px;
+}
+.primaryPlot .plotHeader strong {
+  min-width: 0;
+}
+.figure .row > * {
+  min-width: 0;
+  flex: 1;
+}
+.figure .row button {
+  flex: 0;
+}
+.figure .row {
+  flex-wrap: wrap;
+}
+.figure .row select {
+  flex-basis: 40%;
+}
+.previewPair {
+  display: flex;
+  gap: 20px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.previewPair canvas {
+  display: block;
+  background: var(--plot);
+  border: 1px solid var(--line);
+  margin-top: 6px;
+  width: 178px;
+  height: 156px;
+}
+.drawer .tableScroll {
+  max-height: 25vh;
+  max-width: 100%;
+}
+.drawer pre {
+  max-width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.desktopActions {
+  display: grid;
+  gap: 8px;
+}
+.desktopActions input {
+  flex: 1;
+  min-width: 0;
+}
+.desktopActions details {
+  max-height: 100px;
+  overflow: auto;
+}
+@media (max-height: 860px) {
+  .assayFit .barRow {
+    height: 24px;
+  }
+  .assayFit svg {
+    max-height: 138px;
+    margin: auto;
+  }
+  .assayFit .blockPanel p,
+  .page:has(.assayFit) .blockPanel p {
+    margin: 5px 0 8px;
+  }
+}
+.figure .row select {
+  flex: 0 1 36%;
+}
+.figure .row input {
+  padding-inline: 6px;
+}
+.drawer {
+  grid-template-columns: minmax(0, 1fr);
+}
+.drawer .answer {
+  min-width: 0;
 }

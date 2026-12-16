@@ -20,11 +20,12 @@
         "minWidth": 1280,
         "minHeight": 800,
         "resizable": true,
-        "center": true
+        "center": true,
+        "dragDropEnabled": false
       }
     ],
     "security": {
-      "csp": "default-src 'self' 'unsafe-inline' data: blob:; connect-src 'self' ws://127.0.0.1:47831 ws://localhost:47831 http://127.0.0.1:47832 http://localhost:47832 ipc: http://ipc.localhost; img-src 'self' data: blob:;"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:47831 ws://localhost:47831 http://127.0.0.1:47832 http://localhost:47832 ipc: http://ipc.localhost; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:;"
     }
   },
   "bundle": {
@@ -56,7 +57,7 @@
         "role": "Editor"
       },
       {
-        "ext": ["flowcyto.json"],
+        "ext": ["flowcyto", "flowcyto.json"],
         "name": "FlowCyto Workspace",
         "description": "FlowCyto JSON cytometry workspace",
         "mimeType": "application/vnd.flowcyto.workspace+json",

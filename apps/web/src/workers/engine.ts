@@ -1,4 +1,7 @@
+import { figure } from './layout';
+import { csv, python, groupStats, batchExport } from './exports';
 import * as c from '@flowcyto/cyto-core';
+import { attach, eventKey, withClusters, restoreStudio, studioState } from './restore';
 import * as d from '@flowcyto/cyto-data';
 import type {
   FcsDataset as Data,
@@ -27,7 +30,7 @@ export function controls(raw: Data[]) {
   }
   return { singleStains, unstained };
 }
-function spectral(raw: Data[], method: 'ols' | 'nnls', af: boolean) {
+function spectral(raw: Data[], method: 'ols' | 'wls' | 'nnls', af: boolean) {
   return c.extractSpectralSignatures({
     ...controls(raw),
     detectors: raw[0].channels.filter((x) => !x.isScatterOrTime).map((x) => x.name),
@@ -46,7 +49,6 @@ function calculate(
   let starter: Gate[] = [];
   study.samples = raw.map((ds, i) => {
     const unmix = model ? c.unmixSpectral(ds, model) : undefined;
-    if (!i) study.residual = unmix?.meanRmsResidual;
     const data = unmix?.dataset ?? (comp ? c.applyCompensation(ds, comp) : ds);
     const role: Sample['role'] = /unstained/i.test(ds.sampleName)
       ? 'unstained'
@@ -77,7 +79,16 @@ function calculate(
     }
     const gates = fixture === 'local' || workspace.gates.length ? workspace.gates : starter;
     if (gates.length && fixture === 'local') evaluate(data, gates);
-    return { raw: ds, data, role, name: label(ds.sampleName), qc: c.runTimeSeriesQc(data), gates };
+    return {
+      raw: ds,
+      data,
+      eventKey: fixture === 'local' ? eventKey(ds) : undefined,
+      residual: unmix?.meanRmsResidual,
+      role,
+      name: label(ds.sampleName),
+      qc: c.runTimeSeriesQc(data),
+      gates,
+    };
   });
   return study;
 }
@@ -105,7 +116,7 @@ function correct(
     | 'raw'
     | CompensationMatrix
     | SpectralUnmixingModel
-    | { af: boolean; solver: 'ols' | 'nnls' },
+    | { af: boolean; solver: 'ols' | 'wls' | 'nnls' },
 ) {
   const raw = study.samples.map((s) => s.raw);
   let comp = study.comp,
@@ -125,13 +136,15 @@ function correct(
     );
   const next = calculate(raw, study.fixture, comp, model, {
     ...study.workspace,
-    gates: study.samples[0].gates,
+    gates: [],
   });
   next.samples.forEach((s, i) => {
-    s.gates = study.samples[i].gates;
-    c.evaluateGateDag(s.data, s.gates);
+    const old = study.samples[i];
+    const rebuilt = attach({ ...s, gates: old.gates }, old.derived);
+    c.evaluateGateDag(rebuilt.data, rebuilt.gates);
+    next.samples[i] = rebuilt;
   });
-  return next;
+  return { ...next, workspace: study.workspace, layout: study.layout, views: study.views };
 }
 type Upload = { name: string; bytes: Uint8Array };
 function migrate(files: Upload[], study: Study, current: number, sourceType?: c.MigrationSourceType) {
@@ -171,6 +184,16 @@ function migrate(files: Upload[], study: Study, current: number, sourceType?: c.
     workspace.compensationMatrices = workspace.compensationMatrices.map((m) =>
       c.buildCompensationMatrix({ channels: m.channels, matrix: m.spillover }, m.id, m.name),
     );
+    const saved = studioState(workspace);
+    if (saved) {
+      const comp = workspace.compensationMatrices[0],
+        model = workspace.unmixingModels[0];
+      const base =
+        !raw.length && saved.fixture !== 'local'
+          ? fixture(saved.fixture, { comp, model })
+          : calculate(raw.length ? raw : study.samples.map((s) => s.raw), 'local', comp, model);
+      return { study: restoreStudio(base, workspace, saved), warnings, current: saved.index };
+    }
     workspace.gates = workspace.gates.map((g) =>
       g.type === 'boolean'
         ? g
@@ -217,7 +240,10 @@ function column(ds: Data, name: string, t: TransformSpec) {
     cache.set(ds, map);
   }
   const key = idx + JSON.stringify(t);
-  if (!map.has(key)) map.set(key, c.transformColumn(ds.columns[idx], t));
+  if (!map.has(key)) {
+    if (map.size >= 32) map.delete(map.keys().next().value!);
+    map.set(key, c.transformColumn(ds.columns[idx], t));
+  }
   return map.get(key)!;
 }
 function evaluate(data: Data, gates: Gate[], rootMask?: Uint8Array) {
@@ -250,24 +276,47 @@ function evaluate(data: Data, gates: Gate[], rootMask?: Uint8Array) {
   });
   return c.evaluateGateDag({ ...data, channels, columns }, projected, { rootMask });
 }
-function plot(ds: Data, v: View, mask?: Uint8Array, selected?: Uint8Array) {
+function plot(ds: Data, v: View, mask?: Uint8Array, selected?: Uint8Array, bins = 256) {
   const x = column(ds, v.x, v.tx),
     y = column(ds, v.y, v.ty);
+  let events = 0,
+    edgeX = 0,
+    edgeY = 0;
+  for (let i = 0; i < x.length; i++)
+    if (!mask || mask[i]) {
+      events++;
+      if (!(x[i] > 0 && x[i] < 1)) edgeX++;
+      if (!(y[i] > 0 && y[i] < 1)) edgeY++;
+    }
+  const info = {
+    events,
+    edgeX,
+    edgeY,
+    lines: undefined,
+    counts: undefined,
+    overlay: undefined,
+    density: undefined,
+    contours: undefined,
+  };
   if (v.type === 'histogram' || v.type === 'ridge') {
     const hist = (m?: Uint8Array) => c.bin1D(x, m, { range: [0, 1], bins: 160, kdeSigma: 2 });
-    return { lines: v.type === 'ridge' ? [hist(), hist(mask), hist(selected ?? mask)] : [hist(mask)] };
+    return {
+      ...info,
+      lines: v.type === 'ridge' ? [hist(), hist(mask), hist(selected ?? mask)] : [hist(mask)],
+    };
   }
-  const bin = (m?: Uint8Array) => c.bin2D(x, y, m, { bins: 256, xRange: [0, 1], yRange: [0, 1] });
+  const bin = (m?: Uint8Array) => c.bin2D(x, y, m, { bins, xRange: [0, 1], yRange: [0, 1] });
   const { counts } = bin(mask);
-  if (v.type === 'dot') return { counts, overlay: bin(selected ?? mask).counts };
-  const density = c.smoothGrid2D(counts, 256, 256, v.type === 'density' ? 1.1 : 2.4);
+  if (v.type === 'dot') return { ...info, counts, overlay: bin(selected ?? mask).counts };
+  const density = c.smoothGrid2D(counts, bins, bins, v.type === 'density' ? 1.1 : 2.4);
   return {
+    ...info,
     counts,
     density,
     contours:
       v.type === 'density'
         ? undefined
-        : c.extractContourLevels(density, 256, 256, [0.12, 0.21, 0.32, 0.44, 0.55, 0.65, 0.76, 0.87, 0.96]),
+        : c.extractContourLevels(density, bins, bins, [0.12, 0.21, 0.32, 0.44, 0.55, 0.65, 0.76, 0.87, 0.96]),
   };
 }
 function stats(ds: Data, gates: Gate[], channel: string, rootMask?: Uint8Array) {
@@ -285,7 +334,12 @@ function stats(ds: Data, gates: Gate[], channel: string, rootMask?: Uint8Array) 
               mask.map((x, i) => +(!x && (!parent || parent[i]))),
             )
           : NaN;
-      return { ...row, stain };
+      return {
+        ...row,
+        pctParent: row.parentCount ? row.pctParent : NaN,
+        pctTotal: row.totalCount ? row.pctTotal : NaN,
+        stain,
+      };
     });
   return {
     rows,
@@ -330,12 +384,34 @@ function dim(
     throw Error('Subsamples differ.');
   return { embedding, clusters };
 }
-function repl(study: Study, index: number, cmd: string) {
+function repl(study: Study, index: number, cmd: string, exclude = false) {
   const [tool, ...args] = cmd.trim().split(/\s+/);
   if (tool === 'help')
     return Object.fromEntries(c.CYTO_TOOL_NAMES.map((k) => [k, c.CYTO_TOOLS[k].description]));
   const key = tool.replace('-', '_') as c.CytoToolName;
   if (!c.CYTO_TOOL_NAMES.includes(key)) throw Error('Unknown command. Enter help.');
+  const argsObject = args.length ? JSON.parse(args.join(' ')) : {};
+  if (key === 'stats') {
+    const input = c.CYTO_TOOLS.stats.inputSchema.parse(argsObject);
+    const sample = study.samples[Number(input.sampleId ?? index)];
+    if (!sample) throw Error('Unknown sample');
+    const { data, gates, qc } = sample;
+    const rootMask = exclude ? qc.mask : undefined;
+    const stats = c.computePopulationStats(data, gates, {
+      channels: input.channels,
+      rootMask,
+      evaluation: evaluate(data, gates, rootMask),
+    });
+    const format = input.format ?? 'json',
+      sampleName = data.sampleName;
+    const text =
+      format === 'prism'
+        ? c.exportPrismPzfx([{ groupName: 'Samples', samples: [{ sampleName, stats }] }])
+        : format === 'csv' || format === 'tsv'
+          ? c.exportStatsTable(stats, format, sampleName)
+          : undefined;
+    return { format, sampleName, stats, text };
+  }
   const raw = key === 'unmix' || key === 'compensate';
   const datasets = new Map(study.samples.map((s, i) => [String(i), raw ? s.raw : s.data]));
   const controlsMap = controls(study.samples.map((s) => s.raw));
@@ -356,21 +432,35 @@ function repl(study: Study, index: number, cmd: string) {
         : {};
   return c.executeCytoTool(
     key,
-    { ...defaults, ...(args.length ? JSON.parse(args.join(' ')) : {}) },
+    { ...defaults, ...argsObject },
     { datasets, activeSampleId: String(index), workspace: structuredClone(snapshot(study, index)) },
   );
 }
 function batch(study: Study, index: number) {
   const gates = study.samples[index].gates;
   return study.samples.map((s) => {
-    if (s.role !== 'sample') return s;
+    if (s.role !== 'sample') return s.gates;
     const next = c.applyGateTemplate(s.data, gates);
     if (next.skippedSteps.length) throw Error('Channels do not match ' + s.name);
-    return { ...s, gates: next.gates };
+    return next.gates;
   });
 }
 export const jobs = {
+  figure,
+  csv,
+  python,
+  groupStats,
+  batchExport,
+  preview: (ds: Data, comp: CompensationMatrix, v: View, mask?: Uint8Array) => {
+    const after = c.applyCompensation(ds, comp);
+    return [plot(ds, v, mask), plot(after, v, mask)];
+  },
   fixture,
+  promote: (ds: Data, indices: Uint32Array, ids: Int32Array, name: string) => {
+    const derived = { indices: Array.from(indices), ids: Array.from(ids), name };
+    const data = withClusters(ds, [derived]);
+    return { derived, channel: data.channels.at(-1)!, column: data.columns.at(-1)! };
+  },
   restore: (name: Fixture, comp?: CompensationMatrix, model?: SpectralUnmixingModel) =>
     fixture(name, { comp, model }),
   evaluate,

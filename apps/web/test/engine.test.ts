@@ -2,9 +2,11 @@ import { describe, it, expect } from 'vitest';
 import * as c from '@flowcyto/cyto-core';
 import { generatePbmcStarterBundle } from '@flowcyto/cyto-data';
 import { jobs } from '../src/workers/engine';
-import { snapshot } from '../src/store/model';
+import { viewFor } from '../src/store/workspaceStore';
+import { linked, partition, replaceGate, quadrantLabels, mergeGates } from '../src/store/gates';
+import { snapshot, viewKey } from '../src/store/model';
 import { move } from '../src/components/plots/GateOverlay';
-import { vectorFigure, pdfFigure } from '../src/components/LayoutComposer';
+import { vectorFigure, pdfFigure } from '../src/workers/layout';
 
 describe('studio worker kernels', () => {
   const study = jobs.fixture('pbmc');
@@ -58,7 +60,14 @@ describe('studio worker kernels', () => {
     const imported = jobs.migrate(
       [
         { name: 'sample.fcs', bytes: Object.values(files)[0] },
-        upload('matrix.csv', c.writeCompensationMatrixText(data.spillover!)),
+        upload(
+          'matrix.csv',
+          c.writeCompensationMatrixText(
+            study.comp
+              ? { channels: study.comp.channels, matrix: study.comp.spillover }
+              : study.samples[0].raw.spillover!,
+          ),
+        ),
       ],
       study,
       0,
@@ -69,6 +78,10 @@ describe('studio worker kernels', () => {
   it('unmixes both ways and uses the same subsample for clustering and projection', () => {
     const aurora = jobs.fixture('spectral');
     const next = jobs.correct(aurora, { solver: 'nnls', af: false });
+    const weighted = jobs.correct(aurora, { solver: 'wls', af: true });
+    expect(weighted.model?.method).toBe('wls');
+    expect(weighted.samples[0].data.columns.at(-1)!.every(Number.isFinite)).toBe(true);
+    expect(weighted.samples[0].data.columns.at(-1)).not.toEqual(aurora.samples[0].data.columns.at(-1));
     expect(aurora.model?.detectors).toHaveLength(16);
     expect(next.model?.endmembers).toHaveLength(4);
     expect(next.samples[0].data.columns.at(-1)!.every((v) => v >= 0)).toBe(true);
@@ -105,5 +118,120 @@ describe('studio worker kernels', () => {
     const pdf = new TextDecoder().decode(pdfFigure(panels));
     expect(pdf.match(/Panel [0-3]/g)).toHaveLength(4);
     expect(pdf.indexOf('xref')).toBe(Number(pdf.match(/startxref\n(\d+)/)?.[1]));
+  });
+  it('partitions each parent exactly once after any quadrant moves', () => {
+    for (const sample of [study.samples[0], jobs.fixture('spectral').samples[0]]) {
+      const original = sample.gates.find((g) => g.type === 'quadrant')!;
+      for (const tree of [sample.gates, partition({ ...original, parentId: null, id: 'custom' })]) {
+        for (const g of tree) {
+          if (g.type !== 'quadrant') continue;
+          const moved = replaceGate(tree, { ...g, cx: 0.34, cy: 0.58 });
+          expect(
+            mergeGates(tree, [{ ...g, cx: 0.34, cy: 0.58 }])
+              .filter((a) => linked(g, a))
+              .every((a) => a.type === 'quadrant' && a.cx === 0.34 && a.cy === 0.58),
+          ).toBe(true);
+          const siblings = moved.filter((a) => linked(g, a));
+          expect(siblings).toHaveLength(4);
+          const { counts, masks } = jobs.evaluate(sample.data, moved, sample.qc.mask);
+          const parent = g.parentId ? masks.get(g.parentId)! : sample.qc.mask;
+          expect(parent.every((v, i) => siblings.reduce((n, a) => n + masks.get(a.id)![i], 0) === v)).toBe(
+            true,
+          );
+          expect(
+            quadrantLabels(moved, g, (id) => counts.get(id ?? 'root')!).reduce(
+              (n, x) => n + parseFloat(x.label),
+              0,
+            ),
+          ).toBeCloseTo(100, 8);
+        }
+      }
+    }
+  });
+  it('round-trips independent trees, sparse cluster membership, scales, layout and QC', () => {
+    const name = 'Cluster_42';
+    const { derived, channel, column } = jobs.promote(
+      data,
+      new Uint32Array([0, 1, 2]),
+      new Int32Array([0, 1, 0]),
+      name,
+    );
+    const parent: c.GateNode = {
+      type: 'range',
+      id: 'sampled',
+      name: 'Subsample',
+      parentId: null,
+      xChannel: name,
+      coordinateSpace: 'raw',
+      min: -0.5,
+      max: 1.5,
+    };
+    const child = { ...parent, id: 'promoted', name: 'Cluster 1', parentId: 'sampled', max: 0.5 };
+    const samples = study.samples.slice();
+    samples[0] = {
+      ...samples[0],
+      derived: [derived],
+      data: { ...data, columns: [...data.columns, column], channels: [...data.channels, channel] },
+      gates: [parent, child],
+    };
+    samples[1] = { ...samples[1], gates: [] };
+    const view = viewFor(data);
+    const layout = {
+      view,
+      panels: [{ title: 'Custom', sample: 0, histogram: false, gateId: 'promoted' }],
+      marker: view.x,
+      overlay: true,
+      dark: false,
+    };
+    const ws = snapshot({ ...study, samples, layout }, 1, true, 'root', view);
+    const json = c.serializeWorkspaceJson(c.parseWorkspaceJson(c.serializeWorkspaceJson(ws)));
+    const result = jobs.migrate(
+      [{ name: 'workspace.flowcyto.json', bytes: new TextEncoder().encode(json) }],
+      jobs.fixture('cycle'),
+      0,
+    );
+    expect(result.current).toBe(1);
+    expect(result.study.restored?.exclude).toBe(true);
+    expect(result.study.views?.[viewKey(1, 'root')]).toEqual(view);
+    expect(result.study.layout).toEqual(layout);
+    expect(result.study.samples[1].gates).toEqual([]);
+    const reopened = result.study.samples[0];
+    const counts = jobs.evaluate(reopened.data, reopened.gates).counts;
+    expect(counts.get('promoted')).toBe(2);
+    expect(counts.get('sampled')).toBe(3);
+  });
+  it('uses distinct non-Time axes with empty stains and the same QC counts in stats, batch and console', () => {
+    const channels = ['Time', 'B', 'A'].map((name, i) => ({
+      ...data.channels[i],
+      name,
+      stain: '',
+      label: name,
+    }));
+    expect(viewFor({ ...data, channels })).toMatchObject({ x: 'B', y: 'A' });
+    const stats = jobs.stats(data, gates, 'APC-A', qc.mask);
+    const consoleRows = (
+      jobs.repl(study, 0, 'stats {"channels":["APC-A"]}', true) as { stats: c.PopulationStats[] }
+    ).stats;
+    expect(consoleRows.map((r) => r.count)).toEqual(stats.rows.map((r) => r.count));
+    const table = jobs.groupStats(study.samples, 'APC-A', true);
+    expect(table.rows).toHaveLength(2);
+    expect(table.rows[0][2]).toBe(stats.rows[0].channels['APC-A'].mean);
+    expect(jobs.batchExport(table, 'prism')).toContain('MFI (APC-A)');
+  });
+  it('exports distinct, gated quadrant panels with identical titles', () => {
+    const q1 = gates.find((g) => g.type === 'quadrant' && g.region === 'Q1')!;
+    const q2 = gates.find((g) => g.type === 'quadrant' && g.region === 'Q2')!;
+    const view = viewFor(data, q1);
+    const layout = {
+      marker: view.x,
+      view,
+      panels: [q1, q2].map((g) => ({ sample: 0, gateId: g.id, histogram: false, title: 'Same' })),
+      dark: false,
+      overlay: false,
+    };
+    const [a, b] = jobs.figure(study.samples, layout, false, 'preview').images!;
+    expect(a).not.toEqual(b);
+    expect(a).toContain('>Q1<');
+    expect(b).toContain('>Q2<');
   });
 });

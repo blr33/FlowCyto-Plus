@@ -48,6 +48,9 @@ export function exportStatsTable(
     ...orderedChannels.flatMap((c) => [`${c}_MFI`, `${c}_gMFI`, `${c}_Median`, `${c}_rSD`]),
   ];
 
+  const fmtNum = (v: number, digits: number): string | number =>
+    Number.isFinite(v) ? Number(v.toFixed(digits)) : '';
+
   const rows = [header.map(esc).join(sep)];
   for (const s of stats) {
     const base: Array<string | number> = [
@@ -56,17 +59,17 @@ export function exportStatsTable(
       s.gateName,
       s.parentId ?? 'root',
       s.count,
-      Number(s.pctParent.toFixed(3)),
-      Number(s.pctTotal.toFixed(3)),
+      fmtNum(s.pctParent, 3),
+      fmtNum(s.pctTotal, 3),
     ];
     for (const c of orderedChannels) {
       const cs = s.channels[c];
       if (cs) {
         base.push(
-          Number(cs.mean.toFixed(2)),
-          Number(cs.gMFI.toFixed(2)),
-          Number(cs.median.toFixed(2)),
-          Number(cs.rSD.toFixed(2)),
+          fmtNum(cs.mean, 2),
+          fmtNum(cs.gMFI, 2),
+          fmtNum(cs.median, 2),
+          fmtNum(cs.rSD, 2),
         );
       } else {
         base.push('', '', '', '');
@@ -110,6 +113,8 @@ export function exportPrismPzfx(
     .map((p) => `        <d>${escapeXml(p)}</d>`)
     .join('\n');
 
+  const emptySubCol = `        <Subcolumn>\n${popNames.map(() => '          <d></d>').join('\n')}\n        </Subcolumn>`;
+
   const yColsXml = sampleGroups
     .map((g) => {
       const subCols = g.samples.map((s) => {
@@ -117,12 +122,16 @@ export function exportPrismPzfx(
         const vals = popNames
           .map((p) => {
             const st = lookup.get(p);
-            const v = st ? st[metric] : '';
-            return `          <d>${typeof v === 'number' ? v.toFixed(3) : ''}</d>`;
+            const v = st ? st[metric] : undefined;
+            return `          <d>${typeof v === 'number' && Number.isFinite(v) ? v.toFixed(3) : ''}</d>`;
           })
           .join('\n');
         return `        <Subcolumn>\n${vals}\n        </Subcolumn>`;
       });
+      // Pad shorter replicate groups so every <YColumn> has exactly maxReplicates <Subcolumn> elements
+      while (subCols.length < maxReplicates) {
+        subCols.push(emptySubCol);
+      }
       return `      <YColumn Width="90" Decimals="2" Subcolumns="${maxReplicates}">
         <Title>${escapeXml(g.groupName)}</Title>
 ${subCols.join('\n')}
@@ -178,6 +187,14 @@ export interface PythonHandoffBundle {
   loadFlowKitScript: string;
 }
 
+function escapeScriptString(s: string): string {
+  return s
+    .replaceAll('\\', '\\\\')
+    .replaceAll('"', '\\"')
+    .replaceAll('\r', '\\r')
+    .replaceAll('\n', '\\n');
+}
+
 /**
  * Generate a self-contained Python AnnData (.h5ad) & FlowKit handoff bundle.
  */
@@ -187,6 +204,9 @@ export function exportPythonHandoff(
 ): PythonHandoffBundle {
   const fcsName = options.fcsFileName ?? dataset.sampleName;
   const wspName = options.wspFileName ?? 'workspace.wsp';
+  const escFcs = escapeScriptString(fcsName);
+  const escH5ad = escapeScriptString(`${fcsName.replace(/\.fcs$/i, '')}.h5ad`);
+  const escWsp = escapeScriptString(wspName);
   const eventsCsv = exportEventsCsv(dataset, null, options.maxEvents);
   const metadataJson = JSON.stringify(
     {
@@ -224,7 +244,7 @@ adata.uns["flowcyto"] = {
     "modality": meta["modality"],
     "spillover": meta.get("spillover"),
 }
-adata.write_h5ad("${fcsName.replace(/\.fcs$/i, '')}.h5ad")
+adata.write_h5ad("${escH5ad}")
 print(f"Wrote {adata.shape[0]} events x {adata.shape[1]} channels to .h5ad")
 `;
 
@@ -232,11 +252,11 @@ print(f"Wrote {adata.shape[0]} events x {adata.shape[1]} channels to .h5ad")
 """Load FlowCyto FCS & FlowJo .wsp session using FlowKit."""
 import flowkit as fk
 
-sample = fk.Sample("${fcsName}")
+sample = fk.Sample("${escFcs}")
 print("Loaded sample:", sample.id, "events:", sample.event_count)
 # Uncomment if a .wsp file was exported alongside:
 # session = fk.Session(fcs_samples=[sample])
-# session.import_flowjo_workspace("${wspName}")
+# session.import_flowjo_workspace("${escWsp}")
 # session.analyze_samples()
 # print(session.get_gating_results(sample.id).report)
 `;
@@ -254,12 +274,13 @@ export function exportRFlowCoreScript(
   dataset: FcsDataset,
   options: { fcsFileName?: string; wspFileName?: string } = {},
 ): string {
-  const fcsName = options.fcsFileName ?? dataset.sampleName;
-  const wspName = options.wspFileName ?? 'workspace.wsp';
-  const txLine =
+  const fcsName = escapeScriptString(options.fcsFileName ?? dataset.sampleName);
+  const wspName = escapeScriptString(options.wspFileName ?? 'workspace.wsp');
+  // estimateLogicle() already returns a transformList; arcsinhTransform() returns a single transform
+  const txBlock =
     dataset.modality === 'cytof'
-      ? 'tf <- arcsinhTransform(a = 0, b = 1/5, c = 0)'
-      : 'tf <- estimateLogicle(ff, channels = fl_cols)';
+      ? 'tf <- arcsinhTransform(a = 0, b = 1/5, c = 0)\nff_tx <- transform(ff, transformList(fl_cols, tf))'
+      : 'lgcl <- estimateLogicle(ff, channels = fl_cols)\nff_tx <- transform(ff, lgcl)';
 
   return `# FlowCyto -> R / Bioconductor (flowCore / flowWorkspace) Handoff Script
 library(flowCore)
@@ -275,14 +296,20 @@ if (!is.null(spill)) {
 }
 
 fl_cols <- colnames(ff)[!grepl("^(FSC|SSC|Time|Event_length)", colnames(ff), ignore.case = TRUE)]
-${txLine}
-ff_tx <- transform(ff, transformList(fl_cols, tf))
+${txBlock}
 
 # To import FlowCyto-exported FlowJo .wsp gates:
 # ws <- open_flowjo_xml("${wspName}")
 # gs <- flowjo_to_gatingset(ws, name = 1)
 # print(gs_pop_get_stats(gs))
 `;
+}
+
+export interface PlotComparatorSpec {
+  dataset: FcsDataset;
+  label?: string;
+  mask?: Uint8Array | null;
+  color?: string;
 }
 
 export interface PlotExportOptions {
@@ -299,25 +326,52 @@ export interface PlotExportOptions {
   gates?: readonly GateNode[];
   mask?: Uint8Array | null;
   bins?: number;
+  /** Optional comparator dataset to overlay (with automatic legend in SVG and PDF) */
+  comparator?: PlotComparatorSpec;
+  /** Optional legend label for the primary sample (defaults to dataset.sampleName) */
+  primaryLabel?: string;
 }
 
 function findChannelIndex(dataset: FcsDataset, query: string): number {
+  if (!query || !query.trim()) {
+    throw new Error(`Channel query is empty for dataset "${dataset.sampleName}"`);
+  }
+  const trimmed = query.trim();
   const exact = dataset.channels.findIndex(
-    (c) => c.name === query || c.stain === query || c.label === query,
+    (c) =>
+      c.name === trimmed ||
+      (c.stain.length > 0 && c.stain === trimmed) ||
+      c.label === trimmed,
   );
   if (exact >= 0) return exact;
-  const lower = query.toLowerCase();
+  const lower = trimmed.toLowerCase();
+  const stripped = lower.replace(/^(?:fjcomp-|comp-|unmixed-)/i, '');
   const ci = dataset.channels.findIndex(
     (c) =>
       c.name.toLowerCase() === lower ||
-      c.stain.toLowerCase() === lower ||
-      c.name.toLowerCase().includes(lower) ||
-      c.stain.toLowerCase().includes(lower),
+      c.name.toLowerCase() === stripped ||
+      (c.stain.length > 0 && (c.stain.toLowerCase() === lower || c.stain.toLowerCase() === stripped)) ||
+      c.name.toLowerCase().includes(stripped) ||
+      (c.stain.length > 0 && c.stain.toLowerCase().includes(stripped)),
   );
   if (ci < 0) {
     throw new Error(`Channel "${query}" not found in dataset "${dataset.sampleName}"`);
   }
   return ci;
+}
+
+function formatAxisLabel(ch: { name: string; stain: string; label: string }): string {
+  if (ch.stain && ch.stain.toLowerCase() !== ch.name.toLowerCase()) {
+    return `${ch.stain} · ${ch.name}`;
+  }
+  return ch.name;
+}
+
+function hexToPdfRgb(hex: string, fallback = '0.976 0.451 0.086'): string {
+  const m = /^#?([0-9a-f]{6})$/i.exec(hex.trim());
+  if (!m) return fallback;
+  const n = Number.parseInt(m[1], 16);
+  return `${(((n >> 16) & 255) / 255).toFixed(3)} ${(((n >> 8) & 255) / 255).toFixed(3)} ${((n & 255) / 255).toFixed(3)}`;
 }
 
 function renderGateSvg(
@@ -402,6 +456,7 @@ export function exportPlotSvg(dataset: FcsDataset, options: PlotExportOptions): 
   const py = (ny: number) => padT + (1 - Math.max(0, Math.min(1, ny))) * ph;
 
   const elements: string[] = [];
+  let yLabelText: string | undefined;
 
   if (plotType === 'histogram' || !options.yChannel) {
     const h = bin1D(dataset.columns[xIdx], options.mask ?? null, {
@@ -419,9 +474,29 @@ export function exportPlotSvg(dataset: FcsDataset, options: PlotExportOptions): 
     elements.push(
       `<polygon points="${pts.join(' ')}" fill="#0ea5e9" fill-opacity="0.28" stroke="#0284c7" stroke-width="1.6"/>`,
     );
+
+    if (options.comparator) {
+      const compColor = options.comparator.color ?? '#f97316';
+      const compIdx = findChannelIndex(options.comparator.dataset, options.xChannel);
+      const compH = bin1D(options.comparator.dataset.columns[compIdx], options.comparator.mask ?? null, {
+        bins: options.bins ?? 128,
+        transform: xTx,
+      });
+      const compMax = Math.max(1e-6, compH.maxKde);
+      const compPts: string[] = [];
+      for (let i = 0; i < compH.bins; i++) {
+        const nx = (i + 0.5) / compH.bins;
+        const ny = compH.kde[i] / compMax;
+        compPts.push(`${px(nx).toFixed(1)},${py(ny).toFixed(1)}`);
+      }
+      elements.push(
+        `<polyline points="${compPts.join(' ')}" fill="none" stroke="${escapeXml(compColor)}" stroke-width="1.8" stroke-dasharray="5 3"/>`,
+      );
+    }
   } else {
     const yIdx = findChannelIndex(dataset, options.yChannel);
     const yCh = dataset.channels[yIdx];
+    yLabelText = formatAxisLabel(yCh);
     const yTx = options.yTransform ?? defaultTransformForChannel(yCh, dataset.modality);
     const bins = options.bins ?? 64;
     const binned = bin2D(dataset.columns[xIdx], dataset.columns[yIdx], options.mask ?? null, {
@@ -478,7 +553,28 @@ export function exportPlotSvg(dataset: FcsDataset, options: PlotExportOptions): 
       }
     }
     elements.push(
-      `<text x="16" y="${(padT + ph / 2).toFixed(1)}" fill="${fg}" font-size="12" font-weight="600" text-anchor="middle" transform="rotate(-90 16 ${(padT + ph / 2).toFixed(1)})">${escapeXml(yCh.label)}</text>`,
+      `<text x="16" y="${(padT + ph / 2).toFixed(1)}" fill="${fg}" font-size="12" font-weight="600" text-anchor="middle" transform="rotate(-90 16 ${(padT + ph / 2).toFixed(1)})">${escapeXml(yLabelText)}</text>`,
+    );
+  }
+
+  // Comparator legend box (top-right inside plot)
+  if (options.comparator) {
+    const compColor = options.comparator.color ?? '#f97316';
+    const primaryName = options.primaryLabel ?? dataset.sampleName;
+    const compName = options.comparator.label ?? options.comparator.dataset.sampleName;
+    const maxLen = Math.max(primaryName.length, compName.length);
+    const legW = Math.min(pw - 16, Math.max(120, maxLen * 6.2 + 34));
+    const legH = 38;
+    const legX = padL + pw - legW - 8;
+    const legY = padT + 8;
+    elements.push(
+      `<g class="comparator-legend">
+        <rect x="${legX.toFixed(1)}" y="${legY.toFixed(1)}" width="${legW.toFixed(1)}" height="${legH}" rx="4" fill="${bg}" fill-opacity="0.90" stroke="${muted}" stroke-width="1"/>
+        <line x1="${(legX + 8).toFixed(1)}" y1="${(legY + 13).toFixed(1)}" x2="${(legX + 24).toFixed(1)}" y2="${(legY + 13).toFixed(1)}" stroke="#0284c7" stroke-width="2"/>
+        <text x="${(legX + 29).toFixed(1)}" y="${(legY + 16.5).toFixed(1)}" fill="${fg}" font-size="10">${escapeXml(primaryName)}</text>
+        <line x1="${(legX + 8).toFixed(1)}" y1="${(legY + 28).toFixed(1)}" x2="${(legX + 24).toFixed(1)}" y2="${(legY + 28).toFixed(1)}" stroke="${escapeXml(compColor)}" stroke-width="2" stroke-dasharray="4 2"/>
+        <text x="${(legX + 29).toFixed(1)}" y="${(legY + 31.5).toFixed(1)}" fill="${fg}" font-size="10">${escapeXml(compName)}</text>
+      </g>`,
     );
   }
 
@@ -503,7 +599,8 @@ export function exportPlotSvg(dataset: FcsDataset, options: PlotExportOptions): 
     }
   }
 
-  const title = options.title ?? `${dataset.sampleName} — ${xCh.label}${options.yChannel ? ` vs ${options.yChannel}` : ''}`;
+  const xLabelText = formatAxisLabel(xCh);
+  const title = options.title ?? `${dataset.sampleName} — ${xLabelText}${yLabelText ? ` vs ${yLabelText}` : ''}`;
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" font-family="Inter, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif">
@@ -512,13 +609,13 @@ export function exportPlotSvg(dataset: FcsDataset, options: PlotExportOptions): 
   <rect x="${padL}" y="${padT}" width="${pw}" height="${ph}" fill="${panelBg}" stroke="${muted}" stroke-width="1"/>
   ${elements.join('\n  ')}
   <rect x="${padL}" y="${padT}" width="${pw}" height="${ph}" fill="none" stroke="${fg}" stroke-width="1.2"/>
-  <text x="${(padL + pw / 2).toFixed(1)}" y="${height - 12}" fill="${fg}" font-size="12" font-weight="600" text-anchor="middle">${escapeXml(xCh.label)}</text>
+  <text x="${(padL + pw / 2).toFixed(1)}" y="${height - 12}" fill="${fg}" font-size="12" font-weight="600" text-anchor="middle">${escapeXml(xLabelText)}</text>
 </svg>
 `;
 }
 
 function escapePdfText(s: string): string {
-  // Replace Unicode superscripts with ASCII for Type1 Helvetica compatibility
+  // Replace Unicode superscripts and common cytometry Greek/punctuation glyphs with ASCII for Type1 Helvetica
   const ascii = s
     .replaceAll('⁰', '^0')
     .replaceAll('¹', '^1')
@@ -530,6 +627,13 @@ function escapePdfText(s: string): string {
     .replaceAll('⁷', '^7')
     .replaceAll('⁻', '-')
     .replaceAll('—', '-')
+    .replaceAll('·', ' - ')
+    .replaceAll('α', 'a')
+    .replaceAll('β', 'b')
+    .replaceAll('γ', 'g')
+    .replaceAll('δ', 'd')
+    .replaceAll('µ', 'u')
+    .replaceAll('μ', 'u')
     .replace(/[^\x20-\x7E]/g, '');
   return ascii.replaceAll('\\', '\\\\').replaceAll('(', '\\(').replaceAll(')', '\\)');
 }
@@ -568,6 +672,7 @@ export function exportPlotPdf(dataset: FcsDataset, options: PlotExportOptions): 
   // Page background & plot panel
   cmds.push(`${bgRgb} rg 0 0 ${width} ${height} re f`);
   cmds.push(`${panelRgb} rg ${padL} ${padB} ${pw} ${ph} re f`);
+  let yLabelText: string | undefined;
 
   if (!options.yChannel || options.plotType === 'histogram') {
     const h = bin1D(dataset.columns[xIdx], options.mask ?? null, {
@@ -581,9 +686,26 @@ export function exportPlotPdf(dataset: FcsDataset, options: PlotExportOptions): 
       cmds.push(`${px((i + 0.5) / h.bins).toFixed(2)} ${py(h.kde[i] / maxV).toFixed(2)} l`);
     }
     cmds.push(`${px(1).toFixed(2)} ${py(0).toFixed(2)} l B`);
+
+    if (options.comparator) {
+      const compRgb = hexToPdfRgb(options.comparator.color ?? '#f97316');
+      const compIdx = findChannelIndex(options.comparator.dataset, options.xChannel);
+      const compH = bin1D(options.comparator.dataset.columns[compIdx], options.comparator.mask ?? null, {
+        bins: options.bins ?? 96,
+        transform: xTx,
+      });
+      const compMax = Math.max(1e-6, compH.maxKde);
+      cmds.push(`q ${compRgb} RG 1.6 w [4 2] 0 d`);
+      cmds.push(`${px(0.5 / compH.bins).toFixed(2)} ${py(compH.kde[0] / compMax).toFixed(2)} m`);
+      for (let i = 1; i < compH.bins; i++) {
+        cmds.push(`${px((i + 0.5) / compH.bins).toFixed(2)} ${py(compH.kde[i] / compMax).toFixed(2)} l`);
+      }
+      cmds.push('S Q');
+    }
   } else {
     const yIdx = findChannelIndex(dataset, options.yChannel);
     const yCh = dataset.channels[yIdx];
+    yLabelText = formatAxisLabel(yCh);
     const yTx = options.yTransform ?? defaultTransformForChannel(yCh, dataset.modality);
     const bins = options.bins ?? 64;
     const binned = bin2D(dataset.columns[xIdx], dataset.columns[yIdx], options.mask ?? null, {
@@ -615,8 +737,27 @@ export function exportPlotPdf(dataset: FcsDataset, options: PlotExportOptions): 
         cmds.push(`BT /F1 9 Tf ${(padL - 36).toFixed(2)} ${(yy - 3).toFixed(2)} Td (${escapePdfText(t.label)}) Tj ET`);
       }
     }
-    // Y axis title
-    cmds.push(`BT /F1 10 Tf 12 ${(padB + ph / 2).toFixed(2)} Td (${escapePdfText(yCh.name)}) Tj ET`);
+    // Y axis title (full stain + channel label, rotated 90 deg CCW to match SVG)
+    const pdfYLabel = escapePdfText(yLabelText);
+    const yTitleStart = padB + ph / 2 - Math.min(ph * 0.4, pdfYLabel.length * 2.6);
+    cmds.push(`BT /F1 10 Tf 0 1 -1 0 16 ${yTitleStart.toFixed(2)} Tm (${pdfYLabel}) Tj ET`);
+  }
+
+  // Comparator legend box (top-right inside plot)
+  if (options.comparator) {
+    const compRgb = hexToPdfRgb(options.comparator.color ?? '#f97316');
+    const primaryName = escapePdfText(options.primaryLabel ?? dataset.sampleName);
+    const compName = escapePdfText(options.comparator.label ?? options.comparator.dataset.sampleName);
+    const maxLen = Math.max(primaryName.length, compName.length);
+    const legW = Math.min(pw - 16, Math.max(120, maxLen * 5.6 + 34));
+    const legH = 34;
+    const legX = padL + pw - legW - 8;
+    const legY = padB + ph - legH - 8;
+    cmds.push(`q ${bgRgb} rg ${fgRgb} RG 0.6 w ${legX.toFixed(2)} ${legY.toFixed(2)} ${legW.toFixed(2)} ${legH} re B`);
+    cmds.push(`0.008 0.518 0.780 RG 1.8 w ${(legX + 8).toFixed(2)} ${(legY + 23).toFixed(2)} m ${(legX + 24).toFixed(2)} ${(legY + 23).toFixed(2)} l S`);
+    cmds.push(`${fgRgb} rg BT /F1 9 Tf ${(legX + 28).toFixed(2)} ${(legY + 20).toFixed(2)} Td (${primaryName}) Tj ET`);
+    cmds.push(`${compRgb} RG 1.8 w [4 2] 0 d ${(legX + 8).toFixed(2)} ${(legY + 10).toFixed(2)} m ${(legX + 24).toFixed(2)} ${(legY + 10).toFixed(2)} l S`);
+    cmds.push(`[] 0 d ${fgRgb} rg BT /F1 9 Tf ${(legX + 28).toFixed(2)} ${(legY + 7).toFixed(2)} Td (${compName}) Tj ET Q`);
   }
 
   // Gate overlays (polygon/rectangle)
@@ -650,9 +791,10 @@ export function exportPlotPdf(dataset: FcsDataset, options: PlotExportOptions): 
     }
   }
 
-  const title = options.title ?? `${dataset.sampleName} - ${xCh.label}${options.yChannel ? ` vs ${options.yChannel}` : ''}`;
+  const xLabelText = formatAxisLabel(xCh);
+  const title = options.title ?? `${dataset.sampleName} - ${xLabelText}${yLabelText ? ` vs ${yLabelText}` : ''}`;
   cmds.push(`BT /F1 11 Tf ${padL} ${(height - 22).toFixed(2)} Td (${escapePdfText(title)}) Tj ET`);
-  cmds.push(`BT /F1 10 Tf ${(padL + pw / 2 - 24).toFixed(2)} 14 Td (${escapePdfText(xCh.label)}) Tj ET`);
+  cmds.push(`BT /F1 10 Tf ${(padL + pw / 2 - 24).toFixed(2)} 14 Td (${escapePdfText(xLabelText)}) Tj ET`);
 
   const streamContent = cmds.join('\n') + '\n';
   const enc = new TextEncoder();

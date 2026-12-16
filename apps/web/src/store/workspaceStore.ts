@@ -2,6 +2,10 @@ import { createContext, useContext, useEffect, useRef, useState, useSyncExternal
 import * as c from '@flowcyto/cyto-core';
 import type { Fixture, Study, View, jobs } from '../workers/engine';
 import { getState, subscribe, update, query, openWindow, popout } from './windowManager';
+import { watchFiles, openedFile, type OpenedFile } from './desktop';
+import { linked, mergeGates, partition, replaceGate } from './gates';
+import { snapshot, studioKey, viewKey, type Layout } from './model';
+import { nudge } from '../components/plots/GateOverlay';
 import { run, useResult } from './compute';
 
 export const tabs = {
@@ -15,15 +19,29 @@ export type Tab = keyof typeof tabs;
 export type Drawing = 'select' | Exclude<c.GateNode['type'], 'boolean'>;
 export function viewFor(ds: c.FcsDataset, g?: c.GateNode): View {
   const a = ds.channels;
-  const axis = (q: string | undefined, i: number) => a[c.resolveChannelIndex(ds, q ?? '')] ?? a[i] ?? a[0];
-  const x = axis(g && 'xChannel' in g ? g.xChannel : undefined, 0),
-    y = axis(g && 'yChannel' in g ? g.yChannel : undefined, 1);
+  const axis = (q?: string) => (q ? a[c.resolveChannelIndex(ds, q)] : undefined);
+  const signals = a.filter((ch) => !/^time$|^event #$/i.test(ch.name));
+  const fsc = axis('FSC-A'),
+    ssc = axis('SSC-A');
+  const scatterPair = fsc && ssc && fsc.name !== ssc.name;
+  const x =
+    axis(g && 'xChannel' in g ? g.xChannel : undefined) ??
+    (scatterPair ? fsc : undefined) ??
+    signals[0] ??
+    a[0];
+  const y =
+    [
+      axis(g && 'yChannel' in g ? g.yChannel : undefined),
+      scatterPair ? ssc : undefined,
+      ...signals,
+      ...a,
+    ].find((ch) => ch && ch.name !== x.name) ?? x;
   return {
     x: x.name,
     y: y.name,
     tx: g?.xTransform ?? c.defaultTransformForChannel(x, ds.modality),
     ty: g?.yTransform ?? c.defaultTransformForChannel(y, ds.modality),
-    type: g?.type === 'range' ? 'histogram' : 'density',
+    type: g?.type === 'range' || x === y ? 'histogram' : 'density',
   };
 }
 export function initial(study: Study, index = 0) {
@@ -53,6 +71,12 @@ export function initial(study: Study, index = 0) {
     );
   return { index, gateId: g?.id ?? 'root', view: v };
 }
+function savedView(study: Study, index: number, id: string) {
+  const v = study.views?.[viewKey(index, id)];
+  const ds = study.samples[index].data;
+  return v && [v.x, v.y].every((name) => ds.channels.some((ch) => ch.name === name)) ? v : undefined;
+}
+type Trees = c.GateNode[][];
 type Proposal = ReturnType<typeof jobs.propose>;
 type Dialog = 'palette' | 'migration' | 'ai' | null;
 function windowFocus(study: Study) {
@@ -86,8 +110,9 @@ export function useWorkspace() {
   const { study, exclude, theme, disabledComp, lut, fmo } = shared;
   const light = theme === 'light';
   const setLight = (value: boolean) => update({ theme: value ? 'light' : 'dark' });
-  const setExclude = (exclude: boolean) => update({ exclude });
-  const setStudy = (study: Study) => update({ study });
+  const setExclude = (exclude: boolean) => update({ exclude, dirty: true });
+  const setStudy = (study: Study) => update({ study, dirty: true });
+  const setLayout = (layout: Layout) => setStudy({ ...study, layout });
   const [focus, setFocus] = useState(() => windowFocus(study));
   const { index, gateId, view } = focus;
   const sample = study.samples[index] ?? study.samples[0],
@@ -101,7 +126,7 @@ export function useWorkspace() {
     [connected, setConnected] = useState(false);
   const [highlight, setHighlight] = useState<number>(),
     [consoleOpen, setConsole] = useState(false);
-  const [history, setHistory] = useState<{ past: c.GateNode[][]; future: c.GateNode[][] }>({
+  const [history, setHistory] = useState<{ past: Trees[]; future: Trees[] }>({
     past: [],
     future: [],
   });
@@ -119,7 +144,7 @@ export function useWorkspace() {
         study.fixture === 'local' &&
         old.raw.sampleName !== sample.raw.sampleName)
     ) {
-      setFocus(initial(study));
+      if (popout || !study.samples[index]) setFocus(initial(study));
       setTool('select');
       setHighlight(undefined);
       setDialog(null);
@@ -139,16 +164,49 @@ export function useWorkspace() {
     ) {
       select(gateId);
     }
-    if (old?.gates !== gates && gates !== localGates.current) setHistory({ past: [], future: [] });
+    if (
+      study.samples !== previous.study.samples &&
+      study.samples.some((s, i) => s.gates !== previous.study.samples[i]?.gates)
+    ) {
+      if (gates !== localGates.current) setHistory({ past: [], future: [] });
+      localGates.current = undefined;
+    }
   }
   const root = exclude ? qc.mask : undefined;
   const gate = gates.find((g) => g.id === gateId);
+  // Reuse masks when the same immutable node and all its dependencies are unchanged.
+  // Checking the DAG avoids rescanning millions of mask entries in every plot.
+  const evaluated = useRef<{
+    data: c.FcsDataset;
+    root?: Uint8Array;
+    nodes: Map<string, c.GateNode>;
+    ev: c.GateEvaluationResult;
+  }>(undefined);
   const result = useResult(
-    async () => ({ data, ev: await run('evaluate', data, gates, root) }),
+    async () => {
+      const ev = await run('evaluate', data, gates, root);
+      const previous = evaluated.current;
+      const nodes = new Map(gates.map((g) => [g.id, g]));
+      if (previous?.data === data && previous.root === root) {
+        const same = new Set<string>();
+        for (const id of ev.order) {
+          const node = nodes.get(id)!;
+          if (
+            previous.nodes.get(id) !== node ||
+            (node.parentId && !same.has(node.parentId)) ||
+            (node.type === 'boolean' && !node.refs.every((ref) => same.has(ref)))
+          )
+            continue;
+          same.add(id);
+          ev.masks.set(id, previous.ev.masks.get(id)!);
+        }
+      }
+      return (evaluated.current = { data, root, nodes, ev });
+    },
     [data, gates, root],
     true,
   );
-  const ev = result.value?.data === data ? result.value.ev : undefined;
+  const ev = result.value?.data === data && result.value.root === root ? result.value.ev : undefined;
   const mask = (id?: string | null) => (id && id !== 'root' ? ev?.masks.get(id) : root);
   const count = (id?: string | null) => ev?.counts.get(id || 'root') ?? 0;
   useEffect(() => {
@@ -163,22 +221,67 @@ export function useWorkspace() {
   }, [notice]);
   const setView = (v: View) => {
     setFocus((f) => ({ ...f, view: v }));
-    update({ axes: { index, gateId, view: v } });
+    update({
+      dirty: true,
+      study: { ...study, views: { ...study.views, [viewKey(index, gateId)]: v } },
+      axes: { index, gateId, view: v },
+    });
     setTool('select');
   };
   function select(id: string, list = gates, custom?: View) {
     const node = list.find((g) => g.id === id);
-    setFocus({ index, gateId: node?.id ?? 'root', view: custom ?? viewFor(data, node) });
+    setFocus({
+      index,
+      gateId: node?.id ?? 'root',
+      view: custom ?? savedView(study, index, node?.id ?? 'root') ?? viewFor(data, node),
+    });
     setTool('select');
   }
   function change(next: Study, i = 0) {
     notify('');
-    if (study !== next) update({ study: next, disabledComp: undefined, axes: undefined, fmo: false });
-    setFocus(initial(next, i));
+    const switching = next === study;
+    const restored = next.restored;
+    if (!switching) {
+      update({
+        study: next,
+        disabledComp: restored?.disabledComp,
+        axes: undefined,
+        fmo: false,
+        dirty: false,
+        exclude: restored?.exclude ?? false,
+      });
+      setHistory({ past: [], future: [] });
+    }
+    const id = switching ? gateId : restored?.gateId;
+    const target = next.samples[i];
+    const node = target.gates.find((g) => g.id === id);
+    const fallback = initial(next, i);
+    const selected = node?.id ?? (id ? 'root' : fallback.gateId);
+    const pinned =
+      switching &&
+      selected === gateId &&
+      [view.x, view.y].every((n) => target.data.channels.some((c) => c.name === n));
+    setFocus({
+      index: i,
+      gateId: selected,
+      view: savedView(next, i, selected) ?? (pinned ? view : id ? viewFor(target.data, node) : fallback.view),
+    });
     setTool('select');
     setHighlight(undefined);
-    setHistory({ past: [], future: [] });
   }
+  const workspace = () => snapshot(study, index, exclude, gateId, view, disabledComp);
+  const markSaved = () => {
+    if (getState() === shared) update({ dirty: false });
+  };
+  useEffect(() => {
+    if (!shared.dirty || popout) return;
+    const warn = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = true;
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [shared.dirty]);
   async function task(fn: () => Promise<void>) {
     setBusy(true);
     try {
@@ -192,54 +295,72 @@ export function useWorkspace() {
   const load = (name: Fixture) =>
     task(async () => {
       change(await run('fixture', name));
-      setExclude(false);
     });
-  function write(list: c.GateNode[]) {
-    localGates.current = list;
-    setStudy({ ...study, samples: study.samples.map((s, i) => (i === index ? { ...s, gates: list } : s)) });
+  const trees = () => study.samples.map((s) => s.gates);
+  function write(lists: Trees, drag = false, base = study) {
+    localGates.current = lists[index];
+    const samples = base.samples.map((s, i) => (s.gates === lists[i] ? s : { ...s, gates: lists[i] }));
+    update({ study: { ...base, samples }, dirty: true }, drag);
   }
-  function commit(list: c.GateNode[], before = gates) {
+  function remember(before: Trees) {
     setHistory((h) => ({ past: [...h.past.slice(-39), before], future: [] }));
-    write(list);
+  }
+  function commit(list: c.GateNode[], before = gates, base = study) {
+    const prior = trees();
+    prior[index] = before;
+    remember(prior);
+    const next = trees();
+    next[index] = list;
+    write(next, false, base);
   }
   function travel(redo = false) {
     const { past, future } = history;
-    const list = redo ? future[0] : past.at(-1);
-    if (!list) return;
+    const lists = redo ? future[0] : past.at(-1);
+    if (!lists) return;
     setHistory(
       redo
-        ? { past: [...past, gates], future: future.slice(1) }
-        : { past: past.slice(0, -1), future: [gates, ...future] },
+        ? { past: [...past, trees()], future: future.slice(1) }
+        : { past: past.slice(0, -1), future: [trees(), ...future] },
     );
-    write(list);
-    select(gateId, list);
+    write(lists);
+    select(gateId, lists[index]);
   }
   function edit(next: c.GateNode, finish: boolean, before: c.GateNode[]) {
-    const list = before.map((g) => {
-      if (g.id === next.id) return next;
-      if (
-        next.type === 'quadrant' &&
-        g.type === 'quadrant' &&
-        g.parentId === next.parentId &&
-        g.xChannel === next.xChannel &&
-        g.yChannel === next.yChannel &&
-        g.id.startsWith('ai_cd4_') &&
-        next.id.startsWith('ai_cd4_')
-      )
-        return { ...g, cx: next.cx, cy: next.cy };
-      return g;
-    });
+    const list = replaceGate(before, next);
     if (finish) commit(list, before);
-    else write(list);
+    else {
+      const all = trees();
+      all[index] = list;
+      write(all, true);
+    }
   }
   function add(g: c.GateNode) {
-    const list = [...gates, g];
+    const existing = gates.find((a) => linked(a, g));
+    if (existing && g.type === 'quadrant' && existing.type === 'quadrant') {
+      const list = replaceGate(gates, {
+        ...existing,
+        cx: g.cx,
+        cy: g.cy,
+        xTransform: g.xTransform,
+        yTransform: g.yTransform,
+        coordinateSpace: g.coordinateSpace,
+      });
+      for (const q of partition(g)) {
+        if (!list.some((a) => linked(a, q) && a.type === 'quadrant' && a.region === q.region)) list.push(q);
+      }
+      commit(list);
+      select(existing.id, list);
+      return;
+    }
+    const added = g.type === 'quadrant' ? partition(g) : [g];
+    const list = [...gates, ...added];
     commit(list);
-    select(g.id, list);
+    select(added[1]?.id ?? g.id, list);
   }
   function remove() {
     if (!gate) return;
-    const removed = new Set([gate.id]);
+    const removed = new Set(gates.filter((g) => g.id === gate.id || linked(g, gate)).map((g) => g.id));
+    const family = removed.size;
     // Remove descendants and dependent Boolean gates even in unordered imports.
     let size;
     do {
@@ -251,7 +372,17 @@ export function useWorkspace() {
         )
           removed.add(g.id);
     } while (removed.size !== size);
-    if (size > 1 && !confirm('Delete ' + gate.name + ' and ' + (size - 1) + ' dependent gates?')) return;
+    if (
+      size > family &&
+      !confirm(
+        'Delete ' +
+          (family > 1 ? 'linked quadrants' : gate.name) +
+          ' and ' +
+          (size - family) +
+          ' dependent gates?',
+      )
+    )
+      return;
     const list = gates.filter((g) => !removed.has(g.id));
     commit(list);
     select(gate.parentId ?? 'root', list);
@@ -260,14 +391,17 @@ export function useWorkspace() {
     task(async () => {
       if (!study.comp && !disabledComp) return;
       const next = await run('correct', study, study.comp ? 'raw' : disabledComp!);
-      update({ study: next, disabledComp: study.comp });
+      update({ study: next, disabledComp: study.comp, dirty: true });
     });
   function openPlot(id = gateId, plot?: View, sampleIndex = index) {
     const sample = study.samples[sampleIndex];
     const node = sample.gates.find((g) => g.id === id);
-    void openWindow('plot', sampleIndex, id, plot ?? viewFor(sample.data, node)).catch((e) =>
-      notify(String(e)),
-    );
+    void openWindow(
+      'plot',
+      sampleIndex,
+      id,
+      plot ?? savedView(study, sampleIndex, id) ?? viewFor(sample.data, node),
+    ).catch((e) => notify(String(e)));
   }
   function openStrategy() {
     void openWindow('strategy', index).catch((e) => notify(String(e)));
@@ -286,13 +420,14 @@ export function useWorkspace() {
     });
   const batch = () =>
     task(async () => {
-      const samples = await run('batch', study, index);
-      setStudy({ ...study, samples });
+      const lists = await run('batch', study, index);
+      remember(trees());
+      write(lists);
       notify(
         'Applied ' +
           gates.length +
           ' gates to ' +
-          samples.filter((s) => s.role === 'sample').length +
+          study.samples.filter((s) => s.role === 'sample').length +
           ' samples',
       );
     });
@@ -305,74 +440,127 @@ export function useWorkspace() {
       select(list[0].id, list);
       setTab('canvas');
     });
+  async function importFiles(input: Parameters<typeof jobs.migrate>[0], source?: c.MigrationSourceType) {
+    const res = await run('migrate', input, study, index, source);
+    change(res.study, res.current);
+    setDialog(null);
+    setTab('canvas');
+    notify(res.warnings.join(' · ') || 'Import complete');
+  }
   const upload = (files: FileList, source?: c.MigrationSourceType) =>
     task(async () => {
-      const input = await Promise.all(
-        Array.from(files, async (f) => ({ name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) })),
+      await importFiles(
+        await Promise.all(
+          Array.from(files, async (f) => ({ name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) })),
+        ),
+        source,
       );
-      const res = await run('migrate', input, study, index, source);
-      change(res.study, res.current);
-      setDialog(null);
-      setTab('canvas');
-      notify(res.warnings.join(' · ') || 'Import complete');
     });
-  function remote(type: string, p: Record<string, unknown>) {
-    if (type === 'plot:focus') {
-      const x = data.channels[c.resolveChannelIndex(data, String(p.xChannel))],
-        y = data.channels[c.resolveChannelIndex(data, String(p.yChannel))];
-      if (!x) throw Error('Bridge requested an unavailable channel');
-      setFocus({
-        index,
-        gateId: 'root',
-        view: {
-          x: x.name,
-          y: y?.name ?? view.y,
-          tx: c.defaultTransformForChannel(x, data.modality),
-          ty: y ? c.defaultTransformForChannel(y, data.modality) : view.ty,
-          type: y ? 'density' : 'histogram',
-        },
-      });
-      setTab('canvas');
-    } else if (type === 'workspace:update' || type === 'gate:propose') {
-      const workspace = (p.workspace ?? p) as Record<string, unknown>;
-      const input = workspace.gates ?? p.proposals ?? (p.gate ? [p.gate] : undefined);
-      if (!Array.isArray(input)) {
-        notify('Bridge · ' + String(p.tool ?? 'Workspace') + ' updated remotely (summary only)');
+  const openFiles = useRef((_: OpenedFile[]) => {});
+  openFiles.current = (entries) =>
+    void task(async () => importFiles(await Promise.all(entries.map(openedFile))));
+  useEffect(() => {
+    if (!popout && window.__TAURI__) return watchFiles((files) => openFiles.current(files), notify);
+    return undefined;
+  }, []);
+
+  async function remote(type: string, p: Record<string, unknown>) {
+    if (!['sample:load', 'plot:focus', 'gate:propose', 'workspace:update', 'qc:highlight'].includes(type))
+      return;
+    const path = String(p.samplePath ?? '');
+    const name = String(p.sampleName ?? path.split(/[\\/]/).at(-1) ?? '');
+    const target = name
+      ? study.samples.findIndex((a) => [a.raw.sampleName, a.data.sampleName, a.name].includes(name))
+      : index;
+    if (target < 0) {
+      if (type === 'sample:load' && path && window.__TAURI__) {
+        if (shared.dirty) throw Error('Save changes before loading ' + name);
+        await importFiles([await openedFile({ path, name: path.split(/[\\/]/).at(-1)! })]);
         return;
       }
-      const list = input.map((x) => c.GateNodeSchema.parse(x.gate ?? x));
-      const merged = [...gates.filter((g) => !list.some((n) => n.id === g.id)), ...list];
-      void task(async () => {
-        await run('validate', data, merged);
-        if (type === 'gate:propose') {
-          setProposal({
-            proposals: list.map((gate, i) => ({
-              gate,
-              confidence: Number(input[i].confidence ?? gate.metadata?.confidence),
-              rationale: String(input[i].rationale ?? ''),
-              estimatedCount: Number(input[i].estimatedCount),
-              estimatedPctParent: Number(input[i].estimatedPctParent),
-            })),
-            check: undefined,
-          });
-          setDialog('ai');
-        } else {
-          commit(merged);
-          select(list[0]?.id, merged);
-        }
-      });
-    } else if (type === 'qc:highlight') {
+      throw Error('Open ' + (path || name) + ' in Studio to receive bridge updates.');
+    }
+    const sample = study.samples[target],
+      { data, gates } = sample;
+    if (target !== index || type === 'sample:load') change(study, target);
+    if (type === 'sample:load') {
+      setTab('canvas');
+      return;
+    }
+    if (type === 'plot:focus') {
+      const x = data.channels[c.resolveChannelIndex(data, String(p.xChannel ?? p.channel ?? ''))];
+      const y = data.channels[c.resolveChannelIndex(data, String(p.yChannel ?? ''))];
+      if (!x || (p.yChannel && !y)) throw Error('Bridge requested an unavailable channel');
+      const v = viewFor(data, {
+        type: 'rectangle',
+        xChannel: x.name,
+        yChannel: y?.name,
+      } as c.RectangleGateNode);
+      setFocus({ index: target, gateId: 'root', view: { ...v, type: y ? 'density' : 'histogram' } });
+      setTool('select');
+      setTab('canvas');
+      return;
+    }
+    if (type === 'qc:highlight') {
       const report = Array.isArray(p.results)
         ? (p.results.find((v) => v.sampleName === data.sampleName) ?? p.results[0])
-        : p;
-      setHighlight(
-        Number(
-          report?.anomalousIntervals?.[0]?.startBin ??
-            report?.startBin ??
-            qc.anomalousIntervals[0]?.startBin ??
-            0,
-        ),
-      );
+        : (p.qc ?? p);
+      const bin = report?.anomalousIntervals?.[0]?.startBin ?? report?.startBin;
+      setHighlight(bin == null ? undefined : Number(bin));
+      setTab('canvas');
+      return;
+    }
+    const ws = p.workspace as Partial<c.FlowCytoWorkspace> | undefined;
+    if (
+      type === 'workspace:update' &&
+      ws?.schemaVersion &&
+      (p.tool === 'load_workspace' || ws.provenance?.some((e) => e.tool === studioKey))
+    ) {
+      await importFiles([
+        { name: 'workspace.flowcyto.json', bytes: new TextEncoder().encode(JSON.stringify(ws)) },
+      ]);
+      return;
+    }
+    const input =
+      type === 'gate:propose'
+        ? (p.proposals ?? p.gates ?? ws?.gates)
+        : (p.gates ?? ws?.gates ?? (p.gate ? [p.gate] : []));
+    if (!Array.isArray(input)) throw Error('Invalid bridge gates');
+    const list = input.map((x) => c.GateNodeSchema.parse(x.gate ?? x));
+    const merged = mergeGates(gates, list);
+    let base = study;
+    if (type === 'workspace:update') {
+      const correction =
+        p.unmixingModel ??
+        p.compensationMatrix ??
+        ws?.unmixingModels?.at(-1) ??
+        ws?.compensationMatrices?.at(-1);
+      if (correction)
+        base = await run('correct', study, correction as c.CompensationMatrix | c.SpectralUnmixingModel);
+      if (ws?.schemaVersion) base = { ...base, workspace: c.parseWorkspaceJson(ws) };
+    }
+    const ds = base.samples[target].data;
+    await run('validate', ds, merged);
+    if (getState().study !== study) throw Error('Workspace changed during bridge update. Retry.');
+    if (type === 'gate:propose') {
+      setProposal({
+        proposals: list.map((gate, i) => ({
+          gate,
+          confidence: Number(input[i].confidence ?? gate.metadata?.confidence),
+          rationale: String(input[i].rationale ?? gate.metadata?.rationale ?? ''),
+          estimatedCount: Number(input[i].estimatedCount),
+          estimatedPctParent: Number(input[i].estimatedPctParent),
+        })),
+        check: undefined,
+      });
+      setDialog('ai');
+    } else {
+      const lists = trees();
+      lists[target] = merged;
+      remember(trees());
+      write(lists, false, base);
+      const node = list[0] ?? merged.find((g) => g.id === gateId);
+      setFocus({ index: target, gateId: node?.id ?? 'root', view: viewFor(ds, node) });
       setTab('canvas');
     }
   }
@@ -383,6 +571,7 @@ export function useWorkspace() {
     let ws: WebSocket | undefined,
       t: number,
       disposed = false;
+    let incoming = Promise.resolve();
     function connect() {
       try {
         ws = new WebSocket('ws://127.0.0.1:47831');
@@ -390,7 +579,14 @@ export function useWorkspace() {
         ws.onmessage = (e) => {
           try {
             const m = JSON.parse(e.data);
-            handler.current(m.type, m.payload ?? m);
+            incoming = incoming
+              .then(async () => {
+                if (disposed) return;
+                await handler.current(m.type, m.payload ?? m);
+                // Let React commit sample changes before dispatching a dependent message.
+                await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+              })
+              .catch((error) => notify(String(error)));
           } catch (e) {
             notify(String(e));
           }
@@ -423,7 +619,25 @@ export function useWorkspace() {
         setTool('select');
         setConsole(false);
       }
-      if (e.target instanceof HTMLInputElement) return;
+      if (
+        dialog ||
+        busy ||
+        e.defaultPrevented ||
+        (e.target instanceof HTMLElement &&
+          (e.target.isContentEditable || e.target.closest('input,textarea,select')))
+      )
+        return;
+      if (tab === 'canvas' && gate && tool === 'select') {
+        if (e.key === 'Delete' || e.key === 'Backspace') {
+          e.preventDefault();
+          remove();
+          return;
+        }
+        if (gate.type !== 'boolean' && e.key.startsWith('Arrow') && !e.metaKey && !e.ctrlKey) {
+          e.preventDefault();
+          edit(nudge(gate, viewFor(data, gate), view, e.key, e.shiftKey ? 0.02 : 0.002), true, gates);
+        }
+      }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         travel(e.shiftKey);
@@ -434,6 +648,10 @@ export function useWorkspace() {
   });
   return {
     study,
+    workspace,
+    markSaved,
+    setLayout,
+    dirty: shared.dirty,
     lut,
     fmo,
     setLut: (lut: c.ColormapName) => update({ lut }),
@@ -485,6 +703,7 @@ export function useWorkspace() {
     batch,
     useTemplate,
     upload,
+    importFiles,
     connected,
     highlight,
     setHighlight,

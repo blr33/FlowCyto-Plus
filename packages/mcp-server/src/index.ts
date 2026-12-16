@@ -3,7 +3,11 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { startHttpMcpServer, startStdioMcpServer } from './server.js';
-import { CanvasWsBridge } from './ws-bridge.js';
+import {
+  createWsBridgeOrRelay,
+  resolveWsBridgeEndpoint,
+  type WsBridgeBroadcaster,
+} from './ws-bridge.js';
 
 export * from './security.js';
 export * from './ws-bridge.js';
@@ -25,19 +29,40 @@ export async function runMcpCli(argv: string[]): Promise<void> {
   };
 
   const port = Number.parseInt(getArg('--port') ?? '47832', 10);
-  const wsPort = Number.parseInt(getArg('--ws-port') ?? '47831', 10);
+  const wsPortFlag = getArg('--ws-port');
+  const wsEndpoint = resolveWsBridgeEndpoint({
+    port: wsPortFlag !== undefined ? Number.parseInt(wsPortFlag, 10) : undefined,
+    wsUrl: getArg('--ws-url'),
+  });
   const workspaceRoot = getArg('--workspace-root') ?? process.cwd();
   const token = getArg('--token') ?? process.env.FLOWCYTO_MCP_TOKEN;
   const noWs = argv.includes('--no-ws');
+  const noFixtures =
+    argv.includes('--no-fixtures') ||
+    process.env.FLOWCYTO_NO_FIXTURES === '1' ||
+    process.env.FLOWCYTO_NO_FIXTURES === 'true';
 
-  let wsBridge: CanvasWsBridge | undefined;
+  let wsBridge: WsBridgeBroadcaster | undefined;
   if (!noWs) {
-    wsBridge = new CanvasWsBridge({ port: wsPort });
     try {
-      await wsBridge.start();
-      process.stderr.write(`[flowcyto-mcp] Canvas WS bridge listening on ws://127.0.0.1:${wsBridge.port}\n`);
-    } catch {
-      // Another instance (e.g., Tauri desktop app) may already host :47831
+      const resolved = await createWsBridgeOrRelay({
+        host: wsEndpoint.host,
+        port: wsEndpoint.port,
+      });
+      wsBridge = resolved.bridge;
+      if (resolved.mode === 'server') {
+        process.stderr.write(
+          `[flowcyto-mcp] Canvas WS bridge listening on ws://${resolved.host}:${resolved.port}\n`,
+        );
+      } else {
+        process.stderr.write(
+          `[flowcyto-mcp] Canvas WS bridge already hosted on ws://${resolved.host}:${resolved.port}; relaying live updates in client mode\n`,
+        );
+      }
+    } catch (err) {
+      process.stderr.write(
+        `[flowcyto-mcp] WS bridge unavailable: ${err instanceof Error ? err.message : String(err)}\n`,
+      );
       wsBridge = undefined;
     }
   }
@@ -48,12 +73,17 @@ export async function runMcpCli(argv: string[]): Promise<void> {
       workspaceRoot,
       token,
       wsBridge,
+      preloadStarterFixture: !noFixtures,
     });
     process.stderr.write(
       `[flowcyto-mcp] Streamable HTTP MCP listening on http://${srv.host}:${srv.port}/mcp\n`,
     );
   } else {
-    startStdioMcpServer({ workspaceRoot, wsBridge });
+    startStdioMcpServer({
+      workspaceRoot,
+      wsBridge,
+      preloadStarterFixture: !noFixtures,
+    });
   }
 }
 

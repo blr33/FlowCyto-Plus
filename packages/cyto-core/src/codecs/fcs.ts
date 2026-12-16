@@ -8,7 +8,7 @@ import type {
   SpilloverMatrixData,
 } from '../types.js';
 
-const textDecoder = new TextDecoder('latin1');
+const textDecoder = new TextDecoder('utf-8');
 const textEncoder = new TextEncoder();
 
 function decodeAscii(bytes: Uint8Array, start: number, end: number): string {
@@ -139,12 +139,13 @@ export function detectModality(
   const cyt = (getKeywordCI(keywords, '$CYT') ?? '').toLowerCase();
   const names = channels.map((c) => `${c.name} ${c.stain}`.toLowerCase());
 
-  // CyTOF detection: Helios / CyTOF / Fluidigm / metal isotope channels (e.g., Ir191Di, Y89Di, Nd142Di)
+  // CyTOF detection: Helios / CyTOF / Fluidigm / CyTOF XT / metal isotope channels (e.g., Ir191Di, Y89Di, Nd142Di)
   const isotopeMatches = channels.filter((c) => /^[A-Z][a-z]?\d{2,3}D?i$/i.test(c.name)).length;
   if (
     cyt.includes('cytof') ||
     cyt.includes('helios') ||
-    cyt.includes('xt') ||
+    cyt.includes('fluidigm') ||
+    /\bcytof\s*xt\b/i.test(cyt) ||
     isotopeMatches >= 3 ||
     channels.some((c) => /event_length/i.test(c.name))
   ) {
@@ -163,10 +164,12 @@ export function detectModality(
     return 'spectral';
   }
 
-  // Multiplex bead detection
+  // Multiplex bead detection (require explicit multiplex assay terms so compensation beads stay conventional)
+  const multiplexPattern = /legendplex|cytometric bead|bead-apc|reporter-pe|(?:^|[^a-z0-9])cba(?:$|[^a-z0-9])/i;
+  const fil = getKeywordCI(keywords, '$FIL') ?? '';
   if (
-    names.some((n) => n.includes('bead-apc') || n.includes('reporter-pe') || n.includes('legendplex')) ||
-    (getKeywordCI(keywords, '$FIL') ?? '').toLowerCase().includes('bead')
+    names.some((n) => multiplexPattern.test(n)) ||
+    multiplexPattern.test(fil)
   ) {
     return 'bead';
   }
@@ -253,8 +256,25 @@ function parseSingleFcsDataset(
 
   const kwBeginData = Number.parseInt(getKeywordCI(keywords, '$BEGINDATA') ?? '0', 10);
   const kwEndData = Number.parseInt(getKeywordCI(keywords, '$ENDDATA') ?? '0', 10);
-  const beginData = headerBeginData > 0 ? headerBeginData : kwBeginData;
-  const endData = headerEndData > 0 ? headerEndData : kwEndData;
+  // FCS 3.1 §3.2.15: for files > 99,999,999 bytes (or header sentinel 0 / 99999999), prefer $BEGINDATA/$ENDDATA keywords
+  const preferKwDataOffsets =
+    headerBeginData === 0 ||
+    headerEndData === 0 ||
+    headerBeginData === 99_999_999 ||
+    headerEndData === 99_999_999 ||
+    (kwEndData > 0 && kwEndData > headerEndData);
+  const beginData =
+    preferKwDataOffsets && kwBeginData > 0
+      ? kwBeginData
+      : headerBeginData > 0
+        ? headerBeginData
+        : kwBeginData;
+  const endData =
+    preferKwDataOffsets && kwEndData > 0
+      ? kwEndData
+      : headerEndData > 0
+        ? headerEndData
+        : kwEndData;
 
   const rawDataType = (getKeywordCI(keywords, '$DATATYPE') ?? 'F').trim().toUpperCase();
   if (rawDataType !== 'F' && rawDataType !== 'D' && rawDataType !== 'I' && rawDataType !== 'A') {
@@ -327,11 +347,15 @@ function parseSingleFcsDataset(
           `Truncated FCS DATA segment (type F): expected ${requiredBytes} bytes for ${tot} events x ${par} channels, got ${availBytes}`,
         );
       }
+      const invGains = channels.map((ch) =>
+        ch.amplification[0] === 0 && ch.gain > 0 && ch.gain !== 1 ? 1 / ch.gain : 1,
+      );
       const view = new DataView(bytes.buffer, bytes.byteOffset + absBeginData, availBytes);
       let off = 0;
       for (let e = 0; e < tot; e++) {
         for (let c = 0; c < par; c++) {
-          columns[c][e] = view.getFloat32(off, isLittleEndian);
+          const rawVal = view.getFloat32(off, isLittleEndian);
+          columns[c][e] = invGains[c] === 1 ? rawVal : rawVal * invGains[c];
           off += 4;
         }
       }
@@ -342,11 +366,15 @@ function parseSingleFcsDataset(
           `Truncated FCS DATA segment (type D): expected ${requiredBytes} bytes for ${tot} events x ${par} channels, got ${availBytes}`,
         );
       }
+      const invGains = channels.map((ch) =>
+        ch.amplification[0] === 0 && ch.gain > 0 && ch.gain !== 1 ? 1 / ch.gain : 1,
+      );
       const view = new DataView(bytes.buffer, bytes.byteOffset + absBeginData, availBytes);
       let off = 0;
       for (let e = 0; e < tot; e++) {
         for (let c = 0; c < par; c++) {
-          columns[c][e] = view.getFloat64(off, isLittleEndian);
+          const rawVal = view.getFloat64(off, isLittleEndian);
+          columns[c][e] = invGains[c] === 1 ? rawVal : rawVal * invGains[c];
           off += 8;
         }
       }
@@ -367,6 +395,9 @@ function parseSingleFcsDataset(
         }
         return 0xffffffff;
       });
+      const invGains = channels.map((ch) =>
+        ch.amplification[0] === 0 && ch.gain > 0 && ch.gain !== 1 ? 1 / ch.gain : 1,
+      );
       let off = 0;
       for (let e = 0; e < tot; e++) {
         for (let c = 0; c < par; c++) {
@@ -406,7 +437,7 @@ function parseSingleFcsDataset(
             const f2Eff = f2 > 0 ? f2 : 1;
             columns[c][e] = f2Eff * Math.pow(10, (f1 * rawVal) / channels[c].range);
           } else {
-            columns[c][e] = rawVal;
+            columns[c][e] = invGains[c] === 1 ? rawVal : rawVal * invGains[c];
           }
         }
       }
@@ -507,13 +538,42 @@ export interface WriteFcsOptions {
   nextDataOffset?: number;
 }
 
+export function formatFcsHeader(
+  version: FcsVersion,
+  textStart: number,
+  textEnd: number,
+  beginData: number,
+  endData: number,
+  beginAnalysis = 0,
+  endAnalysis = 0,
+): string {
+  const pad8 = (n: number): string => String(n > 99_999_999 ? 0 : n).padStart(8, ' ');
+  // Per FCS 3.1 §3.2.15, when DATA offsets exceed 99,999,999 bytes, BOTH header beginData and endData MUST be 0
+  const dataExceedsHeader = beginData > 99_999_999 || endData > 99_999_999;
+  const hdrBeginData = dataExceedsHeader ? 0 : beginData;
+  const hdrEndData = dataExceedsHeader ? 0 : endData;
+  const analysisExceedsHeader = beginAnalysis > 99_999_999 || endAnalysis > 99_999_999;
+  const hdrBeginAnalysis = analysisExceedsHeader ? 0 : beginAnalysis;
+  const hdrEndAnalysis = analysisExceedsHeader ? 0 : endAnalysis;
+  return (
+    version +
+    '    ' +
+    pad8(textStart) +
+    pad8(textEnd) +
+    pad8(hdrBeginData) +
+    pad8(hdrEndData) +
+    pad8(hdrBeginAnalysis) +
+    pad8(hdrEndAnalysis)
+  );
+}
+
 function serializeSingleFcs(dataset: FcsDataset, options: WriteFcsOptions = {}): Uint8Array {
   const version: FcsVersion = options.version ?? dataset.version ?? 'FCS3.1';
   const dataType: FcsDataType = options.dataType ?? dataset.dataType ?? 'F';
   const byteOrder: FcsByteOrder = options.byteOrder ?? dataset.byteOrder ?? 'LE';
   const delimiter = options.delimiter ?? dataset.delimiter ?? '/';
-  if (delimiter.length !== 1) {
-    throw new Error(`FCS delimiter must be a single ASCII character, got "${delimiter}"`);
+  if (delimiter.length !== 1 || delimiter.charCodeAt(0) === 0 || delimiter.charCodeAt(0) > 127) {
+    throw new Error(`FCS delimiter must be a single ASCII character (1..127), got "${delimiter}"`);
   }
 
   const par = dataset.channels.length;
@@ -616,19 +676,36 @@ function serializeSingleFcs(dataset: FcsDataset, options: WriteFcsOptions = {}):
     const stride = paramBytesPerVal.reduce((a, b) => a + b, 0);
     dataBytes = new Uint8Array(tot * stride);
     const view = new DataView(dataBytes.buffer, dataBytes.byteOffset, dataBytes.byteLength);
+    const writeGains = dataset.channels.map((ch) =>
+      ch.amplification[0] === 0 && ch.gain > 0 && ch.gain !== 1 ? ch.gain : 1,
+    );
     let off = 0;
     for (let e = 0; e < tot; e++) {
       for (let c = 0; c < par; c++) {
         const val = dataset.columns[c][e];
+        const ch = dataset.channels[c];
         if (dataType === 'F') {
-          view.setFloat32(off, val, isLittleEndian);
+          const outVal = writeGains[c] === 1 ? val : val * writeGains[c];
+          view.setFloat32(off, outVal, isLittleEndian);
           off += 4;
         } else if (dataType === 'D') {
-          view.setFloat64(off, val, isLittleEndian);
+          const outVal = writeGains[c] === 1 ? val : val * writeGains[c];
+          view.setFloat64(off, outVal, isLittleEndian);
           off += 8;
         } else {
           const b = paramBytesPerVal[c];
-          const uval = Math.max(0, Math.round(val));
+          const [f1, f2] = ch.amplification;
+          let rawCode: number;
+          if (f1 > 0) {
+            // Invert ISAC FCS $PnE log-decade scaling back to integer ADC code
+            const f2Eff = f2 > 0 ? f2 : 1;
+            const clamped = Math.max(f2Eff, val);
+            rawCode = (Math.log10(clamped / f2Eff) * ch.range) / f1;
+          } else {
+            rawCode = writeGains[c] === 1 ? val : val * writeGains[c];
+          }
+          const maxCode = f1 > 0 && ch.range > 0 ? ch.range - 1 : 0xffffffff;
+          const uval = Math.max(0, Math.min(maxCode, Math.round(rawCode)));
           if (b === 1) {
             view.setUint8(off, Math.min(255, uval));
           } else if (b === 2) {
@@ -657,11 +734,8 @@ function serializeSingleFcs(dataset: FcsDataset, options: WriteFcsOptions = {}):
     for (const [k, v] of Object.entries(kw)) {
       text += `${escapeStr(k)}${delimiter}${escapeStr(v)}${delimiter}`;
     }
-    // Encode as latin1 byte array so any 1-byte ASCII delimiter is preserved verbatim
-    textBytes = new Uint8Array(text.length);
-    for (let i = 0; i < text.length; i++) {
-      textBytes[i] = text.charCodeAt(i) & 0xff;
-    }
+    // Encode TEXT segment as UTF-8 so Unicode marker labels (IFN-γ, TNF-α, µL) roundtrip losslessly
+    textBytes = textEncoder.encode(text);
     const textEnd = textStart + textBytes.length - 1;
     beginData = textEnd + 1;
     endData = dataBytes.length > 0 ? beginData + dataBytes.length - 1 : beginData;
@@ -671,20 +745,7 @@ function serializeSingleFcs(dataset: FcsDataset, options: WriteFcsOptions = {}):
   const totalLen = beginData + dataBytes.length;
   const out = new Uint8Array(totalLen);
 
-  const pad8 = (n: number): string => {
-    const s = String(n > 99_999_999 ? 0 : n);
-    return s.padStart(8, ' ');
-  };
-
-  const headerStr =
-    version +
-    '    ' +
-    pad8(textStart) +
-    pad8(textEnd) +
-    pad8(beginData) +
-    pad8(endData) +
-    pad8(0) +
-    pad8(0);
+  const headerStr = formatFcsHeader(version, textStart, textEnd, beginData, endData, 0, 0);
   const headerBytes = textEncoder.encode(headerStr);
   out.set(headerBytes, 0);
   out.fill(0x20, headerBytes.length, textStart);

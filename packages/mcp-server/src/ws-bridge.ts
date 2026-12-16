@@ -22,13 +22,89 @@ export type WsBridgeEventType =
 export interface WsBridgeMessage {
   type: WsBridgeEventType;
   id?: string;
+  event?: string;
+  status?: string;
   timestamp?: string;
   payload?: unknown;
+}
+
+export interface WsBridgeBroadcaster {
+  broadcast(msg: WsBridgeMessage, excludeClientId?: string): number;
+  flush?: () => Promise<void>;
+  stop?: () => Promise<void>;
+}
+
+export interface WsBridgeEndpoint {
+  host: string;
+  port: number;
+  url: string;
+}
+
+/**
+ * Resolve the FlowCyto WS bridge endpoint from explicit options, `FLOWCYTO_WS_URL`,
+ * and `FLOWCYTO_WS_PORT` environment variables (defaulting to `ws://127.0.0.1:47831`).
+ */
+export function resolveWsBridgeEndpoint(
+  options: { host?: string; port?: number; wsUrl?: string; env?: NodeJS.ProcessEnv } = {},
+): WsBridgeEndpoint {
+  const env = options.env ?? process.env;
+  let host = '127.0.0.1';
+  let port = 47831;
+
+  const rawUrl = options.wsUrl ?? env.FLOWCYTO_WS_URL;
+  if (rawUrl && rawUrl.trim().length > 0) {
+    try {
+      const parsed = new URL(rawUrl.trim());
+      if (parsed.hostname) {
+        host = parsed.hostname;
+      }
+      if (parsed.port) {
+        const parsedPort = Number.parseInt(parsed.port, 10);
+        if (Number.isInteger(parsedPort) && parsedPort >= 0 && parsedPort <= 65535) {
+          port = parsedPort;
+        }
+      }
+    } catch {
+      // Ignore malformed FLOWCYTO_WS_URL and fall back to FLOWCYTO_WS_PORT / defaults
+    }
+  }
+
+  if (env.FLOWCYTO_WS_PORT && !options.wsUrl && !env.FLOWCYTO_WS_URL) {
+    const envPort = Number.parseInt(env.FLOWCYTO_WS_PORT, 10);
+    if (Number.isInteger(envPort) && envPort >= 0 && envPort <= 65535) {
+      port = envPort;
+    }
+  } else if (env.FLOWCYTO_WS_PORT && options.port === undefined) {
+    // Allow explicit FLOWCYTO_WS_PORT if URL omitted a port
+    const raw = (options.wsUrl ?? env.FLOWCYTO_WS_URL ?? '').trim();
+    let urlHadPort = false;
+    try {
+      urlHadPort = raw.length > 0 && new URL(raw).port !== '';
+    } catch {
+      urlHadPort = false;
+    }
+    if (!urlHadPort) {
+      const envPort = Number.parseInt(env.FLOWCYTO_WS_PORT, 10);
+      if (Number.isInteger(envPort) && envPort >= 0 && envPort <= 65535) {
+        port = envPort;
+      }
+    }
+  }
+
+  if (options.host !== undefined && options.host.trim().length > 0) {
+    host = options.host.trim();
+  }
+  if (options.port !== undefined && Number.isInteger(options.port) && options.port >= 0 && options.port <= 65535) {
+    port = options.port;
+  }
+
+  return { host, port, url: `ws://${host}:${port}` };
 }
 
 export interface CanvasWsBridgeOptions {
   port?: number;
   host?: string;
+  wsUrl?: string;
   maxPayloadBytes?: number;
   onMessage?: (msg: WsBridgeMessage) => void;
 }
@@ -38,6 +114,9 @@ interface WsClient {
   socket: net.Socket;
   buffer: Buffer;
   closed: boolean;
+  fragmentOpcode: number | null;
+  fragmentChunks: Buffer[];
+  fragmentBytes: number;
 }
 
 /** Encode a single unmasked server-to-client RFC 6455 WebSocket frame. */
@@ -101,7 +180,7 @@ function encodeCloseFrame(code: number, reason = ''): Buffer {
  * Localhost WebSocket bridge (`127.0.0.1:47831`) connecting FlowCyto CLI (`--sync`),
  * MCP server, and Desktop/Web Studio with strict Origin/Host enforcement and payload limits.
  */
-export class CanvasWsBridge {
+export class CanvasWsBridge implements WsBridgeBroadcaster {
   private readonly host: string;
   private readonly requestedPort: number;
   private readonly maxPayloadBytes: number;
@@ -111,8 +190,13 @@ export class CanvasWsBridge {
   private actualPort = 0;
 
   constructor(options: CanvasWsBridgeOptions = {}) {
-    this.host = options.host ?? '127.0.0.1';
-    this.requestedPort = options.port ?? 47831;
+    const endpoint = resolveWsBridgeEndpoint({
+      host: options.host,
+      port: options.port,
+      wsUrl: options.wsUrl,
+    });
+    this.host = endpoint.host;
+    this.requestedPort = options.port !== undefined ? options.port : endpoint.port;
     this.maxPayloadBytes = options.maxPayloadBytes ?? 1_048_576; // 1 MiB
     this.onMessage = options.onMessage;
   }
@@ -189,6 +273,9 @@ export class CanvasWsBridge {
         socket,
         buffer: head && head.length > 0 ? Buffer.from(head) : Buffer.alloc(0),
         closed: false,
+        fragmentOpcode: null,
+        fragmentChunks: [],
+        fragmentBytes: 0,
       };
       this.clients.add(client);
 
@@ -229,6 +316,7 @@ export class CanvasWsBridge {
     while (client.buffer.length >= 2) {
       const b0 = client.buffer[0];
       const b1 = client.buffer[1];
+      const fin = (b0 & 0x80) !== 0;
       const opcode = b0 & 0x0f;
       const masked = (b1 & 0x80) !== 0;
       let payloadLen = b1 & 0x7f;
@@ -280,7 +368,7 @@ export class CanvasWsBridge {
         return;
       }
       if (opcode === 0x9) {
-        // Ping -> Pong
+        // Ping -> Pong (RFC 6455 allows control frames interleaved with fragments)
         if (!client.closed) client.socket.write(encodeServerFrame(0xA, payload));
         continue;
       }
@@ -288,10 +376,48 @@ export class CanvasWsBridge {
         // Pong
         continue;
       }
-      if (opcode === 0x1) {
-        // Text frame
-        const text = payload.toString('utf8');
-        this.handleTextMessage(client, text);
+
+      if (opcode === 0x1 || opcode === 0x2) {
+        if (client.fragmentOpcode !== null) {
+          this.closeClient(client, 1002, 'Unexpected data frame during fragmented message');
+          return;
+        }
+        if (fin) {
+          if (opcode === 0x1) {
+            this.handleTextMessage(client, payload.toString('utf8'));
+          }
+        } else {
+          client.fragmentOpcode = opcode;
+          client.fragmentChunks = [payload];
+          client.fragmentBytes = payload.length;
+        }
+        continue;
+      }
+
+      if (opcode === 0x0) {
+        if (client.fragmentOpcode === null) {
+          this.closeClient(client, 1002, 'Unexpected continuation frame');
+          return;
+        }
+        if (client.fragmentBytes + payload.length > this.maxPayloadBytes) {
+          client.fragmentOpcode = null;
+          client.fragmentChunks = [];
+          client.fragmentBytes = 0;
+          this.closeClient(client, 1009, 'Payload exceeds maximum limit');
+          return;
+        }
+        client.fragmentChunks.push(payload);
+        client.fragmentBytes += payload.length;
+        if (fin) {
+          const full = Buffer.concat(client.fragmentChunks, client.fragmentBytes);
+          const originalOpcode = client.fragmentOpcode;
+          client.fragmentOpcode = null;
+          client.fragmentChunks = [];
+          client.fragmentBytes = 0;
+          if (originalOpcode === 0x1) {
+            this.handleTextMessage(client, full.toString('utf8'));
+          }
+        }
       }
     }
   }
@@ -315,6 +441,8 @@ export class CanvasWsBridge {
     if (msg.type === 'ping') {
       this.sendToClient(sender, {
         type: 'ack',
+        event: 'ping',
+        status: 'ok',
         id: msg.id,
         timestamp: new Date().toISOString(),
         payload: { pong: true },
@@ -332,6 +460,8 @@ export class CanvasWsBridge {
     this.onMessage?.(enriched);
     this.sendToClient(sender, {
       type: 'ack',
+      event: enriched.type,
+      status: 'ok',
       id: enriched.id,
       timestamp: new Date().toISOString(),
       payload: { accepted: true, clientsNotified: notified },
@@ -391,10 +521,15 @@ export class CanvasWsBridge {
  */
 export async function pushWsBridgeEvent(
   event: WsBridgeMessage,
-  options: { host?: string; port?: number; origin?: string; timeoutMs?: number } = {},
+  options: { host?: string; port?: number; wsUrl?: string; origin?: string; timeoutMs?: number } = {},
 ): Promise<{ ok: boolean; statusCode?: number; ack?: WsBridgeMessage; error?: string }> {
-  const host = options.host ?? '127.0.0.1';
-  const port = options.port ?? 47831;
+  const endpoint = resolveWsBridgeEndpoint({
+    host: options.host,
+    port: options.port,
+    wsUrl: options.wsUrl,
+  });
+  const host = endpoint.host;
+  const port = endpoint.port;
   const timeoutMs = options.timeoutMs ?? 2000;
 
   return new Promise((resolve) => {
@@ -486,4 +621,96 @@ export async function pushWsBridgeEvent(
       }
     });
   });
+}
+
+/**
+ * Client-mode relay used when `:47831` is already hosted by another process
+ * (such as `FlowCyto.app` Desktop). Forwards every `broadcast()` directly into
+ * the running WS bridge via `pushWsBridgeEvent`.
+ */
+export class WsBridgeClientRelay implements WsBridgeBroadcaster {
+  readonly host: string;
+  readonly port: number;
+  private readonly timeoutMs: number;
+  private readonly pending = new Set<Promise<void>>();
+
+  constructor(options: { host?: string; port?: number; wsUrl?: string; timeoutMs?: number } = {}) {
+    const endpoint = resolveWsBridgeEndpoint(options);
+    this.host = endpoint.host;
+    this.port = endpoint.port;
+    this.timeoutMs = options.timeoutMs ?? 2000;
+  }
+
+  broadcast(msg: WsBridgeMessage): number {
+    const enriched: WsBridgeMessage = {
+      ...msg,
+      id: msg.id ?? crypto.randomUUID(),
+      timestamp: msg.timestamp ?? new Date().toISOString(),
+    };
+    const p = pushWsBridgeEvent(enriched, {
+      host: this.host,
+      port: this.port,
+      timeoutMs: this.timeoutMs,
+    })
+      .then(() => undefined)
+      .catch(() => undefined)
+      .finally(() => {
+        this.pending.delete(p);
+      });
+    this.pending.add(p);
+    return 1;
+  }
+
+  async flush(): Promise<void> {
+    if (this.pending.size === 0) return;
+    await Promise.all([...this.pending]);
+  }
+
+  async stop(): Promise<void> {
+    await this.flush();
+  }
+}
+
+/**
+ * Start a local WS bridge server on `host:port`; if the port is already bound
+ * (`EADDRINUSE`, e.g., by `FlowCyto.app`), automatically fall back to a
+ * `WsBridgeClientRelay` pointing at the existing bridge instead of disabling live sync.
+ */
+export async function createWsBridgeOrRelay(
+  options: CanvasWsBridgeOptions = {},
+): Promise<{ mode: 'server' | 'client'; bridge: WsBridgeBroadcaster; host: string; port: number }> {
+  const endpoint = resolveWsBridgeEndpoint({
+    host: options.host,
+    port: options.port,
+    wsUrl: options.wsUrl,
+  });
+  const serverBridge = new CanvasWsBridge({
+    ...options,
+    host: endpoint.host,
+    port: endpoint.port,
+  });
+  try {
+    const boundPort = await serverBridge.start();
+    return {
+      mode: 'server',
+      bridge: serverBridge,
+      host: endpoint.host,
+      port: boundPort,
+    };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'EADDRINUSE') {
+      const relay = new WsBridgeClientRelay({
+        host: endpoint.host,
+        port: endpoint.port,
+      });
+      return {
+        mode: 'client',
+        bridge: relay,
+        host: endpoint.host,
+        port: endpoint.port,
+      };
+    }
+    throw err;
+  }
 }

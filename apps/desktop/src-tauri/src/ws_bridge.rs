@@ -1,7 +1,7 @@
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, oneshot};
@@ -102,11 +102,17 @@ pub fn allowed_origin_patterns() -> Vec<String> {
     ]
 }
 
+#[derive(Debug, Clone)]
+struct BroadcastEnvelope {
+    sender_id: Option<u64>,
+    payload: String,
+}
+
 pub struct WsBridgeHandle {
     addr: SocketAddr,
     running: Arc<AtomicBool>,
     connected_clients: Arc<AtomicUsize>,
-    broadcast_tx: broadcast::Sender<String>,
+    broadcast_tx: broadcast::Sender<BroadcastEnvelope>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -120,11 +126,13 @@ impl WsBridgeHandle {
 
         let running = Arc::new(AtomicBool::new(true));
         let connected_clients = Arc::new(AtomicUsize::new(0));
-        let (broadcast_tx, _) = broadcast::channel::<String>(256);
+        let next_client_id = Arc::new(AtomicU64::new(1));
+        let (broadcast_tx, _) = broadcast::channel::<BroadcastEnvelope>(256);
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
         let running_bg = Arc::clone(&running);
         let clients_bg = Arc::clone(&connected_clients);
+        let next_id_bg = Arc::clone(&next_client_id);
         let tx_bg = broadcast_tx.clone();
 
         tokio::spawn(async move {
@@ -138,10 +146,11 @@ impl WsBridgeHandle {
                             Ok(pair) => pair,
                             Err(_) => continue,
                         };
+                        let client_id = next_id_bg.fetch_add(1, Ordering::SeqCst);
                         let clients = Arc::clone(&clients_bg);
                         let tx = tx_bg.clone();
                         tokio::spawn(async move {
-                            handle_connection(stream, clients, tx).await;
+                            handle_connection(client_id, stream, clients, tx).await;
                         });
                     }
                 }
@@ -163,7 +172,10 @@ impl WsBridgeHandle {
     }
 
     pub fn broadcast(&self, payload: String) {
-        let _ = self.broadcast_tx.send(payload);
+        let _ = self.broadcast_tx.send(BroadcastEnvelope {
+            sender_id: None,
+            payload,
+        });
     }
 
     pub fn status(&self) -> WsBridgeStatus {
@@ -192,9 +204,10 @@ impl Drop for WsBridgeHandle {
 }
 
 async fn handle_connection(
+    client_id: u64,
     stream: tokio::net::TcpStream,
     connected_clients: Arc<AtomicUsize>,
-    broadcast_tx: broadcast::Sender<String>,
+    broadcast_tx: broadcast::Sender<BroadcastEnvelope>,
 ) {
     let mut ws_config = WebSocketConfig::default();
     ws_config.max_message_size = Some(MAX_WS_PAYLOAD_BYTES);
@@ -257,7 +270,53 @@ async fn handle_connection(
                 match incoming {
                     Some(Ok(Message::Text(txt))) => {
                         if txt.len() <= MAX_WS_PAYLOAD_BYTES {
-                            let _ = broadcast_tx.send(txt.to_string());
+                            let raw = txt.to_string();
+                            match serde_json::from_str::<serde_json::Value>(&raw) {
+                                Ok(parsed) => {
+                                    let event_type = parsed
+                                        .get("type")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("unknown");
+                                    let msg_id = parsed.get("id").and_then(|v| v.as_str());
+
+                                    if event_type != "ping" {
+                                        let _ = broadcast_tx.send(BroadcastEnvelope {
+                                            sender_id: Some(client_id),
+                                            payload: raw,
+                                        });
+                                    }
+
+                                    let mut ack = serde_json::json!({
+                                        "type": "ack",
+                                        "event": event_type,
+                                        "status": "ok"
+                                    });
+                                    if let Some(id_val) = msg_id {
+                                        ack["id"] = serde_json::Value::String(id_val.to_string());
+                                    }
+                                    if ws_sink
+                                        .send(Message::Text(ack.to_string().into()))
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Err(_) => {
+                                    let err_msg = serde_json::json!({
+                                        "type": "error",
+                                        "status": "error",
+                                        "payload": { "message": "Invalid JSON bridge message" }
+                                    });
+                                    if ws_sink
+                                        .send(Message::Text(err_msg.to_string().into()))
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
@@ -272,8 +331,12 @@ async fn handle_connection(
             }
             outbound = rx.recv() => {
                 match outbound {
-                    Ok(msg) => {
-                        if ws_sink.send(Message::Text(msg.into())).await.is_err() {
+                    Ok(env) => {
+                        // Exclude sender so clients never receive their own broadcasts echoed back.
+                        if env.sender_id == Some(client_id) {
+                            continue;
+                        }
+                        if ws_sink.send(Message::Text(env.payload.into())).await.is_err() {
                             break;
                         }
                     }
@@ -388,6 +451,30 @@ mod tests {
         .expect("ws error");
 
         assert_eq!(received.into_text().unwrap().as_str(), payload);
+
+        // 3. Sender receives structured `ack` and NEVER receives its own broadcast echoed back.
+        let ack_msg = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            cli_ws.next(),
+        )
+        .await
+        .expect("timed out waiting for ack")
+        .expect("cli stream closed")
+        .expect("cli ws error");
+        let ack_json: serde_json::Value =
+            serde_json::from_str(ack_msg.into_text().unwrap().as_str()).unwrap();
+        assert_eq!(ack_json["type"], "ack");
+        assert_eq!(ack_json["event"], "gate:propose");
+        assert_eq!(ack_json["status"], "ok");
+
+        // Ensure no echo arrives on sender after the ack.
+        let echo_check = tokio::time::timeout(
+            std::time::Duration::from_millis(150),
+            cli_ws.next(),
+        )
+        .await;
+        assert!(echo_check.is_err(), "sender must NOT receive its own broadcast echoed back");
+
         bridge.shutdown();
     }
 }

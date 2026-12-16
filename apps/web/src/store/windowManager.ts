@@ -4,7 +4,7 @@ import type { Study, View } from './model';
 
 interface Tauri {
   core: { invoke(command: string, args: Record<string, unknown>): Promise<unknown> };
-  event: { listen(name: string, fn: (event: { payload: Snapshot }) => void): Promise<() => void> };
+  event: { listen<T = Snapshot>(name: string, fn: (event: { payload: T }) => void): Promise<() => void> };
 }
 declare global {
   interface Window {
@@ -13,6 +13,9 @@ declare global {
 }
 
 type Settings = {
+  dirty: boolean;
+  views?: Study['views'];
+  layout?: Study['layout'];
   theme: 'light' | 'dark';
   exclude: boolean;
   lut: ColormapName;
@@ -144,10 +147,39 @@ async function receive(payload: WindowMessage) {
     return sample;
   });
   const study = samples.every((s, i) => s === base.samples[i]) ? base : { ...base, samples };
-  render({ study, theme, exclude, lut, fmo, disabledComp, axes });
+  render({
+    study: { ...study, views: payload.views, layout: payload.layout },
+    dirty: payload.dirty,
+    theme,
+    exclude,
+    lut,
+    fmo,
+    disabledComp,
+    axes,
+  });
 }
 
-export function update(changes: Partial<State>) {
+let frame = 0,
+  timer = 0;
+function publish(drag: boolean) {
+  clearTimeout(timer);
+  if (drag) {
+    if (!frame)
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        if (latest.senderId === senderId) channel?.postMessage(latest);
+      });
+    timer = window.setTimeout(() => publish(false), 150);
+    return;
+  }
+  cancelAnimationFrame(frame);
+  frame = 0;
+  if (latest.senderId !== senderId) return;
+  save(latest);
+  broadcast(latest);
+}
+
+export function update(changes: Partial<State>, drag = false) {
   if (state?.syncing || state?.syncError) return;
   const next = { ...state, ...changes };
   const { study, ...settings } = next;
@@ -170,6 +202,8 @@ export function update(changes: Partial<State>) {
     fixture === 'local' || samples.some((s) => s.data.channels.some((c) => c.name.startsWith('Cluster_')));
   latest = {
     ...settings,
+    views: study.views,
+    layout: study.layout,
     fixture,
     comp,
     model,
@@ -181,8 +215,7 @@ export function update(changes: Partial<State>) {
     gates,
     sampleLists,
   };
-  save(latest);
-  broadcast(latest);
+  publish(drag);
   render(next);
 }
 
@@ -216,7 +249,14 @@ export async function start() {
   else if (popout && query.has('session')) {
     broadcast({ request: session, to: query.get('opener') });
   } else {
-    update({ study: await run('fixture', 'pbmc'), theme: 'light', exclude: false, lut: 'turbo', fmo: false });
+    update({
+      dirty: false,
+      study: await run('fixture', 'pbmc'),
+      theme: 'light',
+      exclude: false,
+      lut: 'turbo',
+      fmo: false,
+    });
   }
   // A newer revision may have arrived while the worker was rebuilding the dataset.
   if (!state)
@@ -233,9 +273,18 @@ export async function start() {
     });
 }
 
+const opened = new Map<string, Window>();
 export async function openWindow(mode: 'plot' | 'strategy', sample: number, gate?: string, view?: View) {
   save(latest);
-  const label = 'plot-' + uniqueId();
+  const identity = JSON.stringify([session, mode, sample, gate, view]);
+  let hash = 0;
+  for (const ch of identity) hash = (Math.imul(31, hash) + ch.charCodeAt(0)) >>> 0;
+  const label = 'plot-' + hash.toString(36);
+  const existing = opened.get(label);
+  if (existing && !existing.closed) {
+    existing.focus();
+    return;
+  }
   const params = new URLSearchParams({
     view: 'popout',
     mode,
@@ -256,6 +305,9 @@ export async function openWindow(mode: 'plot' | 'strategy', sample: number, gate
   const height = mode === 'plot' ? 700 : 800;
   const title = state.study.samples[sample].name + (mode === 'plot' ? ' · Graph' : ' · Gating Strategy');
   if (native) await native.core.invoke('open_plot_window', { label, title, query, width, height });
-  else if (!window.open('?' + query, label, 'width=' + width + ',height=' + height + ',resizable=yes'))
-    throw Error('Allow pop-up windows for FlowCyto to open the graph.');
+  else {
+    const win = window.open('?' + query, label, 'width=' + width + ',height=' + height + ',resizable=yes');
+    if (!win) throw Error('Allow pop-up windows for FlowCyto to open the graph.');
+    opened.set(label, win);
+  }
 }
