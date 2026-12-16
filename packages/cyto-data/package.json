@@ -3,6 +3,21 @@
   "version": "0.1.0",
   "description": "Curated fluorophore spectra, instrument presets, marker ontologies, gating template packs, and deterministic synthetic multi-modality FCS fixtures",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jameshyojaelee/FlowCyto.git",
+    "directory": "packages/cyto-data"
+  },
+  "homepage": "https://github.com/jameshyojaelee/FlowCyto#readme",
+  "bugs": {
+    "url": "https://github.com/jameshyojaelee/FlowCyto/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

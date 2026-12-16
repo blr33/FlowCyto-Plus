@@ -3,6 +3,21 @@
   "version": "0.1.0",
   "description": "Full-parity headless FlowCyto CLI with --json, --sync, HPC batch templates, Git diff drivers, and AI agent config installers",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jameshyojaelee/FlowCyto.git",
+    "directory": "packages/cli"
+  },
+  "homepage": "https://github.com/jameshyojaelee/FlowCyto#readme",
+  "bugs": {
+    "url": "https://github.com/jameshyojaelee/FlowCyto/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -16,7 +31,7 @@
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node -e \"require('fs').chmodSync('dist/index.js', 0o755)\"",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {

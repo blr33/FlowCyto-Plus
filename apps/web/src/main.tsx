@@ -165,7 +165,7 @@ function Studio() {
                   data-testid="font-preset-select"
                   value={fontPreset}
                   onChange={(e) => setFontPreset(e.target.value as FontPreset)}
-                  title="Typography preset (matches pStash)"
+                  title="Typography preset"
                 >
                   {FONT_PRESETS.map((f) => (
                     <option key={f.id} value={f.id}>
@@ -222,7 +222,7 @@ function Studio() {
 const root = createRoot(document.getElementById('root')!);
 root.render(
   <div className="loading">
-    <img src="./flowcyto-icon.svg" width="42" />
+    <img src="./flowcyto-icon.svg" width="42" alt="" />
     Opening FlowCyto…
   </div>,
 );

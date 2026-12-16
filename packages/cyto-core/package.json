@@ -3,6 +3,21 @@
   "version": "0.1.0",
   "description": "Pure TypeScript zero-DOM columnar cytometry scientific engine: FCS/LMD/ACS/WSP/Gating-ML codecs, Logicle/Arcsinh transforms, compensation & OLS/NNLS spectral unmixing, PeacoQC, gating DAG, assays, PCA/UMAP/FlowSOM, 2D binning, and unified tool registry",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jameshyojaelee/FlowCyto.git",
+    "directory": "packages/cyto-core"
+  },
+  "homepage": "https://github.com/jameshyojaelee/FlowCyto#readme",
+  "bugs": {
+    "url": "https://github.com/jameshyojaelee/FlowCyto/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

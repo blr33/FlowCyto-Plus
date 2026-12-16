@@ -59,6 +59,8 @@
 
 Every scientific operation lives once in `@flowcyto/cyto-core` and runs identically in the Desktop/Web Studio, headless CLI (`flowcyto`), and MCP server (`flowcyto-mcp`).
 
+> **Local setup:** From a cloned repo, run `npm install && npm run build`, then invoke via `./node_modules/.bin/flowcyto` or expose globally with `npm link -w @flowcyto/cli -w @flowcyto/mcp-server`.
+
 ```bash
 # Inspect headers, channels, modality, embedded $SPILLOVER, and terminal density plot
 flowcyto inspect PBMC_Healthy_Donor1.fcs --ascii --x FSC-A --y SSC-A
@@ -109,7 +111,7 @@ FlowCyto/
 ├── packages/
 │   ├── cyto-data/        # Fluorophore spectra, instrument presets, marker ontologies, template packs, synthetic FCS fixtures
 │   ├── cyto-core/        # Zero-DOM pure-TS columnar Float32Array engine, codecs, Logicle/Arcsinh, comp/unmix, QC, gating, assays, PCA/UMAP/FlowSOM, 16-tool Zod registry
-│   ├── mcp-server/       # STDIO + Streamable HTTP MCP server (16 tools, 4 resources, 3 prompts) & :47831 WS bridge
+│   ├── mcp-server/       # STDIO + Streamable HTTP MCP server (20 tools: 16 core + 4 workspace tools, 4 resources, 3 prompts) & :47831 WS bridge
 │   └── cli/              # Full-parity headless `flowcyto` CLI (--json, --sync, exit codes 0/1/2/3, git-init, init-agent, install-agent)
 ├── apps/
 │   ├── web/              # React 19 + Tailwind v4 60fps Cytometry Studio (Web Workers, Canvas/WebGL2, Dark/Light themes, REPL, Cmd+K)

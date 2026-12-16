@@ -3,6 +3,21 @@
   "version": "0.1.0",
   "description": "FlowCyto MCP server (STDIO & Streamable HTTP) and origin-hardened localhost :47831 WebSocket canvas bridge",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jameshyojaelee/FlowCyto.git",
+    "directory": "packages/mcp-server"
+  },
+  "homepage": "https://github.com/jameshyojaelee/FlowCyto#readme",
+  "bugs": {
+    "url": "https://github.com/jameshyojaelee/FlowCyto/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -16,7 +31,7 @@
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node -e \"require('fs').chmodSync('dist/index.js', 0o755)\"",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "node ./dist/index.js"
   },
