@@ -5,6 +5,7 @@ import {
   resolveChannelIndex,
   buildColormapLut,
 } from '@flowcyto/cyto-core';
+import { getState } from '../store/windowManager';
 import { viewKey } from '../store/model';
 import { useStudio } from '../store/workspaceStore';
 import { run, useResult } from '../store/compute';
@@ -67,8 +68,10 @@ export function HighDimExplorer() {
     if (!value) return;
     const { clusterIds, sampleIndices, method } = value.clusters;
     const channel = 'Cluster_' + Date.now();
+    const originStudy = s.study;
     void s.task(async () => {
       const { derived, channel: ch, column } = await run('promote', data, sampleIndices, clusterIds, channel);
+      if (getState().study !== originStudy) return;
       const tx = { type: 'linear' as const, min: -0.5, max: value.clusters.clusterCount - 0.5 };
       const sampled = {
         id: channel + '_sample',

@@ -44,6 +44,11 @@ export interface WsBridgeEndpoint {
  * Resolve the FlowCyto WS bridge endpoint from explicit options, `FLOWCYTO_WS_URL`,
  * and `FLOWCYTO_WS_PORT` environment variables (defaulting to `ws://127.0.0.1:47831`).
  */
+function isLoopbackHost(host: string): boolean {
+  const lower = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return lower === '127.0.0.1' || lower === 'localhost' || lower === '::1';
+}
+
 export function resolveWsBridgeEndpoint(
   options: { host?: string; port?: number; wsUrl?: string; env?: NodeJS.ProcessEnv } = {},
 ): WsBridgeEndpoint {
@@ -98,6 +103,10 @@ export function resolveWsBridgeEndpoint(
     port = options.port;
   }
 
+  if (!isLoopbackHost(host)) {
+    throw new Error(`Refusing non-loopback WS bridge host: "${host}"`);
+  }
+
   return { host, port, url: `ws://${host}:${port}` };
 }
 
@@ -106,18 +115,22 @@ export interface CanvasWsBridgeOptions {
   host?: string;
   wsUrl?: string;
   maxPayloadBytes?: number;
+  maxClients?: number;
   onMessage?: (msg: WsBridgeMessage) => void;
 }
 
 interface WsClient {
   id: string;
   socket: net.Socket;
-  buffer: Buffer;
+  rxChunks: Buffer[];
+  rxBytes: number;
   closed: boolean;
   fragmentOpcode: number | null;
   fragmentChunks: Buffer[];
   fragmentBytes: number;
 }
+
+const MAX_FRAGMENT_FRAMES = 256;
 
 /** Encode a single unmasked server-to-client RFC 6455 WebSocket frame. */
 function encodeServerFrame(opcode: number, payload: Buffer): Buffer {
@@ -184,6 +197,7 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
   private readonly host: string;
   private readonly requestedPort: number;
   private readonly maxPayloadBytes: number;
+  private readonly maxClients: number;
   private readonly onMessage?: (msg: WsBridgeMessage) => void;
   private server: http.Server | null = null;
   private clients = new Set<WsClient>();
@@ -198,6 +212,7 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
     this.host = endpoint.host;
     this.requestedPort = options.port !== undefined ? options.port : endpoint.port;
     this.maxPayloadBytes = options.maxPayloadBytes ?? 1_048_576; // 1 MiB
+    this.maxClients = options.maxClients ?? 16;
     this.onMessage = options.onMessage;
   }
 
@@ -213,6 +228,15 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
     if (this.server) return this.actualPort;
 
     const server = http.createServer((req, res) => {
+      if (
+        hasDuplicateOriginHeader(req.rawHeaders) ||
+        !isAllowedOrigin(req.headers.origin) ||
+        !isAllowedHost(req.headers.host)
+      ) {
+        res.writeHead(403, { 'Content-Type': 'text/plain' });
+        res.end('Forbidden Origin or Host');
+        return;
+      }
       if (req.url === '/health') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(
@@ -228,6 +252,8 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
       res.writeHead(426, { 'Content-Type': 'text/plain' });
       res.end('Upgrade Required: connect via WebSocket');
     });
+    server.headersTimeout = 5000;
+    server.requestTimeout = 10000;
 
     server.on('upgrade', (req, socket: net.Socket, head) => {
       const origin = req.headers.origin;
@@ -240,6 +266,14 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
       ) {
         socket.write(
           'HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nForbidden Origin or Host',
+        );
+        socket.destroy();
+        return;
+      }
+
+      if (this.clients.size >= this.maxClients) {
+        socket.write(
+          'HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nToo many WS bridge clients',
         );
         socket.destroy();
         return;
@@ -268,10 +302,12 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
         ].join('\r\n'),
       );
 
+      const initialHead = head && head.length > 0 ? Buffer.from(head) : null;
       const client: WsClient = {
         id: crypto.randomUUID(),
         socket,
-        buffer: head && head.length > 0 ? Buffer.from(head) : Buffer.alloc(0),
+        rxChunks: initialHead ? [initialHead] : [],
+        rxBytes: initialHead ? initialHead.length : 0,
         closed: false,
         fragmentOpcode: null,
         fragmentChunks: [],
@@ -279,20 +315,31 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
       };
       this.clients.add(client);
 
+      socket.setTimeout(300_000, () => {
+        this.closeClient(client, 1001, 'Idle timeout');
+      });
+
       socket.on('data', (chunk: Buffer) => {
         if (client.closed) return;
-        client.buffer = Buffer.concat([client.buffer, chunk]);
+        client.rxChunks.push(chunk);
+        client.rxBytes += chunk.length;
+        if (client.rxBytes > this.maxPayloadBytes + 64) {
+          this.closeClient(client, 1009, 'Payload exceeds maximum limit');
+          return;
+        }
         this.drainClientFrames(client);
       });
 
       const cleanup = () => {
         client.closed = true;
+        client.rxChunks = [];
+        client.rxBytes = 0;
         this.clients.delete(client);
       };
       socket.on('close', cleanup);
       socket.on('error', cleanup);
 
-      if (client.buffer.length > 0) {
+      if (client.rxBytes > 0) {
         this.drainClientFrames(client);
       }
     });
@@ -312,23 +359,47 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
     return this.actualPort;
   }
 
+  private peekBytes(client: WsClient, count: number): Buffer {
+    if (client.rxChunks.length === 1) return client.rxChunks[0];
+    const combined = Buffer.concat(client.rxChunks, client.rxBytes);
+    client.rxChunks = [combined];
+    return combined.subarray(0, Math.min(count, combined.length));
+  }
+
+  private consumeBytes(client: WsClient, count: number): Buffer {
+    const combined =
+      client.rxChunks.length === 1
+        ? client.rxChunks[0]
+        : Buffer.concat(client.rxChunks, client.rxBytes);
+    const slice = combined.subarray(0, count);
+    const rest = combined.subarray(count);
+    client.rxChunks = rest.length > 0 ? [rest] : [];
+    client.rxBytes = rest.length;
+    return slice;
+  }
+
   private drainClientFrames(client: WsClient): void {
-    while (client.buffer.length >= 2) {
-      const b0 = client.buffer[0];
-      const b1 = client.buffer[1];
+    while (!client.closed && client.rxBytes >= 2) {
+      const headerProbe = this.peekBytes(client, 10);
+      const b0 = headerProbe[0];
+      const b1 = headerProbe[1];
       const fin = (b0 & 0x80) !== 0;
       const opcode = b0 & 0x0f;
       const masked = (b1 & 0x80) !== 0;
+      if (!masked) {
+        this.closeClient(client, 1002, 'Client frames must be masked');
+        return;
+      }
       let payloadLen = b1 & 0x7f;
       let offset = 2;
 
       if (payloadLen === 126) {
-        if (client.buffer.length < 4) return;
-        payloadLen = client.buffer.readUInt16BE(2);
+        if (client.rxBytes < 4) return;
+        payloadLen = headerProbe.readUInt16BE(2);
         offset = 4;
       } else if (payloadLen === 127) {
-        if (client.buffer.length < 10) return;
-        const bigLen = client.buffer.readBigUInt64BE(2);
+        if (client.rxBytes < 10) return;
+        const bigLen = headerProbe.readBigUInt64BE(2);
         if (bigLen > BigInt(this.maxPayloadBytes)) {
           this.closeClient(client, 1009, 'Payload exceeds maximum limit');
           return;
@@ -342,25 +413,19 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
         return;
       }
 
-      const maskLen = masked ? 4 : 0;
+      const maskLen = 4;
       const totalFrameLen = offset + maskLen + payloadLen;
-      if (client.buffer.length < totalFrameLen) {
-        // Check if partial buffer already massively exceeds cap
-        if (client.buffer.length > this.maxPayloadBytes + 16) {
-          this.closeClient(client, 1009, 'Payload exceeds maximum limit');
-        }
+      if (client.rxBytes < totalFrameLen) {
         return;
       }
 
-      const maskKey = masked ? client.buffer.subarray(offset, offset + 4) : null;
+      const frame = this.consumeBytes(client, totalFrameLen);
+      const maskKey = frame.subarray(offset, offset + 4);
       const payloadStart = offset + maskLen;
-      const payload = Buffer.from(client.buffer.subarray(payloadStart, totalFrameLen));
-      if (maskKey) {
-        for (let i = 0; i < payload.length; i++) {
-          payload[i] ^= maskKey[i & 3];
-        }
+      const payload = Buffer.from(frame.subarray(payloadStart, totalFrameLen));
+      for (let i = 0; i < payload.length; i++) {
+        payload[i] ^= maskKey[i & 3];
       }
-      client.buffer = client.buffer.subarray(totalFrameLen);
 
       if (opcode === 0x8) {
         // Close
@@ -399,7 +464,10 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
           this.closeClient(client, 1002, 'Unexpected continuation frame');
           return;
         }
-        if (client.fragmentBytes + payload.length > this.maxPayloadBytes) {
+        if (
+          client.fragmentChunks.length >= MAX_FRAGMENT_FRAMES ||
+          client.fragmentBytes + payload.length > this.maxPayloadBytes
+        ) {
           client.fragmentOpcode = null;
           client.fragmentChunks = [];
           client.fragmentBytes = 0;

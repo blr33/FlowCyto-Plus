@@ -111,26 +111,35 @@ function buildFeatureMatrix(
     }
     const subCol = transformColumn(rawSub, tx);
     let sum = 0;
+    let validCount = 0;
     for (let i = 0; i < n; i++) {
-      sum += subCol[i];
+      const v = subCol[i];
+      if (Number.isFinite(v)) {
+        sum += v;
+        validCount++;
+      }
     }
     rawTransformed.push(subCol);
-    const mean = sum / Math.max(1, n);
+    const mean = validCount > 0 ? sum / validCount : 0;
     let varSum = 0;
     for (let i = 0; i < n; i++) {
-      const diff = subCol[i] - mean;
-      varSum += diff * diff;
+      const v = subCol[i];
+      if (Number.isFinite(v)) {
+        const diff = v - mean;
+        varSum += diff * diff;
+      }
     }
-    const invSd = varSum > 1e-12 ? 1 / Math.sqrt(varSum / Math.max(1, n - 1)) : 1;
+    const invSd = validCount > 1 && varSum > 1e-12 ? 1 / Math.sqrt(varSum / (validCount - 1)) : 1;
     for (let i = 0; i < n; i++) {
-      data[i * d + j] = (subCol[i] - mean) * invSd;
+      const v = subCol[i];
+      data[i * d + j] = Number.isFinite(v) ? (v - mean) * invSd : 0;
     }
   }
 
   return { data, rawTransformed, d, resolvedChannels };
 }
 
-/** Symmetric Jacobi eigendecomposition returning sorted descending (eigenvalues, eigenvectors). */
+/** Symmetric cyclic Jacobi eigendecomposition returning sorted descending (eigenvalues, eigenvectors). */
 function jacobiEigenSymmetric(AInput: Float64Array[], n: number): {
   values: number[];
   vectors: number[][];
@@ -142,48 +151,53 @@ function jacobiEigenSymmetric(AInput: Float64Array[], n: number): {
     return row;
   });
 
-  for (let sweep = 0; sweep < 80; sweep++) {
+  for (let sweep = 0; sweep < 50; sweep++) {
     let maxOff = 0;
-    let p = 0;
-    let q = 1;
+    let diagScale = 1e-12;
     for (let i = 0; i < n; i++) {
+      const dAbs = Math.abs(A[i][i]);
+      if (dAbs > diagScale) diagScale = dAbs;
       for (let j = i + 1; j < n; j++) {
         const v = Math.abs(A[i][j]);
-        if (v > maxOff) {
-          maxOff = v;
-          p = i;
-          q = j;
-        }
+        if (v > maxOff) maxOff = v;
       }
     }
-    if (maxOff < 1e-12) break;
+    if (maxOff <= 1e-12 * diagScale) break;
 
-    const app = A[p][p];
-    const aqq = A[q][q];
-    const apq = A[p][q];
-    const tau = (aqq - app) / (2 * apq);
-    const t = tau >= 0 ? 1 / (tau + Math.hypot(1, tau)) : -1 / (-tau + Math.hypot(1, tau));
-    const c = 1 / Math.hypot(1, t);
-    const s = t * c;
+    const thresh = sweep < 3 ? (0.2 * maxOff) / (n * n) : 0;
+    for (let p = 0; p < n - 1; p++) {
+      for (let q = p + 1; q < n; q++) {
+        const apq = A[p][q];
+        const absApq = Math.abs(apq);
+        if (absApq <= 1e-15 * diagScale || absApq < thresh) continue;
 
-    A[p][p] = app - t * apq;
-    A[q][q] = aqq + t * apq;
-    A[p][q] = 0;
-    A[q][p] = 0;
+        const app = A[p][p];
+        const aqq = A[q][q];
+        const tau = (aqq - app) / (2 * apq);
+        const t = tau >= 0 ? 1 / (tau + Math.hypot(1, tau)) : -1 / (-tau + Math.hypot(1, tau));
+        const c = 1 / Math.hypot(1, t);
+        const s = t * c;
 
-    for (let k = 0; k < n; k++) {
-      if (k !== p && k !== q) {
-        const akp = A[k][p];
-        const akq = A[k][q];
-        A[k][p] = c * akp - s * akq;
-        A[p][k] = A[k][p];
-        A[k][q] = s * akp + c * akq;
-        A[q][k] = A[k][q];
+        A[p][p] = app - t * apq;
+        A[q][q] = aqq + t * apq;
+        A[p][q] = 0;
+        A[q][p] = 0;
+
+        for (let k = 0; k < n; k++) {
+          if (k !== p && k !== q) {
+            const akp = A[k][p];
+            const akq = A[k][q];
+            A[k][p] = c * akp - s * akq;
+            A[p][k] = A[k][p];
+            A[k][q] = s * akp + c * akq;
+            A[q][k] = A[k][q];
+          }
+          const vkp = V[k][p];
+          const vkq = V[k][q];
+          V[k][p] = c * vkp - s * vkq;
+          V[k][q] = s * vkp + c * vkq;
+        }
       }
-      const vkp = V[k][p];
-      const vkq = V[k][q];
-      V[k][p] = c * vkp - s * vkq;
-      V[k][q] = s * vkp + c * vkq;
     }
   }
 
@@ -269,6 +283,17 @@ export function runPca(
     indices,
     options.transforms,
   );
+  if (n === 0) {
+    const k = Math.min(options.components ?? 2, d);
+    return {
+      method: 'pca',
+      channels: resolvedChannels,
+      sampleIndices: indices,
+      embedding: Array.from({ length: k }, () => new Float32Array(0)),
+      explainedVarianceRatio: new Array<number>(k).fill(0),
+      loadings: [],
+    };
+  }
   const { embedding, explainedVarianceRatio, loadings } = computePcaFromMatrix(
     data,
     n,
@@ -466,7 +491,7 @@ export function runUmap(
 
   for (let i = 0; i < n; i++) {
     const off = i * k;
-    const rho = knnDist[off]; // distance to nearest neighbor
+    const rho = Number.isFinite(knnDist[off]) ? knnDist[off] : 0; // distance to nearest neighbor
     let lo = 1e-4;
     let hi = 1000;
     let sigma = 1.0;
@@ -474,7 +499,11 @@ export function runUmap(
       sigma = 0.5 * (lo + hi);
       let sum = 0;
       for (let m = 0; m < k; m++) {
-        const dist = knnDist[off + m] - rho;
+        const j = knnIdx[off + m];
+        if (j < 0 || j >= n) continue;
+        const dVal = knnDist[off + m];
+        if (!Number.isFinite(dVal)) continue;
+        const dist = dVal - rho;
         sum += dist <= 0 ? 1 : Math.exp(-dist / sigma);
       }
       if (sum > target) hi = sigma;
@@ -482,9 +511,12 @@ export function runUmap(
     }
     for (let m = 0; m < k; m++) {
       const j = knnIdx[off + m];
-      const dist = knnDist[off + m] - rho;
+      if (j < 0 || j >= n) continue;
+      const dVal = knnDist[off + m];
+      if (!Number.isFinite(dVal)) continue;
+      const dist = dVal - rho;
       const w = dist <= 0 ? 1 : Math.exp(-dist / Math.max(1e-6, sigma));
-      if (w > 0.05) {
+      if (Number.isFinite(w) && w > 0.05) {
         edgeHead.push(i);
         edgeTail.push(j);
         edgeWeight.push(w);
@@ -613,31 +645,48 @@ function buildClusterHeatmap(
     if (idxs.length === 0) continue;
     for (let j = 0; j < d; j++) {
       const col = rawTransformed[j];
-      const vals = new Float32Array(idxs.length);
-      for (let u = 0; u < idxs.length; u++) vals[u] = col[idxs[u]];
-      vals.sort();
-      const mid = vals.length >>> 1;
+      const finiteVals: number[] = [];
+      for (let u = 0; u < idxs.length; u++) {
+        const v = col[idxs[u]];
+        if (Number.isFinite(v)) finiteVals.push(v);
+      }
+      if (finiteVals.length === 0) continue;
+      finiteVals.sort((a, b) => a - b);
+      const mid = finiteVals.length >>> 1;
       heatmapMedians[c][j] =
-        vals.length % 2 === 1 ? vals[mid] : 0.5 * (vals[mid - 1] + vals[mid]);
+        finiteVals.length % 2 === 1
+          ? finiteVals[mid]
+          : 0.5 * (finiteVals[mid - 1] + finiteVals[mid]);
     }
   }
 
-  // Z-score each marker column across clusters
+  // Z-score each marker column across non-empty clusters only
   const heatmapZScores: number[][] = Array.from({ length: clusterCount }, () =>
     new Array<number>(d).fill(0),
   );
   for (let j = 0; j < d; j++) {
     let mean = 0;
-    for (let c = 0; c < clusterCount; c++) mean += heatmapMedians[c][j];
-    mean /= Math.max(1, clusterCount);
+    let activeCount = 0;
+    for (let c = 0; c < clusterCount; c++) {
+      if (clusterSizes[c] === 0) continue;
+      mean += heatmapMedians[c][j];
+      activeCount++;
+    }
+    if (activeCount === 0) continue;
+    mean /= activeCount;
     let varSum = 0;
     for (let c = 0; c < clusterCount; c++) {
+      if (clusterSizes[c] === 0) continue;
       const diff = heatmapMedians[c][j] - mean;
       varSum += diff * diff;
     }
-    const sd = Math.sqrt(varSum / Math.max(1, clusterCount));
+    const sd = Math.sqrt(varSum / activeCount);
     for (let c = 0; c < clusterCount; c++) {
-      heatmapZScores[c][j] = sd > 1e-9 ? (heatmapMedians[c][j] - mean) / sd : 0;
+      if (clusterSizes[c] === 0) {
+        heatmapZScores[c][j] = 0;
+      } else {
+        heatmapZScores[c][j] = sd > 1e-9 ? (heatmapMedians[c][j] - mean) / sd : 0;
+      }
     }
   }
 
@@ -758,9 +807,22 @@ export function runFlowSom(
     options.transforms,
   );
 
-  const gridSize = options.gridSize ?? 8;
+  if (n === 0) {
+    return {
+      method: 'flowsom',
+      channels: resolvedChannels,
+      sampleIndices: indices,
+      clusterIds: new Int32Array(0),
+      clusterCount: 0,
+      clusterSizes: [],
+      heatmapMedians: [],
+      heatmapZScores: [],
+    };
+  }
+
+  const gridSize = Math.max(1, Math.floor(options.gridSize ?? 8));
   const numNodes = gridSize * gridSize;
-  const metaK = Math.min(options.metaClusters ?? 8, numNodes, Math.max(1, n));
+  const metaK = Math.max(1, Math.min(options.metaClusters ?? 8, numNodes, n));
 
   // Initialize SOM codebook vectors from deterministic sample points
   const codebook = new Float64Array(numNodes * d);
@@ -886,6 +948,19 @@ export function runLeidenClustering(
     indices,
     options.transforms,
   );
+
+  if (n === 0) {
+    return {
+      method: 'leiden',
+      channels: resolvedChannels,
+      sampleIndices: indices,
+      clusterIds: new Int32Array(0),
+      clusterCount: 0,
+      clusterSizes: [],
+      heatmapMedians: [],
+      heatmapZScores: [],
+    };
+  }
 
   const k = Math.min(options.nNeighbors ?? 15, Math.max(1, n - 1));
   const resolution = options.resolution ?? 0.8;

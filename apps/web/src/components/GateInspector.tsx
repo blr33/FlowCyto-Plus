@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { type BooleanGateNode, type TransformSpec, resolveChannelIndex } from '@flowcyto/cyto-core';
 import { useStudio } from '../store/workspaceStore';
 import { num } from './UI';
@@ -86,6 +86,13 @@ export function GateInspector() {
     { gate, gates } = s;
   const [op, setOp] = useState<BooleanGateNode['op']>('AND');
   const [refs, setRefs] = useState<string[]>(gate ? [gate.id] : []);
+  useEffect(() => {
+    setRefs((prev) => {
+      const next = prev.filter((id) => gates.some((g) => g.id === id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [gates]);
+  const validRefs = refs.filter((id) => gates.some((g) => g.id === id));
   if (!gates.length) return null;
   return (
     <details
@@ -147,23 +154,29 @@ export function GateInspector() {
             <label key={g.id}>
               <input
                 type="checkbox"
-                checked={refs.includes(g.id)}
-                onChange={(e) => setRefs(e.target.checked ? [...refs, g.id] : refs.filter((r) => r !== g.id))}
+                checked={validRefs.includes(g.id)}
+                onChange={(e) =>
+                  setRefs(e.target.checked ? [...validRefs, g.id] : validRefs.filter((r) => r !== g.id))
+                }
               />
               {g.name}
             </label>
           ))}
         </div>
         <button
-          disabled={refs.length < (op === 'NOT' ? 1 : 2)}
+          disabled={validRefs.length < (op === 'NOT' ? 1 : 2)}
           onClick={(e) => {
-            const names = refs.map((id) => gates.find((g) => g.id === id)!.name);
+            const matched = validRefs
+              .map((id) => gates.find((g) => g.id === id))
+              .filter((g): g is NonNullable<typeof g> => !!g);
+            if (matched.length < (op === 'NOT' ? 1 : 2)) return;
+            const names = matched.map((g) => g.name);
             s.add({
               id: 'boolean_' + Date.now(),
               type: 'boolean',
               parentId: null,
               op,
-              refs,
+              refs: matched.map((g) => g.id),
               name: op === 'NOT' ? 'NOT (' + names.join(' OR ') + ')' : names.join(' ' + op + ' '),
             });
             e.currentTarget.closest('details')!.open = false;

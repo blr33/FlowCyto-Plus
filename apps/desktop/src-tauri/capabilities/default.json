@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default desktop window capabilities for FlowCyto",
-  "windows": ["main", "plot-*"],
+  "description": "Default desktop window capabilities for FlowCyto main window",
+  "windows": ["main"],
   "permissions": [
     "core:default"
   ]

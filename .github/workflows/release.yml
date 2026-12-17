@@ -70,9 +70,45 @@ jobs:
       - name: Run Rust desktop tests
         run: npm run test:rust
 
+  prepare-release:
+    name: Create Draft Release
+    needs: verify
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.release_tag.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: release_tag
+        shell: bash
+        run: |
+          if [ -n "${{ github.event.inputs.tag }}" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          elif [[ "${GITHUB_REF_NAME}" == v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            PKG_VER=$(node -p "require('./package.json').version")
+            TAG="v${PKG_VER}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Ensure draft release exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.release_tag.outputs.tag }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --draft \
+              --title "FlowCyto ${TAG}" \
+              --notes $'Cross-platform FlowCyto desktop installers:\n- macOS Universal (Apple Silicon + Intel `.dmg`)\n- Windows x64 (`.msi` / `.exe`)'
+          fi
+
   release-desktop:
     name: Build & Publish Desktop Installers (${{ matrix.label }})
-    needs: verify
+    needs: prepare-release
     strategy:
       fail-fast: false
       matrix:
@@ -109,38 +145,29 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
-      - name: Build core packages and web frontend
-        run: |
-          npm run build -w @flowcyto/cyto-data
-          npm run build -w @flowcyto/cyto-core
-          npm run build -w @flowcyto/web
-
-      - name: Resolve release tag
-        id: release_tag
-        shell: bash
-        run: |
-          if [ -n "${{ github.event.inputs.tag }}" ]; then
-            TAG="${{ github.event.inputs.tag }}"
-          elif [[ "${GITHUB_REF_NAME}" == v* ]]; then
-            TAG="${GITHUB_REF_NAME}"
-          else
-            PKG_VER=$(node -p "require('./package.json').version")
-            TAG="v${PKG_VER}"
-          fi
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-
-      - name: Build and publish Tauri v2 installers
+      - name: Build and upload Tauri v2 installers
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           projectPath: apps/desktop
-          tagName: ${{ steps.release_tag.outputs.tag }}
-          releaseName: FlowCyto ${{ steps.release_tag.outputs.tag }}
+          tagName: ${{ needs.prepare-release.outputs.tag }}
+          releaseName: FlowCyto ${{ needs.prepare-release.outputs.tag }}
           releaseBody: |
             Cross-platform FlowCyto desktop installers:
             - macOS Universal (Apple Silicon + Intel `.dmg`)
             - Windows x64 (`.msi` / `.exe`)
-          releaseDraft: false
+          releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [prepare-release, release-desktop]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: gh release edit "$TAG" --draft=false --latest

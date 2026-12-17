@@ -1,4 +1,4 @@
-use crate::vault::parse_fcs_text_keywords;
+use crate::vault::{parse_fcs_text_keywords, MAX_FCS_PAR};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -147,6 +147,11 @@ pub fn parse_fcs31_bytes(bytes: &[u8]) -> Result<ParsedFcs31, AccelError> {
         .trim()
         .parse()
         .map_err(|_| AccelError::InvalidFcs("invalid $PAR".to_string()))?;
+    if par == 0 || par > MAX_FCS_PAR {
+        return Err(AccelError::InvalidFcs(format!(
+            "$PAR must be in 1..={MAX_FCS_PAR}, got {par}"
+        )));
+    }
 
     let tot: usize = keywords
         .get("$TOT")
@@ -178,9 +183,11 @@ pub fn parse_fcs31_bytes(bytes: &[u8]) -> Result<ParsedFcs31, AccelError> {
             .unwrap_or(0)
     };
 
+    let stride = par
+        .checked_mul(4)
+        .ok_or_else(|| AccelError::InvalidFcs("stride overflow".to_string()))?;
     let expected_bytes = tot
-        .checked_mul(par)
-        .and_then(|n| n.checked_mul(4))
+        .checked_mul(stride)
         .ok_or_else(|| AccelError::InvalidFcs("DATA byte length overflow".to_string()))?;
 
     let data_end_exclusive = data_start
@@ -216,7 +223,6 @@ pub fn parse_fcs31_bytes(bytes: &[u8]) -> Result<ParsedFcs31, AccelError> {
     }
 
     // Parallel column extraction: each channel thread writes a contiguous Vec<f32> without locking.
-    let stride = par * 4;
     let columns: Vec<Vec<f32>> = (0..par)
         .into_par_iter()
         .map(|col_idx| {
@@ -716,5 +722,60 @@ mod tests {
         let parsed = parse_fcs31_bytes(&bytes).unwrap();
         assert_eq!(parsed.event_count, 2);
         assert_eq!(parsed.columns, cols);
+    }
+
+    #[test]
+    fn rejects_excessive_par_zero_par_and_data_bounds_before_allocating() {
+        let make_raw_fcs = |text: &str| -> Vec<u8> {
+            let text_start = 64usize;
+            let text_bytes = text.as_bytes();
+            let text_end = text_start + text_bytes.len() - 1;
+            let header = format!(
+                "FCS3.1    {:>8}{:>8}{:>8}{:>8}{:>8}{:>8}",
+                text_start, text_end, 0, 0, 0, 0
+            );
+            let mut buf = vec![b' '; text_end + 1];
+            buf[..header.len()].copy_from_slice(header.as_bytes());
+            buf[text_start..=text_end].copy_from_slice(text_bytes);
+            buf
+        };
+
+        // $PAR > 4096 with $TOT = 0 must be rejected before Vec::with_capacity(par).
+        let huge_par = make_raw_fcs("/$DATATYPE/F/$MODE/L/$PAR/4097/$TOT/0/$BEGINDATA/64/");
+        assert!(matches!(
+            parse_fcs31_bytes(&huge_par),
+            Err(AccelError::InvalidFcs(_))
+        ));
+
+        let absurd_par =
+            make_raw_fcs("/$DATATYPE/F/$MODE/L/$PAR/1000000000/$TOT/0/$BEGINDATA/64/");
+        assert!(matches!(
+            parse_fcs31_bytes(&absurd_par),
+            Err(AccelError::InvalidFcs(_))
+        ));
+
+        // $PAR == 0 must be rejected.
+        let zero_par = make_raw_fcs("/$DATATYPE/F/$MODE/L/$PAR/0/$TOT/0/$BEGINDATA/64/");
+        assert!(matches!(
+            parse_fcs31_bytes(&zero_par),
+            Err(AccelError::InvalidFcs(_))
+        ));
+
+        // $PAR * $TOT overflow must be rejected cleanly.
+        let overflow_tot = make_raw_fcs(&format!(
+            "/$DATATYPE/F/$MODE/L/$PAR/16/$TOT/{}/$BEGINDATA/64/",
+            usize::MAX
+        ));
+        assert!(matches!(
+            parse_fcs31_bytes(&overflow_tot),
+            Err(AccelError::InvalidFcs(_))
+        ));
+
+        // Truncated DATA must be rejected before allocating column vectors.
+        let truncated = make_raw_fcs("/$DATATYPE/F/$MODE/L/$PAR/4/$TOT/100000/$BEGINDATA/64/");
+        assert!(matches!(
+            parse_fcs31_bytes(&truncated),
+            Err(AccelError::InvalidFcs(_))
+        ));
     }
 }

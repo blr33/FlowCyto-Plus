@@ -6,13 +6,22 @@ pub mod ws_bridge;
 use accel::{bin_2d_parallel, parse_fcs31_file, summarize_fcs31, Bin2DResult, FcsSummary};
 use agent_installer::{install_targets, AgentTarget, InstallReport};
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use vault::{VaultFileEntry, WorkspaceVault};
 use ws_bridge::{
     allowed_origin_patterns, WsBridgeHandle, WsBridgeStatus, DEFAULT_WS_HOST, DEFAULT_WS_PORT,
 };
+
+pub const MAX_OPENED_FILE_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_OPEN_PLOT_WINDOWS: usize = 12;
+pub const MAX_PLOT_QUERY_LEN: usize = 2048;
+
+const ALLOWED_PLOT_QUERY_KEYS: &[&str] = &[
+    "view", "mode", "sample", "session", "opener", "gate", "x", "y", "type", "tx", "ty",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -29,31 +38,119 @@ fn default_vault_root() -> PathBuf {
     }
 }
 
-/// Checks whether a normalized path string refers to filesystem root or a protected OS directory.
-fn is_forbidden_vault_root_str(raw: &str) -> bool {
+/// Strips Windows verbatim path prefixes (`\\?\`, `\\?\UNC\`, `//?/`, `//?/UNC/`) so
+/// canonicalized Windows paths compare cleanly against policy rules.
+pub(crate) fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| trimmed.strip_prefix(r"\\?\unc\"))
+        .or_else(|| trimmed.strip_prefix("//?/UNC/"))
+        .or_else(|| trimmed.strip_prefix("//?/unc/"))
+    {
+        return format!("//{rest}");
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix("//?/"))
+    {
+        return rest.to_string();
+    }
+    trimmed.to_string()
+}
+
+fn normalize_policy_path(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
-        return true;
+        return None;
     }
-
-    // Normalize separators to '/' and strip trailing slashes (except bare "/")
-    let normalized = trimmed.replace('\\', "/");
+    let unprefixed = strip_windows_verbatim_prefix(trimmed);
+    let normalized = unprefixed.replace('\\', "/");
     let stripped = normalized.trim_end_matches('/');
-
-    // Bare Unix root "/" or empty after stripping slashes
     if stripped.is_empty() {
-        return true;
+        return None;
     }
+    Some(stripped.to_ascii_lowercase())
+}
 
-    // Windows bare drive roots like "C:" / "C:/" / "C:\"
-    if stripped.len() == 2
-        && stripped.as_bytes()[0].is_ascii_alphabetic()
-        && stripped.as_bytes()[1] == b':'
+fn candidate_home_roots_lower() -> Vec<String> {
+    let mut roots = Vec::new();
+    for var in ["HOME", "USERPROFILE"] {
+        if let Some(val) = std::env::var_os(var) {
+            let p = PathBuf::from(&val);
+            if let Some(norm) = normalize_policy_path(&p.to_string_lossy()) {
+                if !roots.contains(&norm) {
+                    roots.push(norm);
+                }
+            }
+            if let Ok(canon) = fs::canonicalize(&p) {
+                if let Some(norm) = normalize_policy_path(&canon.to_string_lossy()) {
+                    if !roots.contains(&norm) {
+                        roots.push(norm);
+                    }
+                }
+            }
+        }
+    }
+    roots
+}
+
+/// Checks whether a normalized path string refers to filesystem root, `$HOME`, broad shared roots
+/// (`/Users`, `/tmp`, `/var`), sensitive dotfiles (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config`),
+/// or a protected OS directory.
+fn is_forbidden_vault_root_str(raw: &str) -> bool {
+    let lower = match normalize_policy_path(raw) {
+        Some(s) => s,
+        // Empty, NUL, or bare Unix root "/"
+        None => return true,
+    };
+
+    // Windows bare drive roots like "C:" / "C:/" / "C:\" / "\\?\C:\"
+    if lower.len() == 2
+        && lower.as_bytes()[0].is_ascii_alphabetic()
+        && lower.as_bytes()[1] == b':'
     {
         return true;
     }
 
-    let lower = stripped.to_ascii_lowercase();
+    // Exact-match broad roots that must never themselves be pinned as a vault root
+    // (dedicated subdirectories like `$HOME/.flowcyto/vault` or tempdir subdirs remain allowed).
+    const FORBIDDEN_EXACT_ROOTS: &[&str] = &[
+        "~",
+        "/users",
+        "/home",
+        "/tmp",
+        "/private/tmp",
+        "/var",
+        "/private/var",
+        "/private",
+        "/opt",
+    ];
+    if FORBIDDEN_EXACT_ROOTS.contains(&lower.as_str()) {
+        return true;
+    }
+
+    // Unexpanded tilde sensitive dotfile directories
+    const FORBIDDEN_SENSITIVE_SUBDIRS: &[&str] = &[".ssh", ".gnupg", ".aws", ".config"];
+    for sub in FORBIDDEN_SENSITIVE_SUBDIRS {
+        let tilde_prefix = format!("~/{sub}");
+        if lower == tilde_prefix || lower.starts_with(&format!("{tilde_prefix}/")) {
+            return true;
+        }
+    }
+
+    // Reject `$HOME` / `$USERPROFILE` itself and sensitive dotfile trees underneath it
+    for home in candidate_home_roots_lower() {
+        if lower == home {
+            return true;
+        }
+        for sub in FORBIDDEN_SENSITIVE_SUBDIRS {
+            let sensitive = format!("{home}/{sub}");
+            if lower == sensitive || lower.starts_with(&format!("{sensitive}/")) {
+                return true;
+            }
+        }
+    }
 
     // Forbidden Unix system roots (and anything nested under them)
     const FORBIDDEN_UNIX_PREFIXES: &[&str] = &[
@@ -73,6 +170,22 @@ fn is_forbidden_vault_root_str(raw: &str) -> bool {
         "/library",
         "/applications",
         "/windows",
+        "/var/log",
+        "/var/db",
+        "/var/run",
+        "/var/root",
+        "/var/spool",
+        "/var/lib",
+        "/var/mail",
+        "/var/backups",
+        "/private/var/log",
+        "/private/var/db",
+        "/private/var/run",
+        "/private/var/root",
+        "/private/var/spool",
+        "/private/var/lib",
+        "/private/var/mail",
+        "/private/var/backups",
     ];
     for prefix in FORBIDDEN_UNIX_PREFIXES {
         if lower == *prefix || lower.starts_with(&format!("{prefix}/")) {
@@ -80,13 +193,16 @@ fn is_forbidden_vault_root_str(raw: &str) -> bool {
         }
     }
 
-    // Forbidden Windows system roots (e.g., C:\Windows, C:\Program Files, C:\ProgramData)
+    // Forbidden Windows system roots and broad user root (e.g., C:\Users, C:\Windows, C:\Program Files)
     if lower.len() >= 3
         && lower.as_bytes()[0].is_ascii_alphabetic()
         && lower.as_bytes()[1] == b':'
         && lower.as_bytes()[2] == b'/'
     {
         let drive_rel = &lower[2..];
+        if drive_rel == "/users" {
+            return true;
+        }
         const FORBIDDEN_WIN_PREFIXES: &[&str] = &[
             "/windows",
             "/program files",
@@ -253,18 +369,20 @@ impl DesktopState {
     }
 
     /// Allowlists a file opened via OS `RunEvent::Opened` or startup CLI arguments.
+    /// Canonicalizes FIRST and validates the supported cytometry extension AFTER canonicalization
+    /// so symlinks like `fake.fcs -> /etc/passwd` can never be allowlisted.
     pub fn allowlist_opened_file(&self, path: impl AsRef<Path>) -> Result<OpenedFileEntry, String> {
         let p = path.as_ref();
-        if !is_supported_cytometry_file(p) {
-            return Err(format!(
-                "unsupported file type for OS open: {}",
-                p.display()
-            ));
-        }
         let canon = fs::canonicalize(p)
             .map_err(|e| format!("failed to canonicalize opened file {}: {e}", p.display()))?;
         if !canon.is_file() {
             return Err(format!("opened path is not a file: {}", canon.display()));
+        }
+        if !is_supported_cytometry_file(&canon) {
+            return Err(format!(
+                "unsupported file type for OS open: {}",
+                canon.display()
+            ));
         }
         let name = canon
             .file_name()
@@ -305,9 +423,25 @@ impl DesktopState {
     }
 
     /// Reads bytes of a file ONLY if it was explicitly allowlisted via OS open events or startup args.
+    /// Canonicalizes first, validates extension after canonicalization, opens once, and caps reads
+    /// at `MAX_OPENED_FILE_BYTES` (512 MiB) via `Read::take`.
     pub fn read_opened_file(&self, path: &str) -> Result<Vec<u8>, String> {
+        self.read_opened_file_with_limit(path, MAX_OPENED_FILE_BYTES)
+    }
+
+    pub(crate) fn read_opened_file_with_limit(
+        &self,
+        path: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, String> {
         let canon = fs::canonicalize(path)
             .map_err(|e| format!("opened file not accessible ({path}): {e}"))?;
+        if !is_supported_cytometry_file(&canon) {
+            return Err(format!(
+                "unsupported file type after canonicalization: {}",
+                canon.display()
+            ));
+        }
         let allowed = {
             let guard = self
                 .opened_files
@@ -320,7 +454,33 @@ impl DesktopState {
                 "access denied: file was not opened via OS file association or startup args: {path}"
             ));
         }
-        fs::read(&canon).map_err(|e| format!("failed to read opened file: {e}"))
+
+        let file = File::open(&canon).map_err(|e| format!("failed to open allowlisted file: {e}"))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("failed to inspect allowlisted file: {e}"))?;
+        if !meta.is_file() {
+            return Err(format!("opened path is not a regular file: {}", canon.display()));
+        }
+        if meta.len() > max_bytes {
+            return Err(format!(
+                "opened file exceeds maximum allowed size of {max_bytes} bytes (got {} bytes)",
+                meta.len()
+            ));
+        }
+
+        let cap = usize::try_from(meta.len().min(max_bytes)).unwrap_or(0);
+        let mut buf = Vec::with_capacity(cap);
+        let mut limited = file.take(max_bytes.saturating_add(1));
+        limited
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("failed to read opened file: {e}"))?;
+        if (buf.len() as u64) > max_bytes {
+            return Err(format!(
+                "opened file exceeds maximum allowed size of {max_bytes} bytes"
+            ));
+        }
+        Ok(buf)
     }
 }
 
@@ -333,10 +493,8 @@ pub fn register_startup_file_args(state: &DesktopState, args: &[String]) -> Vec<
             continue;
         }
         let path = PathBuf::from(arg);
-        if path.is_file() && is_supported_cytometry_file(&path) {
-            if let Ok(entry) = state.allowlist_opened_file(&path) {
-                opened.push(entry);
-            }
+        if let Ok(entry) = state.allowlist_opened_file(&path) {
+            opened.push(entry);
         }
     }
     opened
@@ -345,53 +503,94 @@ pub fn register_startup_file_args(state: &DesktopState, args: &[String]) -> Vec<
 pub mod commands {
     use super::*;
 
+    pub fn ensure_main_window_label(label: &str) -> Result<(), String> {
+        if label != "main" {
+            return Err(format!(
+                "command is restricted to the main window (caller: '{label}')"
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn ensure_sync_window_label(label: &str) -> Result<(), String> {
+        if label == "main" || validate_plot_window_label(label).is_ok() {
+            return Ok(());
+        }
+        Err(format!(
+            "sync_window_state is only allowed from main or plot-* windows (caller: '{label}')"
+        ))
+    }
+
+    fn require_main_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+        ensure_main_window_label(window.label())
+    }
+
+    fn require_sync_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+        ensure_sync_window_label(window.label())
+    }
+
     #[tauri::command]
-    pub fn vault_get_root(state: tauri::State<'_, DesktopState>) -> Result<String, String> {
+    pub fn vault_get_root(
+        window: tauri::WebviewWindow,
+        state: tauri::State<'_, DesktopState>,
+    ) -> Result<String, String> {
+        require_main_window(&window)?;
         state.get_vault_root()
     }
 
     #[tauri::command]
     pub fn vault_set_root(
+        window: tauri::WebviewWindow,
         state: tauri::State<'_, DesktopState>,
         path: String,
     ) -> Result<String, String> {
+        require_main_window(&window)?;
         state.set_vault_root(path)
     }
 
     #[tauri::command]
     pub fn vault_read_workspace(
+        window: tauri::WebviewWindow,
         state: tauri::State<'_, DesktopState>,
         relative_path: String,
     ) -> Result<serde_json::Value, String> {
+        require_main_window(&window)?;
         state.read_workspace(&relative_path)
     }
 
     #[tauri::command]
     pub fn vault_write_workspace(
+        window: tauri::WebviewWindow,
         state: tauri::State<'_, DesktopState>,
         relative_path: String,
         workspace: serde_json::Value,
     ) -> Result<String, String> {
+        require_main_window(&window)?;
         state.write_workspace(&relative_path, &workspace)
     }
 
     #[tauri::command]
     pub fn vault_list_fcs(
+        window: tauri::WebviewWindow,
         state: tauri::State<'_, DesktopState>,
     ) -> Result<Vec<VaultFileEntry>, String> {
+        require_main_window(&window)?;
         state.list_fcs()
     }
 
     #[tauri::command]
     pub fn accel_parse_fcs_summary(
+        window: tauri::WebviewWindow,
         state: tauri::State<'_, DesktopState>,
         relative_path: String,
     ) -> Result<FcsSummary, String> {
+        require_main_window(&window)?;
         state.parse_fcs_summary(&relative_path)
     }
 
     #[tauri::command]
     pub fn accel_bin_2d(
+        window: tauri::WebviewWindow,
         x: Vec<f32>,
         y: Vec<f32>,
         mask: Option<Vec<u8>>,
@@ -399,25 +598,39 @@ pub mod commands {
         x_range: Option<(f32, f32)>,
         y_range: Option<(f32, f32)>,
     ) -> Result<Bin2DResult, String> {
+        require_main_window(&window)?;
         bin_2d_parallel(&x, &y, mask.as_deref(), bins, x_range, y_range)
             .map_err(|e| e.to_string())
     }
 
-    #[tauri::command]
-    pub fn install_agent_configs(
+    pub fn install_agent_configs_ipc(
         targets: Vec<AgentTarget>,
         config_dir: Option<String>,
         dry_run: Option<bool>,
     ) -> Result<Vec<InstallReport>, String> {
-        let base_dir = config_dir.map(PathBuf::from);
-        install_targets(&targets, base_dir.as_deref(), dry_run.unwrap_or(false))
-            .map_err(|e| e.to_string())
+        if config_dir.is_some() {
+            return Err("custom config_dir override is not permitted over IPC".to_string());
+        }
+        install_targets(&targets, dry_run.unwrap_or(false)).map_err(|e| e.to_string())
+    }
+
+    #[tauri::command]
+    pub fn install_agent_configs(
+        window: tauri::WebviewWindow,
+        targets: Vec<AgentTarget>,
+        config_dir: Option<String>,
+        dry_run: Option<bool>,
+    ) -> Result<Vec<InstallReport>, String> {
+        require_main_window(&window)?;
+        install_agent_configs_ipc(targets, config_dir, dry_run)
     }
 
     #[tauri::command]
     pub fn ws_bridge_status(
+        window: tauri::WebviewWindow,
         state: tauri::State<'_, DesktopState>,
     ) -> Result<WsBridgeStatus, String> {
+        require_main_window(&window)?;
         let guard = state
             .ws_bridge
             .lock()
@@ -438,22 +651,26 @@ pub mod commands {
 
     #[tauri::command]
     pub fn get_opened_files(
+        window: tauri::WebviewWindow,
         state: tauri::State<'_, DesktopState>,
     ) -> Result<Vec<OpenedFileEntry>, String> {
+        require_main_window(&window)?;
         state.get_opened_files()
     }
 
     #[tauri::command]
     pub fn read_opened_file(
+        window: tauri::WebviewWindow,
         state: tauri::State<'_, DesktopState>,
         path: String,
     ) -> Result<Vec<u8>, String> {
+        require_main_window(&window)?;
         state.read_opened_file(&path)
     }
 
     pub fn validate_plot_window_label(label: &str) -> Result<(), String> {
-        if !label.starts_with("plot-") || label.len() > 64 {
-            return Err("window label must start with 'plot-' and be <= 64 chars".to_string());
+        if !label.starts_with("plot-") || label.len() <= 5 || label.len() > 64 {
+            return Err("window label must start with 'plot-' and be 6..=64 chars".to_string());
         }
         if !label
             .bytes()
@@ -464,26 +681,89 @@ pub mod commands {
         Ok(())
     }
 
+    pub fn ensure_plot_window_capacity(open_plot_count: usize) -> Result<(), String> {
+        if open_plot_count >= MAX_OPEN_PLOT_WINDOWS {
+            return Err(format!(
+                "maximum number of open plot windows ({MAX_OPEN_PLOT_WINDOWS}) reached"
+            ));
+        }
+        Ok(())
+    }
+
+    fn is_valid_urlencoded_value(val: &str) -> bool {
+        let bytes = val.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'%' {
+                if i + 2 >= bytes.len()
+                    || !bytes[i + 1].is_ascii_hexdigit()
+                    || !bytes[i + 2].is_ascii_hexdigit()
+                {
+                    return false;
+                }
+                // Forbid NUL byte encoding (%00)
+                if bytes[i + 1] == b'0' && bytes[i + 2] == b'0' {
+                    return false;
+                }
+                i += 3;
+            } else if b.is_ascii_alphanumeric()
+                || matches!(b, b'-' | b'_' | b'.' | b'~' | b'+' | b'*')
+            {
+                i += 1;
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn build_plot_window_path(query: &str) -> Result<PathBuf, String> {
-        let trimmed = query.trim().trim_start_matches('?');
+        if query.len() > MAX_PLOT_QUERY_LEN {
+            return Err(format!(
+                "plot window query exceeds maximum length ({MAX_PLOT_QUERY_LEN} bytes)"
+            ));
+        }
+        if query
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return Err("plot window query contains whitespace or control characters".to_string());
+        }
+
+        let trimmed = query.strip_prefix('?').unwrap_or(query);
+        if trimmed.is_empty() {
+            return Ok(PathBuf::from("index.html"));
+        }
+
         if trimmed.contains("://")
             || trimmed.contains("..")
-            || trimmed.contains('\n')
-            || trimmed.contains('\r')
-            || trimmed.starts_with('/')
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains('#')
+            || trimmed.contains('?')
         {
             return Err("invalid plot window query string".to_string());
         }
-        let rel = if trimmed.is_empty() {
-            "index.html".to_string()
-        } else {
-            format!("index.html?{trimmed}")
-        };
-        Ok(PathBuf::from(rel))
+
+        for pair in trimmed.split('&') {
+            let (k, v) = pair
+                .split_once('=')
+                .ok_or_else(|| "plot window query must consist of key=value pairs".to_string())?;
+            if !ALLOWED_PLOT_QUERY_KEYS.contains(&k) {
+                return Err(format!("unsupported plot window query key: '{k}'"));
+            }
+            if !is_valid_urlencoded_value(v) {
+                return Err(format!("invalid characters in query parameter '{k}'"));
+            }
+        }
+
+        Ok(PathBuf::from(format!("index.html?{trimmed}")))
     }
 
     #[tauri::command]
     pub fn open_plot_window(
+        window: tauri::WebviewWindow,
         app: tauri::AppHandle,
         label: String,
         title: String,
@@ -493,21 +773,40 @@ pub mod commands {
     ) -> Result<String, String> {
         use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
+        require_main_window(&window)?;
         validate_plot_window_label(&label)?;
         let rel_path = build_plot_window_path(&query)?;
+
+        let clean_title: String = title
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(200)
+            .collect();
+        let safe_title = if clean_title.trim().is_empty() {
+            "FlowCyto Plot".to_string()
+        } else {
+            clean_title
+        };
 
         if let Some(existing) = app.get_webview_window(&label) {
             let _ = existing.unminimize();
             let _ = existing.set_focus();
-            let _ = existing.set_title(&title);
+            let _ = existing.set_title(&safe_title);
             return Ok(label);
         }
+
+        let open_plot_count = app
+            .webview_windows()
+            .keys()
+            .filter(|k| k.starts_with("plot-"))
+            .count();
+        ensure_plot_window_capacity(open_plot_count)?;
 
         let w = width.unwrap_or(820.0).clamp(520.0, 1800.0);
         let h = height.unwrap_or(680.0).clamp(440.0, 1400.0);
 
         WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(rel_path))
-            .title(title)
+            .title(safe_title)
             .inner_size(w, h)
             .min_inner_size(520.0, 440.0)
             .resizable(true)
@@ -519,10 +818,12 @@ pub mod commands {
 
     #[tauri::command]
     pub fn sync_window_state(
+        window: tauri::WebviewWindow,
         app: tauri::AppHandle,
         payload: serde_json::Value,
     ) -> Result<(), String> {
         use tauri::Emitter;
+        require_sync_window(&window)?;
         app.emit("flowcyto:window-sync", payload)
             .map_err(|e| format!("failed to broadcast window state: {e}"))
     }
@@ -622,7 +923,7 @@ mod tests {
             "../../web/dist"
         );
 
-        // Tightened CSP: script-src 'self' without 'unsafe-inline'
+        // Tightened CSP: script-src 'self' without 'unsafe-inline', plus defense-in-depth directives
         let csp = conf["app"]["security"]["csp"].as_str().unwrap();
         assert!(csp.contains("default-src 'self';"));
         assert!(csp.contains("script-src 'self';"));
@@ -631,6 +932,17 @@ mod tests {
             "script-src must not permit 'unsafe-inline'"
         );
         assert!(csp.contains("worker-src 'self' blob:"));
+        for required_directive in [
+            "base-uri 'none';",
+            "form-action 'none';",
+            "object-src 'none';",
+            "frame-ancestors 'none';",
+        ] {
+            assert!(
+                csp.contains(required_directive),
+                "CSP missing hardened directive: {required_directive}"
+            );
+        }
 
         // Native Tauri drag-drop must be disabled on main window so HTML5 drops work cleanly
         let main_win = &conf["app"]["windows"][0];
@@ -660,33 +972,109 @@ mod tests {
             .flat_map(|fa| fa["ext"].as_array().unwrap())
             .map(|v| v.as_str().unwrap())
             .collect();
-        for required_ext in ["fcs", "wsp", "flowcyto", "flowcyto.json", "lmd", "acs"] {
+        for required_ext in ["fcs", "wsp", "flowcyto", "lmd", "acs"] {
             assert!(
                 exts.contains(&required_ext),
                 "missing file association {required_ext}"
             );
         }
+        // L-16: OS bundler file associations must use single-label extensions without dots
+        for ext in &exts {
+            assert!(
+                !ext.contains('.'),
+                "file association extension '{ext}' must not contain dots"
+            );
+        }
+
+        // H-21: Capabilities separate main window from minimal plot-* pop-out windows
+        let default_cap: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+        assert_eq!(default_cap["windows"], serde_json::json!(["main"]));
+
+        let plot_cap: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/plot.json")).unwrap();
+        assert_eq!(plot_cap["windows"], serde_json::json!(["plot-*"]));
+        let plot_perms: Vec<&str> = plot_cap["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(plot_perms.contains(&"core:event:allow-listen"));
+        assert!(plot_perms.contains(&"core:event:allow-unlisten"));
+        assert!(
+            !plot_perms.contains(&"core:default"),
+            "plot-* capability must not grant full core:default permissions"
+        );
     }
 
     #[test]
-    fn pinned_vault_root_rejects_root_and_system_dirs_and_contains_operations() {
+    fn strips_windows_verbatim_prefixes_for_policy_comparison() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\Windows\System32"),
+            r"C:\Windows\System32"
+        );
+        assert_eq!(strip_windows_verbatim_prefix(r"\\?\C:\"), r"C:\");
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\server\share\vault"),
+            r"//server\share\vault"
+        );
+        assert_eq!(strip_windows_verbatim_prefix("/tmp/vault"), "/tmp/vault");
+    }
+
+    #[test]
+    fn pinned_vault_root_rejects_root_home_shared_sensitive_and_system_dirs() {
         let dir = tempfile::tempdir().unwrap();
         let state = DesktopState::default();
 
-        // Reject root and protected OS/system directories
-        for forbidden in [
+        // Reject root, shared dirs, sensitive dotfile dirs, Windows verbatim paths, and OS system dirs
+        let mut forbidden_paths: Vec<String> = vec![
             "/",
             "/System",
             "/System/Library",
             "/etc",
             "/usr",
             "/usr/local",
+            "/Users",
+            "/tmp",
+            "/private/tmp",
+            "/var",
+            "/private/var",
+            "/var/log",
+            "~",
+            "~/.ssh",
+            "~/.ssh/keys",
+            "~/.gnupg",
+            "~/.aws",
+            "~/.config",
+            "~/.config/gcloud",
             "/Windows",
             "C:\\Windows",
             "C:\\Windows\\System32",
+            "C:\\Users",
             "C:\\",
+            r"\\?\C:\",
+            r"\\?\C:\Windows",
+            r"\\?\C:\Windows\System32",
+            r"\\?\C:\Users",
             "",
-        ] {
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            let home_pb = PathBuf::from(home);
+            forbidden_paths.push(home_pb.display().to_string());
+            forbidden_paths.push(home_pb.join(".ssh").display().to_string());
+            forbidden_paths.push(home_pb.join(".ssh").join("id_rsa").display().to_string());
+            forbidden_paths.push(home_pb.join(".gnupg").display().to_string());
+            forbidden_paths.push(home_pb.join(".aws").display().to_string());
+            forbidden_paths.push(home_pb.join(".config").display().to_string());
+            forbidden_paths.push(home_pb.join(".config").join("app").display().to_string());
+        }
+
+        for forbidden in &forbidden_paths {
             assert!(
                 state.set_vault_root(forbidden).is_err(),
                 "set_vault_root MUST reject forbidden path '{forbidden}'"
@@ -710,6 +1098,10 @@ mod tests {
 
         let loaded = state.read_workspace("smoke.flowcyto.json").unwrap();
         assert_eq!(loaded, ws);
+
+        // Plain .json files must be rejected for workspace read/write (H-20)
+        assert!(state.write_workspace("plain.json", &ws).is_err());
+        assert!(state.read_workspace("plain.json").is_err());
 
         // Traversal through pinned vault must fail
         assert!(state.read_workspace("../escape.flowcyto.json").is_err());
@@ -736,9 +1128,9 @@ mod tests {
         // Traversal via parse_fcs_summary must also be blocked
         assert!(state.parse_fcs_summary("../secret.fcs").is_err());
 
-        let binned = commands::accel_bin_2d(
-            vec![0.0, 5.0, 10.0],
-            vec![0.0, 5.0, 10.0],
+        let binned = bin_2d_parallel(
+            &[0.0, 5.0, 10.0],
+            &[0.0, 5.0, 10.0],
             None,
             16,
             Some((0.0, 10.0)),
@@ -747,18 +1139,41 @@ mod tests {
         .unwrap();
         assert_eq!(binned.total_binned, 3);
 
+        // C-6: IPC command must reject arbitrary config_dir overrides and empty targets
         let install_dir = tempfile::tempdir().unwrap();
-        let reports = commands::install_agent_configs(
-            vec![AgentTarget::ClaudeCode, AgentTarget::Codex],
+        assert!(commands::install_agent_configs_ipc(
+            vec![AgentTarget::ClaudeCode],
             Some(install_dir.path().display().to_string()),
-            Some(false),
+            Some(true),
+        )
+        .is_err());
+        assert!(commands::install_agent_configs_ipc(vec![], None, Some(true)).is_err());
+
+        // Internal test-only helper still works for isolated temp dir verification
+        let reports = agent_installer::install_targets_in_dir(
+            &[AgentTarget::ClaudeCode, AgentTarget::Codex],
+            install_dir.path(),
+            false,
         )
         .unwrap();
         assert_eq!(reports.len(), 2);
     }
 
     #[test]
-    fn opened_files_allowlist_blocks_arbitrary_reads_and_allows_os_opened_cytometry_files() {
+    fn window_label_guards_restrict_privileged_commands_to_main_and_allow_sync_from_plots() {
+        assert!(commands::ensure_main_window_label("main").is_ok());
+        assert!(commands::ensure_main_window_label("plot-abc123").is_err());
+        assert!(commands::ensure_main_window_label("evil").is_err());
+        assert!(commands::ensure_main_window_label("").is_err());
+
+        assert!(commands::ensure_sync_window_label("main").is_ok());
+        assert!(commands::ensure_sync_window_label("plot-abc123").is_ok());
+        assert!(commands::ensure_sync_window_label("plot-").is_err());
+        assert!(commands::ensure_sync_window_label("other").is_err());
+    }
+
+    #[test]
+    fn opened_files_allowlist_blocks_arbitrary_reads_symlinks_to_non_fcs_and_oversized_reads() {
         let dir = tempfile::tempdir().unwrap();
         let fcs_path = dir.path().join("donor1.fcs");
         let secret_path = dir.path().join("other.fcs");
@@ -777,6 +1192,24 @@ mod tests {
 
         // Unsupported file extension must be rejected by allowlist
         assert!(state.allowlist_opened_file(&unsupported_path).is_err());
+
+        // M-22: Symlink with .fcs name pointing to non-cytometry file must be rejected AFTER canonicalization
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let spoofed_link = dir.path().join("spoofed.fcs");
+            symlink(&unsupported_path, &spoofed_link).unwrap();
+            assert!(
+                state.allowlist_opened_file(&spoofed_link).is_err(),
+                "symlink to unsupported extension must be rejected after canonicalization"
+            );
+            assert!(
+                state
+                    .read_opened_file(&spoofed_link.display().to_string())
+                    .is_err(),
+                "read_opened_file must reject symlink to unsupported file"
+            );
+        }
 
         // Startup CLI args helper registers valid cytometry files and ignores flags / unsupported files
         let registered = register_startup_file_args(
@@ -800,22 +1233,62 @@ mod tests {
         assert!(state
             .read_opened_file(&secret_path.display().to_string())
             .is_err());
+
+        // M-22: Size limit cap rejects files exceeding max_bytes
+        assert!(state.read_opened_file_with_limit(&list[0].path, 4).is_err());
+        assert_eq!(
+            state
+                .read_opened_file_with_limit(&list[0].path, 64)
+                .unwrap(),
+            b"FCS3.1_TEST_BYTES"
+        );
     }
 
     #[test]
-    fn plot_window_validators_block_injection_and_allow_valid_queries() {
+    fn plot_window_validators_block_injection_cap_windows_and_allow_valid_queries() {
         assert!(commands::validate_plot_window_label("plot-sample0-gate1").is_ok());
+        assert!(commands::validate_plot_window_label("plot-").is_err());
         assert!(commands::validate_plot_window_label("main").is_err());
         assert!(commands::validate_plot_window_label("plot-../evil").is_err());
         assert!(commands::validate_plot_window_label("plot-bad space").is_err());
 
+        // M-23: Max open plot window cap
+        assert!(commands::ensure_plot_window_capacity(0).is_ok());
+        assert!(commands::ensure_plot_window_capacity(MAX_OPEN_PLOT_WINDOWS - 1).is_ok());
+        assert!(commands::ensure_plot_window_capacity(MAX_OPEN_PLOT_WINDOWS).is_err());
+
+        // Valid windowManager.ts queries (including percent-encoded JSON in tx/ty)
         let path = commands::build_plot_window_path("view=popout&sample=0&gate=cd4").unwrap();
         assert_eq!(
             path,
             PathBuf::from("index.html?view=popout&sample=0&gate=cd4")
         );
-        assert!(commands::build_plot_window_path("https://evil.example").is_err());
-        assert!(commands::build_plot_window_path("../etc/passwd").is_err());
-        assert!(commands::build_plot_window_path("/absolute").is_err());
+        let full_query = "view=popout&mode=plot&sample=0&session=abc-123&opener=def-456&gate=g1&x=FSC-A&y=CD3%2FFITC&type=density&tx=%7B%22kind%22%3A%22linear%22%7D&ty=%7B%22kind%22%3A%22asinh%22%7D";
+        assert!(commands::build_plot_window_path(full_query).is_ok());
+        assert_eq!(
+            commands::build_plot_window_path("").unwrap(),
+            PathBuf::from("index.html")
+        );
+
+        // Reject injection, unknown keys, fragments, NUL encoding, and oversized queries
+        for bad in [
+            "https://evil.example",
+            "../etc/passwd",
+            "/absolute",
+            "view=popout#fragment",
+            "view=popout&evilKey=1",
+            "view=popout&gate=cd4%00",
+            "view=popout&gate=cd4%ZZ",
+            "view=popout&gate=a/b",
+            "view=popout\nX-Test: 1",
+            "view=popout&gate=foo bar",
+        ] {
+            assert!(
+                commands::build_plot_window_path(bad).is_err(),
+                "build_plot_window_path MUST reject '{bad}'"
+            );
+        }
+        let oversized = format!("view=popout&gate={}", "a".repeat(MAX_PLOT_QUERY_LEN));
+        assert!(commands::build_plot_window_path(&oversized).is_err());
     }
 }

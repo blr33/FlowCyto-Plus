@@ -242,13 +242,19 @@ export function nudge(g: Shape, saved: View, current: View, key: string, step: n
     ),
   );
 }
+let activeGateDrags = 0;
+export function isGateDragging(): boolean {
+  return activeGateDrags > 0;
+}
 export function GateOverlay({
   gate,
+  parentId,
   studio: s,
   saved,
   current,
 }: {
   gate?: Shape;
+  parentId?: string | null;
   studio?: Studio;
   saved: View;
   current: View;
@@ -266,14 +272,59 @@ export function GateOverlay({
     moveBody: boolean;
     before: GateNode[];
     gate?: Shape;
+    pointerId: number;
+    el: HTMLDivElement;
   }>(null);
+  const studioRef = useRef(s);
+  studioRef.current = s;
+  const dragEditRef = useRef(false);
+
+  function cancelDrag(revert: boolean) {
+    const d = drag.current;
+    if (!d) return;
+    drag.current = null;
+    activeGateDrags = Math.max(0, activeGateDrags - 1);
+    setDraggingBody(false);
+    setPreview(undefined);
+    try {
+      if (d.el.hasPointerCapture(d.pointerId)) d.el.releasePointerCapture(d.pointerId);
+    } catch {
+      /* Element may already be detached. */
+    }
+    if (revert && d.gate && studioRef.current) {
+      dragEditRef.current = true;
+      studioRef.current.edit(d.gate, false, d.before);
+    }
+  }
+
   useEffect(() => {
     setPoints([]);
-    setPreview(undefined);
     setHoverBody(false);
-    setDraggingBody(false);
-    drag.current = null;
+    cancelDrag(true);
   }, [tool, s?.gateId]);
+
+  useEffect(() => {
+    if (dragEditRef.current) {
+      dragEditRef.current = false;
+      return;
+    }
+    // External gate tree change (e.g. Undo/Redo or remote sync) cancels any in-flight drag without reverting.
+    if (drag.current) cancelDrag(false);
+  }, [s?.gates]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && drag.current) {
+        e.preventDefault();
+        cancelDrag(true);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      cancelDrag(true);
+    };
+  }, []);
   function position(e: MouseEvent): Pt {
     const r = e.currentTarget.getBoundingClientRect(),
       clip = (v: number) => Math.max(0, Math.min(1, v));
@@ -284,7 +335,7 @@ export function GateOverlay({
     const base = {
       id: 'gate_' + Date.now(),
       name: tool[0].toUpperCase() + tool.slice(1) + ' ' + (s!.gates.length + 1),
-      parentId: s!.gate?.id ?? null,
+      parentId: parentId !== undefined ? parentId : (s!.gate?.id ?? null),
       xChannel: x,
       yChannel: y,
       xTransform: tx,
@@ -358,7 +409,17 @@ export function GateOverlay({
     const moveBody = tool === 'select' && index < 0 && !!gate && hitGateBody(gate, from, map);
     if (tool === 'select' && index < 0 && !moveBody) return;
     if (moveBody) setDraggingBody(true);
-    drag.current = { from, fromSaved: map(from, true), index, moveBody, before: s.gates, gate };
+    if (!drag.current) activeGateDrags++;
+    drag.current = {
+      from,
+      fromSaved: map(from, true),
+      index,
+      moveBody,
+      before: s.gates,
+      gate,
+      pointerId: e.pointerId,
+      el: e.currentTarget,
+    };
     e.currentTarget.setPointerCapture(e.pointerId);
   }
   function update(e: PointerEvent<HTMLDivElement>, end = false) {
@@ -375,15 +436,16 @@ export function GateOverlay({
       return;
     }
     if (d.gate && p[0] === d.from[0] && p[1] === d.from[1] && d.before === s.gates) {
-      if (end) {
-        drag.current = null;
-        setDraggingBody(false);
-      }
+      if (end) cancelDrag(false);
       return;
     }
-    if (d.moveBody && d.gate) s.edit(translateGate(d.gate, d.fromSaved, map(p, true)), end, d.before);
-    else if (d.index >= 0 && d.gate) s.edit(move(d.gate, d.index, map(p, true)), end, d.before);
-    else {
+    if (d.moveBody && d.gate) {
+      dragEditRef.current = true;
+      s.edit(translateGate(d.gate, d.fromSaved, map(p, true)), end, d.before);
+    } else if (d.index >= 0 && d.gate) {
+      dragEditRef.current = true;
+      s.edit(move(d.gate, d.index, map(p, true)), end, d.before);
+    } else {
       const g = shape(d.from, p);
       if (!end) setPreview(g);
       else if (
@@ -392,11 +454,7 @@ export function GateOverlay({
       )
         s.add(g);
     }
-    if (end) {
-      drag.current = null;
-      setDraggingBody(false);
-      setPreview(undefined);
-    }
+    if (end) cancelDrag(false);
   }
   return (
     <div
@@ -416,10 +474,7 @@ export function GateOverlay({
         if (!drag.current) setHoverBody(false);
       }}
       onPointerCancel={() => {
-        if (drag.current && s && gate) s.edit(drag.current.gate!, true, drag.current.before);
-        drag.current = null;
-        setDraggingBody(false);
-        setPreview(undefined);
+        cancelDrag(true);
       }}
       onDoubleClick={(e) => {
         if (s && tool === 'select' && gate) {

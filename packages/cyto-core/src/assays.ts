@@ -44,6 +44,9 @@ export function analyzeCellCycle(
     mask?: Uint8Array | null;
   } = {},
 ): CellCycleResult {
+  if (dataset.channels.length === 0) {
+    throw new Error('Dataset has no channels for cell cycle analysis');
+  }
   const dnaName =
     options.dnaChannel ??
     dataset.channels.find((c) => /^(PI-A|DAPI-A|DNA-PI-A|PI|DAPI|7-?AAD)/i.test(c.name) || /dna/i.test(c.stain))
@@ -70,6 +73,38 @@ export function analyzeCellCycle(
   const xMin = vals[Math.floor(0.005 * (n - 1))];
   const xMax = vals[Math.floor(0.995 * (n - 1))];
   const bins = 180;
+
+  // Constant or zero-spread DNA signal: single diploid G0/G1 population (100% G0/G1, 0% S, 0% G2/M)
+  if (xMax - xMin <= 1e-6 * Math.max(1, Math.abs(xMin))) {
+    const mu1 = vals[Math.floor(n / 2)];
+    const mu2 = 2 * mu1;
+    const fitCurve = [
+      {
+        x: Number(mu1.toFixed(1)),
+        observed: n,
+        fitted: n,
+        g0g1: n,
+        s: 0,
+        g2m: 0,
+      },
+    ];
+    return {
+      dnaChannel: dataset.channels[chIdx].name,
+      totalEvents: n,
+      pctG0G1: 100,
+      pctS: 0,
+      pctG2M: 0,
+      g0g1Mean: Number(mu1.toFixed(2)),
+      g0g1Sd: 0,
+      g2mMean: Number(mu2.toFixed(2)),
+      g2mSd: 0,
+      g2g1Ratio: 2,
+      cvG1: 0,
+      cvG2M: 0,
+      fitCurve,
+    };
+  }
+
   const binWidth = Math.max(1e-6, (xMax - xMin) / bins);
   const hist = new Float64Array(bins);
   for (let i = 0; i < n; i++) {
@@ -121,7 +156,7 @@ export function analyzeCellCycle(
       g2Bin = i;
     }
   }
-  let mu2 = binCenter(g2Bin);
+  let mu2 = Math.max(1.75 * mu1, Math.min(2.25 * mu1, binCenter(g2Bin)));
   let rightHalf = g2Bin;
   while (rightHalf < bins - 1 && smooth[rightHalf] > g2PeakVal * 0.5) rightHalf++;
   let sd2 = Math.max(
@@ -174,6 +209,8 @@ export function analyzeCellCycle(
       const candidateMu2 = numMu2 / sum2;
       // Keep G2/M physically anchored near diploid doubling ratio [1.75, 2.25]
       mu2 = Math.max(1.75 * mu1, Math.min(2.25 * mu1, candidateMu2));
+    } else {
+      mu2 = Math.max(1.75 * mu1, Math.min(2.25 * mu1, mu2));
     }
 
     for (let b = 0; b < bins; b++) {
@@ -188,7 +225,11 @@ export function analyzeCellCycle(
       numVar2 += ((count * p2) / tot) * (x - mu2) ** 2;
     }
     if (sum1 > 10) sd1 = Math.max(mu1 * 0.02, Math.min(mu1 * 0.2, Math.sqrt(numVar1 / sum1)));
-    if (sum2 > 10) sd2 = Math.max(mu2 * 0.02, Math.min(mu2 * 0.2, Math.sqrt(numVar2 / sum2)));
+    if (sum2 > 10) {
+      sd2 = Math.max(mu2 * 0.02, Math.min(mu2 * 0.2, Math.sqrt(numVar2 / sum2)));
+    } else {
+      sd2 = Math.max(sd1, sd2);
+    }
   }
 
   const sSdFinal = 0.5 * (sd1 + sd2);
@@ -239,6 +280,27 @@ export function analyzeProliferation(
     undividedPeak?: number;
   } = {},
 ): ProliferationResult {
+  if (dataset.channels.length === 0) {
+    throw new Error('Dataset has no channels for proliferation analysis');
+  }
+  if (
+    options.undividedPeak !== undefined &&
+    (!Number.isFinite(options.undividedPeak) || options.undividedPeak <= 0)
+  ) {
+    throw new Error(
+      `Invalid undividedPeak (${options.undividedPeak}): must be finite and > 0`,
+    );
+  }
+  if (
+    options.maxGenerations !== undefined &&
+    (!Number.isInteger(options.maxGenerations) ||
+      options.maxGenerations < 1 ||
+      options.maxGenerations > 32)
+  ) {
+    throw new Error(
+      `Invalid maxGenerations (${options.maxGenerations}): must be an integer between 1 and 32`,
+    );
+  }
   const dyeName =
     options.dyeChannel ??
     dataset.channels.find((c) => /cfse|ctv|celltrace/i.test(`${c.name} ${c.stain}`))?.name ??
@@ -389,16 +451,40 @@ export function analyzeProliferation(
 /** Evaluate 4-parameter logistic (4PL) standard curve: y = d + (a - d) / (1 + (x/c)^b). */
 export function evaluate4PL(x: number, params: FourPLParams): number {
   const { a, b, c, d } = params;
+  if (
+    !Number.isFinite(a) ||
+    !Number.isFinite(b) ||
+    !Number.isFinite(c) ||
+    !Number.isFinite(d) ||
+    c <= 0
+  ) {
+    return Number.NaN;
+  }
+  if (Number.isNaN(x)) return Number.NaN;
   if (x <= 0) return a;
+  if (!Number.isFinite(x)) {
+    return b > 0 ? d : b < 0 ? a : 0.5 * (a + d);
+  }
   return d + (a - d) / (1 + Math.pow(x / c, b));
 }
 
 /** Invert 4PL curve to interpolate analyte concentration from reporter MFI y. */
 export function interpolate4PL(y: number, params: FourPLParams): number | undefined {
   const { a, b, c, d } = params;
+  if (
+    !Number.isFinite(y) ||
+    !Number.isFinite(a) ||
+    !Number.isFinite(b) ||
+    !Number.isFinite(c) ||
+    !Number.isFinite(d) ||
+    b === 0 ||
+    c <= 0
+  ) {
+    return undefined;
+  }
   const lo = Math.min(a, d);
   const hi = Math.max(a, d);
-  if (y <= lo || y >= hi || b === 0 || c <= 0) return undefined;
+  if (y <= lo || y >= hi) return undefined;
   const ratio = (a - y) / (y - d);
   if (ratio <= 0) return undefined;
   return c * Math.pow(ratio, 1 / b);
@@ -421,6 +507,9 @@ export function analyzeMultiplexBeads(
     mask?: Uint8Array | null;
   } = {},
 ): BeadAssayResult {
+  if (dataset.channels.length === 0) {
+    throw new Error('Dataset has no channels for multiplex bead analysis');
+  }
   const apcName =
     options.apcChannel ??
     dataset.channels.find((c) => /apc|bead/i.test(`${c.name} ${c.stain}`))?.name ??
@@ -453,6 +542,9 @@ export function analyzeMultiplexBeads(
   }
   const n = indices.length;
   const k = options.analyteCount ?? options.analyteNames?.length ?? 6;
+  if (!Number.isInteger(k) || k < 1) {
+    throw new Error(`Invalid analyteCount (${k}): must be a positive integer`);
+  }
   if (n < k) {
     throw new Error(`Insufficient bead events (${n}) for ${k} analytes`);
   }

@@ -16,8 +16,16 @@ export function CompensationEditor() {
     { study } = s,
     { model } = study;
   const [spread, toggle] = useState(false);
-  const comp =
-    study.comp ?? (s.sample.raw.spillover ? buildCompensationMatrix(s.sample.raw.spillover) : undefined);
+  let comp: CompensationMatrix | undefined = study.comp;
+  let compError: string | undefined;
+  if (!comp && s.sample.raw.spillover) {
+    try {
+      comp = buildCompensationMatrix(s.sample.raw.spillover);
+    } catch (e) {
+      compError = e instanceof Error ? e.message : String(e);
+    }
+  }
+  const rawSpillover = !comp && compError ? s.sample.raw.spillover : undefined;
   const ssm = useResult(
     async () => (spread && comp ? (comp.ssm ?? (await run('ssm', study, comp))) : undefined),
     [study, spread],
@@ -28,15 +36,38 @@ export function CompensationEditor() {
       s.setStudy(next);
       s.notify('Recomputed from raw events');
     });
-  const rows = model?.detectors ?? comp?.channels,
-    cols = model?.endmembers ?? comp?.channels;
-  const values = model?.signatures ?? (spread ? ssm.value : comp?.spillover);
+  const rows = model?.detectors ?? comp?.channels ?? rawSpillover?.channels,
+    cols = model?.endmembers ?? comp?.channels ?? rawSpillover?.channels;
+  const values = model?.signatures ?? (spread ? ssm.value : (comp?.spillover ?? rawSpillover?.matrix));
   const edit = (i: number, j: number, value: string) => {
     if (!value.trim() || !Number.isFinite(Number(value)) || !values) return;
     const matrix = values.map((r) => [...r]);
     matrix[i][j] = Number(value);
     if (model) update({ ...model, signatures: matrix });
     else if (comp) update({ ...comp, spillover: matrix });
+    else if (rawSpillover) {
+      update({
+        id: 'comp_manual_' + Date.now(),
+        name: 'Edited Spillover',
+        channels: [...rawSpillover.channels],
+        spillover: matrix,
+        inverse: matrix,
+        conditionNumber: 1,
+      });
+    }
+  };
+  const resetToIdentity = () => {
+    const ch = comp?.channels ?? rawSpillover?.channels;
+    if (!ch) return;
+    const eye = ch.map((_, i) => ch.map((__, j) => (i === j ? 1 : 0)));
+    update({
+      id: 'comp_identity_' + Date.now(),
+      name: 'Identity Compensation',
+      channels: [...ch],
+      spillover: eye,
+      inverse: eye,
+      conditionNumber: 1,
+    });
   };
   return (
     <div className="page">
@@ -84,14 +115,32 @@ export function CompensationEditor() {
                 <button className={!spread ? 'active' : ''} onClick={() => toggle(false)}>
                   Spillover
                 </button>
-                <button data-testid="ssm" className={spread ? 'active' : ''} onClick={() => toggle(true)}>
+                <button
+                  data-testid="ssm"
+                  className={spread ? 'active' : ''}
+                  disabled={!comp}
+                  onClick={() => toggle(true)}
+                >
                   Spillover Spreading Matrix (SSM)
                 </button>
                 {!study.comp && comp && <button onClick={() => update(comp)}>Apply embedded matrix</button>}
+                {compError && (
+                  <button data-testid="reset-identity" onClick={resetToIdentity}>
+                    Reset to Identity
+                  </button>
+                )}
               </>
             )}
-            <code>Condition number {num((model ?? comp)!.conditionNumber, 2)}</code>
+            <code>
+              Condition number {model || comp ? num((model ?? comp)!.conditionNumber, 2) : 'Singular'}
+            </code>
           </div>
+          {compError && (
+            <p className="warn" role="alert" data-testid="comp-error">
+              Embedded spillover matrix is invalid or singular ({compError}). Edit values below or reset to
+              identity.
+            </p>
+          )}
           {!model && comp && comp.channels.length > 1 && (
             <Preview key={comp.channels.join('|')} comp={comp} />
           )}

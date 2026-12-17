@@ -35,7 +35,11 @@ export function isAllowedOrigin(rawOrigin: string | string[] | undefined): boole
   // Reject comma-separated duplicate origins or whitespace/userinfo tricks
   if (/[\s,@\\]/.test(trimmed)) return false;
 
-  if (trimmed === 'tauri://localhost' || trimmed === 'https://tauri.localhost') {
+  if (
+    trimmed === 'tauri://localhost' ||
+    trimmed === 'https://tauri.localhost' ||
+    trimmed === 'http://tauri.localhost'
+  ) {
     return true;
   }
 
@@ -102,7 +106,9 @@ export function verifyBearerToken(
   authHeader: string | string[] | undefined,
   expectedToken: string | undefined,
 ): boolean {
-  if (!expectedToken) return true;
+  if (expectedToken === undefined) return true;
+  // Fail closed when token is configured as empty or whitespace-only (e.g. FLOWCYTO_MCP_TOKEN="").
+  if (expectedToken.trim().length === 0) return false;
   if (!authHeader || Array.isArray(authHeader)) return false;
   const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
   if (!match) return false;
@@ -120,16 +126,27 @@ export function resolveSafeWorkspacePath(rootDir: string, userPath: string): str
   if (!userPath || userPath.includes('\0')) {
     throw new SecurityError('Invalid file path: empty or contains NUL byte', 400);
   }
-  const canonicalRoot = fs.existsSync(rootDir)
-    ? fs.realpathSync(rootDir)
-    : path.resolve(rootDir);
+  const rawRoot = path.resolve(rootDir);
+  const canonicalRoot = fs.existsSync(rawRoot) ? fs.realpathSync(rawRoot) : rawRoot;
 
-  const candidate = path.isAbsolute(userPath)
+  let candidate = path.isAbsolute(userPath)
     ? path.resolve(userPath)
     : path.resolve(canonicalRoot, userPath);
 
   const isInside = (target: string): boolean =>
     target === canonicalRoot || target.startsWith(canonicalRoot + path.sep);
+
+  // If rootDir itself traverses a symlink (e.g. macOS /tmp -> /private/tmp) and the caller
+  // supplied an absolute path through that same symlinked root, map it onto canonicalRoot
+  // before containment checks (all subsequent lstat/realpath checks still enforce containment).
+  if (
+    !isInside(candidate) &&
+    path.isAbsolute(userPath) &&
+    rawRoot !== canonicalRoot &&
+    (candidate === rawRoot || candidate.startsWith(rawRoot + path.sep))
+  ) {
+    candidate = path.join(canonicalRoot, path.relative(rawRoot, candidate));
+  }
 
   if (!isInside(candidate)) {
     throw new SecurityError(

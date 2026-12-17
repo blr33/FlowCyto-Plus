@@ -264,6 +264,8 @@ export function parseGatingMlGateNode(
 
   const baseMeta = { proposedBy: 'gatingml' as const };
 
+  const VALID_QUADRANT_REGIONS = new Set<QuadrantRegion>(['Q1', 'Q2', 'Q3', 'Q4']);
+
   if (local === 'PolygonGate') {
     const dims = findChildren(node, 'dimension');
     const xChannel = dims[0] ? getDimName(dims[0]) : 'FSC-A';
@@ -271,11 +273,23 @@ export function parseGatingMlGateNode(
     const vertices: Array<[number, number]> = [];
     for (const v of findChildren(node, 'vertex')) {
       const coords = findChildren(v, 'coordinate');
-      if (coords.length >= 2) {
-        const x = Number.parseFloat(getAttr(coords[0], 'value') ?? '0');
-        const y = Number.parseFloat(getAttr(coords[1], 'value') ?? '0');
-        vertices.push([x, y]);
+      if (coords.length < 2) {
+        throw new Error(`Invalid PolygonGate "${rawId}": vertex missing 2 coordinates`);
       }
+      const xRaw = getAttr(coords[0], 'value');
+      const yRaw = getAttr(coords[1], 'value');
+      if (xRaw === undefined || yRaw === undefined) {
+        throw new Error(`Invalid PolygonGate "${rawId}": vertex coordinate missing value`);
+      }
+      const x = Number.parseFloat(xRaw);
+      const y = Number.parseFloat(yRaw);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        throw new Error(`Invalid PolygonGate "${rawId}": non-finite vertex coordinate (${xRaw}, ${yRaw})`);
+      }
+      vertices.push([x, y]);
+    }
+    if (vertices.length < 3) {
+      throw new Error(`Invalid PolygonGate "${rawId}": expected at least 3 vertices, got ${vertices.length}`);
     }
     const g: PolygonGateNode = {
       id: rawId,
@@ -294,10 +308,21 @@ export function parseGatingMlGateNode(
 
   if (local === 'RectangleGate') {
     const dims = findChildren(node, 'dimension');
+    if (dims.length === 0) {
+      throw new Error(`Invalid RectangleGate "${rawId}": missing <dimension>`);
+    }
     if (dims.length === 1) {
       const xChannel = getDimName(dims[0]);
-      const min = Number.parseFloat(getAttr(dims[0], 'min') ?? '-Infinity');
-      const max = Number.parseFloat(getAttr(dims[0], 'max') ?? 'Infinity');
+      const rawMin = getAttr(dims[0], 'min');
+      const rawMax = getAttr(dims[0], 'max');
+      const min = rawMin !== undefined ? Number.parseFloat(rawMin) : -Infinity;
+      const max = rawMax !== undefined ? Number.parseFloat(rawMax) : Infinity;
+      if (Number.isNaN(min) || Number.isNaN(max)) {
+        throw new Error(`Invalid RectangleGate "${rawId}": NaN bound`);
+      }
+      if (min > max) {
+        throw new Error(`Invalid RectangleGate "${rawId}": min (${min}) > max (${max})`);
+      }
       const g: RangeGateNode = {
         id: rawId,
         name,
@@ -324,6 +349,12 @@ export function parseGatingMlGateNode(
     const xMax = rawXMax !== undefined ? Number.parseFloat(rawXMax) : defaultMax;
     const yMin = rawYMin !== undefined ? Number.parseFloat(rawYMin) : defaultMin;
     const yMax = rawYMax !== undefined ? Number.parseFloat(rawYMax) : defaultMax;
+    if (Number.isNaN(xMin) || Number.isNaN(xMax) || Number.isNaN(yMin) || Number.isNaN(yMax)) {
+      throw new Error(`Invalid RectangleGate "${rawId}": NaN bound`);
+    }
+    if (xMin > xMax || yMin > yMax) {
+      throw new Error(`Invalid RectangleGate "${rawId}": inverted bounds`);
+    }
     const g: RectangleGateNode = {
       id: rawId,
       name,
@@ -344,24 +375,62 @@ export function parseGatingMlGateNode(
 
   if (local === 'EllipsoidGate') {
     const dims = findChildren(node, 'dimension');
-    const xChannel = dims[0] ? getDimName(dims[0]) : 'FSC-A';
-    const yChannel = dims[1] ? getDimName(dims[1]) : 'SSC-A';
+    if (dims.length < 2) {
+      throw new Error(`Invalid EllipsoidGate "${rawId}": expected 2 <dimension> elements`);
+    }
+    const xChannel = getDimName(dims[0]);
+    const yChannel = getDimName(dims[1]);
 
     const meanNode = findChild(node, 'mean');
     const meanCoords = meanNode ? findChildren(meanNode, 'coordinate') : [];
-    const cx = Number.parseFloat(getAttr(meanCoords[0] ?? node, 'value') ?? '0');
-    const cy = Number.parseFloat(getAttr(meanCoords[1] ?? node, 'value') ?? '0');
+    if (meanCoords.length < 2) {
+      throw new Error(`Invalid EllipsoidGate "${rawId}": missing <mean> coordinates`);
+    }
+    const cxRaw = getAttr(meanCoords[0], 'value');
+    const cyRaw = getAttr(meanCoords[1], 'value');
+    if (cxRaw === undefined || cyRaw === undefined) {
+      throw new Error(`Invalid EllipsoidGate "${rawId}": missing <mean> coordinate values`);
+    }
+    const cx = Number.parseFloat(cxRaw);
+    const cy = Number.parseFloat(cyRaw);
 
     const covNode = findChild(node, 'covarianceMatrix');
     const rows = covNode ? findChildren(covNode, 'row') : [];
     const r0 = rows[0] ? findChildren(rows[0], 'entry') : [];
     const r1 = rows[1] ? findChildren(rows[1], 'entry') : [];
-    const c00 = Number.parseFloat(getAttr(r0[0] ?? node, 'value') ?? '1');
-    const c01 = Number.parseFloat(getAttr(r0[1] ?? node, 'value') ?? '0');
-    const c11 = Number.parseFloat(getAttr(r1[1] ?? node, 'value') ?? '1');
+    if (rows.length < 2 || r0.length < 2 || r1.length < 2) {
+      throw new Error(`Invalid EllipsoidGate "${rawId}": missing 2x2 <covarianceMatrix>`);
+    }
+    const c00Raw = getAttr(r0[0], 'value');
+    const c01Raw = getAttr(r0[1], 'value');
+    const c11Raw = getAttr(r1[1], 'value');
+    if (c00Raw === undefined || c01Raw === undefined || c11Raw === undefined) {
+      throw new Error(`Invalid EllipsoidGate "${rawId}": missing covariance matrix entry values`);
+    }
+    const c00 = Number.parseFloat(c00Raw);
+    const c01 = Number.parseFloat(c01Raw);
+    const c11 = Number.parseFloat(c11Raw);
 
     const distNode = findChild(node, 'distanceSquare');
-    const distSq = Number.parseFloat(getAttr(distNode ?? node, 'value') ?? '1') || 1;
+    const distRaw = distNode ? getAttr(distNode, 'value') : undefined;
+    if (distRaw === undefined) {
+      throw new Error(`Invalid EllipsoidGate "${rawId}": missing <distanceSquare>`);
+    }
+    const distSq = Number.parseFloat(distRaw);
+
+    if (
+      !Number.isFinite(cx) ||
+      !Number.isFinite(cy) ||
+      !Number.isFinite(c00) ||
+      !Number.isFinite(c01) ||
+      !Number.isFinite(c11) ||
+      !Number.isFinite(distSq)
+    ) {
+      throw new Error(`Invalid EllipsoidGate "${rawId}": non-finite numeric parameter`);
+    }
+    if (distSq <= 0 || c00 <= 0 || c11 <= 0 || c00 * c11 - c01 * c01 <= 0) {
+      throw new Error(`Invalid EllipsoidGate "${rawId}": covariance matrix must be positive definite and distanceSquare > 0`);
+    }
     const { rx, ry, angleRad } = covarianceToEllipse(c00, c01, c11, distSq);
 
     const g: EllipseGateNode = {
@@ -383,27 +452,86 @@ export function parseGatingMlGateNode(
     return [g];
   }
 
-  if (local === 'QuadrantGate') {
+  if (local === 'QuadrantGate' || local === 'CurlyQuad') {
+    // FlowJo <CurlyQuad> may contain polygon vertices instead of dividers
+    if (local === 'CurlyQuad') {
+      const verts = findChildren(node, 'vertex');
+      if (verts.length > 0) {
+        return parseGatingMlGateNode(
+          { ...node, localName: 'PolygonGate' },
+          overrideId,
+          overrideParentId,
+          overrideName,
+        );
+      }
+    }
+
     const dividers = findChildren(node, 'divider');
     const divMap = new Map<string, { channel: string; value: number; axis: 0 | 1 }>();
     dividers.forEach((d, idx) => {
       const did = getAttr(d, 'id') ?? `d${idx}`;
       const fcsDim = findChild(d, 'fcs-dimension');
-      const channel = fcsDim ? getAttr(fcsDim, 'name') ?? '' : '';
+      const channel = fcsDim ? getAttr(fcsDim, 'name') ?? '' : getAttr(d, 'name') ?? '';
       const valNode = findChild(d, 'value');
-      const value = Number.parseFloat(valNode?.text ?? '0');
+      const valStr = valNode?.text ?? getAttr(d, 'value') ?? '';
+      const value = Number.parseFloat(valStr);
+      if (!Number.isFinite(value)) {
+        throw new Error(`Invalid ${local} "${rawId}": non-finite divider value "${valStr}"`);
+      }
       divMap.set(did, { channel, value, axis: idx === 0 ? 0 : 1 });
     });
 
-    const d0 = dividers[0] ? divMap.get(getAttr(dividers[0], 'id') ?? 'd0') : undefined;
-    const d1 = dividers[1] ? divMap.get(getAttr(dividers[1], 'id') ?? 'd1') : undefined;
-    const xChannel = d0?.channel ?? 'X';
-    const yChannel = d1?.channel ?? 'Y';
-    const cx = d0?.value ?? 0;
-    const cy = d1?.value ?? 0;
+    let xChannel: string;
+    let yChannel: string;
+    let cx: number;
+    let cy: number;
+
+    if (dividers.length >= 2) {
+      const d0 = divMap.get(getAttr(dividers[0], 'id') ?? 'd0')!;
+      const d1 = divMap.get(getAttr(dividers[1], 'id') ?? 'd1')!;
+      xChannel = d0.channel || 'X';
+      yChannel = d1.channel || 'Y';
+      cx = d0.value;
+      cy = d1.value;
+    } else if (local === 'CurlyQuad') {
+      // FlowJo CurlyQuad attribute / dimension style fallback
+      const dims = findChildren(node, 'dimension');
+      xChannel =
+        (dims[0] ? getDimName(dims[0]) : undefined) ??
+        getAttr(node, 'xAxisName') ??
+        getAttr(node, 'xChannel') ??
+        '';
+      yChannel =
+        (dims[1] ? getDimName(dims[1]) : undefined) ??
+        getAttr(node, 'yAxisName') ??
+        getAttr(node, 'yChannel') ??
+        '';
+      const cxRaw =
+        getAttr(node, 'x') ??
+        getAttr(node, 'cx') ??
+        getAttr(node, 'xPosition') ??
+        (dims[0] ? getAttr(dims[0], 'min') ?? getAttr(dims[0], 'max') : undefined);
+      const cyRaw =
+        getAttr(node, 'y') ??
+        getAttr(node, 'cy') ??
+        getAttr(node, 'yPosition') ??
+        (dims[1] ? getAttr(dims[1], 'min') ?? getAttr(dims[1], 'max') : undefined);
+      cx = cxRaw !== undefined ? Number.parseFloat(cxRaw) : NaN;
+      cy = cyRaw !== undefined ? Number.parseFloat(cyRaw) : NaN;
+      if (!xChannel || !yChannel || !Number.isFinite(cx) || !Number.isFinite(cy)) {
+        throw new Error(`Invalid CurlyQuad "${rawId}": missing channels or finite center coordinates`);
+      }
+    } else {
+      throw new Error(`Invalid QuadrantGate "${rawId}": expected at least 2 <divider> elements`);
+    }
 
     const quads = findChildren(node, 'Quadrant');
     if (quads.length === 0) {
+      const explicitRegion = getAttr(node, 'region') ?? getAttr(node, 'quadrant');
+      if (explicitRegion !== undefined && !VALID_QUADRANT_REGIONS.has(explicitRegion as QuadrantRegion)) {
+        throw new Error(`Invalid ${local} "${rawId}": invalid quadrant region "${explicitRegion}"`);
+      }
+      const region: QuadrantRegion = (explicitRegion as QuadrantRegion | undefined) ?? 'Q2';
       return [
         {
           id: rawId,
@@ -414,7 +542,7 @@ export function parseGatingMlGateNode(
           yChannel,
           cx,
           cy,
-          region: 'Q2',
+          region,
           color: customColor,
           coordinateSpace,
           metadata: baseMeta,
@@ -422,25 +550,50 @@ export function parseGatingMlGateNode(
       ];
     }
 
-    return quads.map((q) => {
-      const qid = overrideId ?? getAttr(q, 'id') ?? rawId;
-      const explicitRegion = getAttr(q, 'region') as QuadrantRegion | undefined;
-      let region: QuadrantRegion = explicitRegion ?? 'Q2';
+    const seenQids = new Set<string>();
+    return quads.map((q, qIdx) => {
+      const explicitRegion = getAttr(q, 'region');
+      if (explicitRegion !== undefined && !VALID_QUADRANT_REGIONS.has(explicitRegion as QuadrantRegion)) {
+        throw new Error(`Invalid ${local} "${rawId}": invalid quadrant region "${explicitRegion}"`);
+      }
+      let region: QuadrantRegion = (explicitRegion as QuadrantRegion | undefined) ?? 'Q2';
       if (!explicitRegion) {
         let xHi = true;
         let yHi = true;
         for (const p of findChildren(q, 'position')) {
           const ref = getAttr(p, 'divider_ref') ?? '';
-          const loc = Number.parseFloat(getAttr(p, 'location') ?? '0');
+          const locStr = getAttr(p, 'location');
+          if (locStr === undefined) {
+            throw new Error(`Invalid ${local} "${rawId}": quadrant position missing location`);
+          }
+          const loc = Number.parseFloat(locStr);
+          if (!Number.isFinite(loc)) {
+            throw new Error(`Invalid ${local} "${rawId}": non-finite quadrant position "${locStr}"`);
+          }
           const info = divMap.get(ref);
           if (info?.axis === 0) xHi = loc >= info.value;
           if (info?.axis === 1) yHi = loc >= info.value;
         }
         region = xHi ? (yHi ? 'Q2' : 'Q3') : yHi ? 'Q1' : 'Q4';
       }
+      const qAttrId = getAttr(q, 'id');
+      let qid =
+        quads.length === 1
+          ? (overrideId ?? qAttrId ?? rawId)
+          : (qAttrId ?? `${overrideId ?? rawId}_${region}`);
+      if (seenQids.has(qid)) {
+        qid = `${qid}_${region}_${qIdx + 1}`;
+      }
+      seenQids.add(qid);
+      const qName =
+        quads.length === 1
+          ? (overrideName ?? customName ?? qid)
+          : overrideName
+            ? `${overrideName} (${region})`
+            : (qAttrId ?? `${customName ?? rawId} (${region})`);
       const g: QuadrantGateNode = {
         id: qid,
-        name: overrideName ?? customName ?? qid,
+        name: qName,
         parentId,
         type: 'quadrant',
         xChannel,
@@ -461,12 +614,13 @@ export function parseGatingMlGateNode(
     const orNode = findChild(node, 'or');
     const notNode = findChild(node, 'not');
     const opNode = andNode ?? orNode ?? notNode;
+    if (!opNode) {
+      throw new Error(`Invalid BooleanGate "${rawId}": missing <and>, <or>, or <not> element`);
+    }
     const op: BooleanGateNode['op'] = andNode ? 'AND' : orNode ? 'OR' : 'NOT';
-    const refs = opNode
-      ? findChildren(opNode, 'gateReference')
-          .map((r) => getAttr(r, 'ref') ?? '')
-          .filter((r) => r.length > 0)
-      : [];
+    const refs = findChildren(opNode, 'gateReference')
+      .map((r) => getAttr(r, 'ref') ?? '')
+      .filter((r) => r.length > 0);
     const g: BooleanGateNode = {
       id: rawId,
       name,

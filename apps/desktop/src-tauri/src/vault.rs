@@ -9,6 +9,29 @@ use thiserror::Error;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+pub const MAX_FCS_PAR: usize = 4096;
+pub const MAX_FCS_TEXT_BYTES: u64 = 16 * 1024 * 1024;
+
+fn validate_workspace_extension(path: &Path) -> Result<(), VaultError> {
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| {
+            VaultError::InvalidPath(format!(
+                "workspace file must end with .flowcyto.json: {}",
+                path.display()
+            ))
+        })?;
+    let lower = file_name.to_ascii_lowercase();
+    if !lower.ends_with(".flowcyto.json") || lower == ".flowcyto.json" {
+        return Err(VaultError::InvalidPath(format!(
+            "workspace file must end with .flowcyto.json: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Error)]
 pub enum VaultError {
     #[error("path escapes vault boundary: {0}")]
@@ -307,12 +330,14 @@ impl WorkspaceVault {
         Ok(target)
     }
 
-    /// Reads and parses a `.flowcyto.json` (or JSON) workspace file inside the vault.
+    /// Reads and parses a `.flowcyto.json` workspace file inside the vault.
     pub fn read_workspace(
         &self,
         rel_path: impl AsRef<Path>,
     ) -> Result<serde_json::Value, VaultError> {
+        validate_workspace_extension(rel_path.as_ref())?;
         let target = self.resolve_contained(rel_path.as_ref())?;
+        validate_workspace_extension(&target)?;
         if !target.exists() {
             return Err(VaultError::NotFound(
                 rel_path.as_ref().display().to_string(),
@@ -329,12 +354,9 @@ impl WorkspaceVault {
         rel_path: impl AsRef<Path>,
         workspace: &serde_json::Value,
     ) -> Result<PathBuf, VaultError> {
-        let name = rel_path.as_ref().to_string_lossy();
-        if !name.ends_with(".flowcyto.json") && !name.ends_with(".json") {
-            return Err(VaultError::InvalidPath(format!(
-                "workspace file must end with .flowcyto.json or .json: {name}"
-            )));
-        }
+        validate_workspace_extension(rel_path.as_ref())?;
+        let target = self.resolve_contained(rel_path.as_ref())?;
+        validate_workspace_extension(&target)?;
         let mut serialized = serde_json::to_string_pretty(workspace)?;
         serialized.push('\n');
         self.write_bytes_atomic(rel_path, serialized.as_bytes())
@@ -479,7 +501,16 @@ impl WorkspaceVault {
             ));
         }
 
-        let text_len = (text_end - text_start + 1) as usize;
+        let text_len_u64 = (text_end - text_start)
+            .checked_add(1)
+            .ok_or_else(|| VaultError::FcsFormat("TEXT segment length overflow".to_string()))?;
+        if text_len_u64 > MAX_FCS_TEXT_BYTES {
+            return Err(VaultError::FcsFormat(format!(
+                "TEXT segment exceeds maximum allowed size of {MAX_FCS_TEXT_BYTES} bytes"
+            )));
+        }
+        let text_len = usize::try_from(text_len_u64)
+            .map_err(|_| VaultError::FcsFormat("TEXT segment length overflow".to_string()))?;
         let mut text_buf = vec![0u8; text_len];
         reader.seek(SeekFrom::Start(text_start))?;
         reader.read_exact(&mut text_buf)?;
@@ -502,6 +533,11 @@ impl WorkspaceVault {
             .trim()
             .parse()
             .map_err(|_| VaultError::FcsFormat("invalid $PAR".to_string()))?;
+        if par == 0 || par > MAX_FCS_PAR {
+            return Err(VaultError::FcsFormat(format!(
+                "$PAR must be in 1..={MAX_FCS_PAR}, got {par}"
+            )));
+        }
 
         let tot: usize = keywords
             .get("$TOT")
@@ -546,7 +582,11 @@ impl WorkspaceVault {
             .and_then(|n| n.checked_mul(4))
             .ok_or_else(|| VaultError::FcsFormat("DATA size overflow".to_string()))?;
 
-        if data_start + expected_bytes > file_len {
+        let data_end_exclusive = data_start
+            .checked_add(expected_bytes)
+            .ok_or_else(|| VaultError::FcsFormat("DATA offset overflow".to_string()))?;
+
+        if data_end_exclusive > file_len {
             return Err(VaultError::FcsFormat(
                 "FCS DATA segment truncated before $TOT events".to_string(),
             ));
@@ -784,5 +824,82 @@ mod tests {
         assert_eq!(c3[1], vec![50.5]);
 
         assert!(stream.read_chunk_columnar(2).unwrap().is_none());
+    }
+
+    #[test]
+    fn workspace_read_and_write_require_flowcyto_json_extension() {
+        let dir = tempdir().unwrap();
+        let vault = WorkspaceVault::open(dir.path()).unwrap();
+        let sample = serde_json::json!({"schemaVersion": 1});
+
+        // Write a plain .json file directly on disk inside the vault.
+        vault
+            .write_bytes_atomic("package.json", br#"{"secret": true}"#)
+            .unwrap();
+
+        for bad in ["package.json", "config.json", ".flowcyto.json", "notes.txt"] {
+            assert!(
+                matches!(vault.write_workspace(bad, &sample), Err(VaultError::InvalidPath(_))),
+                "write_workspace must reject '{bad}'"
+            );
+            assert!(
+                matches!(vault.read_workspace(bad), Err(VaultError::InvalidPath(_))),
+                "read_workspace must reject '{bad}'"
+            );
+        }
+
+        vault
+            .write_workspace("valid.flowcyto.json", &sample)
+            .unwrap();
+        assert_eq!(vault.read_workspace("valid.flowcyto.json").unwrap(), sample);
+    }
+
+    #[test]
+    fn fcs_stream_rejects_excessive_par_zero_par_and_data_offset_overflow() {
+        let dir = tempdir().unwrap();
+        let vault = WorkspaceVault::open(dir.path()).unwrap();
+
+        let make_raw_fcs = |text: &str| -> Vec<u8> {
+            let text_start = 64usize;
+            let text_bytes = text.as_bytes();
+            let text_end = text_start + text_bytes.len() - 1;
+            let header = format!(
+                "FCS3.1    {:>8}{:>8}{:>8}{:>8}{:>8}{:>8}",
+                text_start, text_end, 0, 0, 0, 0
+            );
+            let mut buf = vec![b' '; text_end + 1];
+            buf[..header.len()].copy_from_slice(header.as_bytes());
+            buf[text_start..=text_end].copy_from_slice(text_bytes);
+            buf
+        };
+
+        // $PAR > 4096 with $TOT=0 must be rejected before allocating channel vectors.
+        let huge_par = make_raw_fcs("/$DATATYPE/F/$PAR/9999999/$TOT/0/$BEGINDATA/64/$ENDDATA/64/");
+        vault.write_bytes_atomic("huge_par.fcs", &huge_par).unwrap();
+        assert!(matches!(
+            vault.open_fcs_stream("huge_par.fcs"),
+            Err(VaultError::FcsFormat(_))
+        ));
+
+        // $PAR == 0 must be rejected.
+        let zero_par = make_raw_fcs("/$DATATYPE/F/$PAR/0/$TOT/0/$BEGINDATA/64/$ENDDATA/64/");
+        vault.write_bytes_atomic("zero_par.fcs", &zero_par).unwrap();
+        assert!(matches!(
+            vault.open_fcs_stream("zero_par.fcs"),
+            Err(VaultError::FcsFormat(_))
+        ));
+
+        // data_start + expected_bytes u64 overflow must be rejected cleanly.
+        let overflow_start = make_raw_fcs(&format!(
+            "/$DATATYPE/F/$PAR/2/$TOT/10/$BEGINDATA/{}/$ENDDATA/0/",
+            u64::MAX - 8
+        ));
+        vault
+            .write_bytes_atomic("overflow_start.fcs", &overflow_start)
+            .unwrap();
+        assert!(matches!(
+            vault.open_fcs_stream("overflow_start.fcs"),
+            Err(VaultError::FcsFormat(_))
+        ));
     }
 }

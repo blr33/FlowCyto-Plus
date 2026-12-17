@@ -1,0 +1,890 @@
+import { generatePbmcStarterBundle, generateSpectralAuroraBundle, SeededRng } from '@flowcyto/cyto-data';
+import { describe, expect, it } from 'vitest';
+import {
+  analyzeCellCycle,
+  analyzeMultiplexBeads,
+  analyzeProliferation,
+  applyCompensation,
+  applyGateTemplate,
+  bin1D,
+  bin2D,
+  computeChannelStats,
+  computeSpilloverFromControls,
+  computeSpilloverSpreadingMatrix,
+  computeStainIndex,
+  detectBimodalThreshold,
+  evaluate4PL,
+  evaluateGateDag,
+  extractContourLevels,
+  extractSpectralSignatures,
+  forwardTransformValue,
+  generateAxisTicks,
+  interpolate4PL,
+  invertMatrix,
+  LogicleScale,
+  parseFcs,
+  proposeGatingStrategy,
+  runFlowSom,
+  runLeidenClustering,
+  runPca,
+  runTimeSeriesQc,
+  runUmap,
+  sampleColormap,
+  smoothGrid2D,
+  solveNnlsFromGram,
+  symmetricEigenvalues,
+  transformColumn,
+  unmixSpectral,
+  type FcsDataset,
+  type GateNode,
+} from '../src/index.js';
+
+function makeDataset(
+  channels: Array<{
+    name: string;
+    stain?: string;
+    range?: number;
+    isScatterOrTime?: boolean;
+  }>,
+  columns: Float32Array[],
+  keywords: Record<string, string> = {},
+): FcsDataset {
+  const n = columns[0]?.length ?? 0;
+  return {
+    version: 'FCS3.1',
+    keywords: { $PAR: String(channels.length), $TOT: String(n), ...keywords },
+    channels: channels.map((c, idx) => ({
+      index: idx + 1,
+      name: c.name,
+      stain: c.stain ?? c.name,
+      label: c.stain ? `${c.stain} (${c.name})` : c.name,
+      range: c.range ?? 262144,
+      bits: 32,
+      amplification: [0, 0],
+      gain: 1,
+      isScatterOrTime: c.isScatterOrTime ?? /^(fsc|ssc|time)/i.test(c.name),
+    })),
+    columns,
+    eventCount: n,
+    modality: 'conventional',
+    byteOrder: 'LE',
+    dataType: 'F',
+    delimiter: '/',
+    sampleName: 'Adversarial.fcs',
+  };
+}
+
+describe('Math & Scientific Engine Adversarial Regressions', () => {
+  describe('transforms.ts (C-4, C-5, M-12, L-3, L-4)', () => {
+    it('C-4: terminates generateAxisTicks on float64 ULP-limited linear spans and degenerate ranges', () => {
+      const ulpTicks = generateAxisTicks({ type: 'linear', min: 1e16, max: 1e16 + 2 });
+      expect(ulpTicks.length).toBeLessThanOrEqual(64);
+      for (const t of ulpTicks) {
+        expect(Number.isFinite(t.position)).toBe(true);
+        expect(t.position).toBeGreaterThanOrEqual(0);
+        expect(t.position).toBeLessThanOrEqual(1);
+      }
+
+      // Degenerate range [5000, 5000] must NOT hardcode '0'
+      const degTicks = generateAxisTicks({ type: 'linear', min: 5000, max: 5000 });
+      expect(degTicks).toHaveLength(1);
+      expect(degTicks[0].value).toBe(5000);
+      expect(degTicks[0].label).not.toBe('0');
+
+      // Non-finite linear bounds return empty safely
+      expect(generateAxisTicks({ type: 'linear', min: Number.NaN, max: 100 })).toEqual([]);
+    });
+
+    it('C-5: preserves NaN in LogicleScale.scale(NaN) and vectorized log10 transformColumn', () => {
+      const scale = new LogicleScale({ T: 262144, W: 0.5, M: 4.5, A: 0 });
+      expect(Number.isNaN(scale.scale(Number.NaN))).toBe(true);
+      expect(Number.isNaN(scale.inverse(Number.NaN))).toBe(true);
+
+      const input = new Float32Array([Number.NaN, 10, 1000, Number.NaN]);
+      const logOut = transformColumn(input, { type: 'log10', minDecade: 0, maxDecade: 5 });
+      expect(Number.isNaN(logOut[0])).toBe(true);
+      expect(Number.isNaN(logOut[3])).toBe(true);
+      expect(logOut[1]).toBeCloseTo(0.2, 5);
+
+      const logicleOut = transformColumn(input, { type: 'logicle', T: 262144, W: 0.5, M: 4.5, A: 0 });
+      expect(Number.isNaN(logicleOut[0])).toBe(true);
+      expect(Number.isNaN(logicleOut[3])).toBe(true);
+      expect(Number.isFinite(logicleOut[1])).toBe(true);
+    });
+
+    it('M-12: validates finite LogicleScale parameters, 2*W < M, and exp overflow guard', () => {
+      expect(() => new LogicleScale({ T: Number.NaN })).toThrow();
+      expect(() => new LogicleScale({ T: Number.POSITIVE_INFINITY })).toThrow();
+      expect(() => new LogicleScale({ T: 0 })).toThrow();
+      expect(() => new LogicleScale({ M: Number.NaN })).toThrow();
+      expect(() => new LogicleScale({ M: -1 })).toThrow();
+      expect(() => new LogicleScale({ W: -0.1 })).toThrow();
+      expect(() => new LogicleScale({ W: Number.NaN })).toThrow();
+      expect(() => new LogicleScale({ A: Number.NaN })).toThrow();
+      expect(() => new LogicleScale({ W: 2.25, M: 4.5, A: 0 })).toThrow(); // 2*W === M
+      expect(() => new LogicleScale({ W: 0.5, M: 400, A: 0 })).toThrow(/overflow/i);
+    });
+
+    it('L-3, L-4: supports superscripts 8/9, ticks > 10^6, arcsinh min===max===0, and invalid cofactor', () => {
+      const highTicks = generateAxisTicks({ type: 'logicle', T: 1e9, W: 0.5, M: 9.0, A: 0 });
+      const labels = highTicks.map((t) => t.label);
+      expect(labels).toContain('10⁸');
+      expect(labels).toContain('10⁹');
+
+      const degArcsinh = generateAxisTicks({ type: 'arcsinh', cofactor: 5, min: 0, max: 0 });
+      expect(degArcsinh).toHaveLength(1);
+      expect(degArcsinh[0].value).toBe(0);
+
+      const degArcsinhPos = generateAxisTicks({ type: 'arcsinh', cofactor: 5, min: 250, max: 250 });
+      expect(degArcsinhPos).toHaveLength(1);
+      expect(degArcsinhPos[0].value).toBe(250);
+      expect(degArcsinhPos[0].label).not.toBe('0');
+
+      // Invalid/non-positive/Infinity arcsinh cofactors fall back cleanly without NaN
+      for (const badCf of [0, -10, Number.NaN, Number.POSITIVE_INFINITY]) {
+        const y = forwardTransformValue(100, { type: 'arcsinh', cofactor: badCf });
+        expect(Number.isFinite(y)).toBe(true);
+        const col = transformColumn(new Float32Array([0, 100]), { type: 'arcsinh', cofactor: badCf });
+        expect(Number.isFinite(col[0])).toBe(true);
+        expect(Number.isFinite(col[1])).toBe(true);
+      }
+    });
+  });
+
+  describe('compensation.ts (C-1, H-9, H-12, H-13, H-14, H-15, M-14, M-15, M-16)', () => {
+    it('C-1: strips stale $P{k}* and spillover/analysis keywords on unmixSpectral', () => {
+      const bundle = generateSpectralAuroraBundle(300);
+      const gt = bundle.groundTruth!.spectralSignatures!;
+      const rawSample = parseFcs(bundle.files['Spectral_Aurora_PBMC.fcs']);
+      const sample: FcsDataset = {
+        ...rawSample,
+        keywords: {
+          ...rawSample.keywords,
+          $P1G: '4.5',
+          $P2E: '4,1',
+          $P3V: '550',
+          $P4D: 'Logarithmic,4,1',
+          $P18G: '9.0',
+          $SPILLOVER: '2,A,B,1,0,0,1',
+          $SPILL: '2,A,B,1,0,0,1',
+          SPILL: '2,A,B,1,0,0,1',
+          $BEGINANALYSIS: '100',
+          $ENDANALYSIS: '200',
+        },
+      };
+      const unstained = parseFcs(bundle.files['Spectral_Unstained.fcs']);
+      const singleStains: Record<string, FcsDataset> = {
+        BV421: parseFcs(bundle.files['Spectral_Ref_BV421.fcs']),
+        FITC: parseFcs(bundle.files['Spectral_Ref_FITC.fcs']),
+      };
+      const model = extractSpectralSignatures({
+        unstained,
+        singleStains,
+        detectors: gt.detectors,
+        includeAutofluorescence: true,
+      });
+
+      const res = unmixSpectral(sample, model, 'ols');
+      const kwKeys = Object.keys(res.dataset.keywords).map((k) => k.toUpperCase());
+      expect(kwKeys.some((k) => /^\$P\d+/.test(k))).toBe(false);
+      expect(kwKeys).not.toContain('$SPILLOVER');
+      expect(kwKeys).not.toContain('$SPILL');
+      expect(kwKeys).not.toContain('SPILL');
+      expect(kwKeys).not.toContain('$BEGINANALYSIS');
+      expect(kwKeys).not.toContain('$ENDANALYSIS');
+      expect(res.dataset.spillover).toBeUndefined();
+      expect(res.dataset.keywords.$PAR).toBe(String(res.dataset.channels.length));
+    });
+
+    it('H-9: converges symmetricEigenvalues accurately on a 30x30 dense symmetric matrix', () => {
+      const n = 30;
+      // Construct orthogonal Q via product of Givens rotations and diagonal D = diag(1..30)
+      const Q: number[][] = Array.from({ length: n }, (_, i) =>
+        Array.from({ length: n }, (_, j) => (i === j ? 1 : 0)),
+      );
+      const rng = new SeededRng(12345);
+      for (let step = 0; step < 200; step++) {
+        const i = Math.floor(rng.next() * n);
+        const j = (i + 1 + Math.floor(rng.next() * (n - 1))) % n;
+        const theta = rng.next() * Math.PI * 2;
+        const c = Math.cos(theta);
+        const s = Math.sin(theta);
+        for (let r = 0; r < n; r++) {
+          const qi = Q[r][i];
+          const qj = Q[r][j];
+          Q[r][i] = c * qi - s * qj;
+          Q[r][j] = s * qi + c * qj;
+        }
+      }
+      const expected = Array.from({ length: n }, (_, i) => i + 1);
+      // A = Q D Q^T
+      const A: number[][] = Array.from({ length: n }, () => new Array<number>(n).fill(0));
+      for (let i = 0; i < n; i++) {
+        for (let j = i; j < n; j++) {
+          let sum = 0;
+          for (let k = 0; k < n; k++) sum += Q[i][k] * expected[k] * Q[j][k];
+          A[i][j] = sum;
+          A[j][i] = sum;
+        }
+      }
+
+      const got = symmetricEigenvalues(A).sort((a, b) => a - b);
+      for (let i = 0; i < n; i++) {
+        expect(Math.abs(got[i] - expected[i])).toBeLessThan(1e-7);
+      }
+    });
+
+    it('H-12: rejects non-positive and non-finite primaryDelta in computeSpilloverFromControls', () => {
+      const n = 200;
+      const unstained = makeDataset(
+        [{ name: 'FL1' }, { name: 'FL2' }],
+        [new Float32Array(n).fill(5000), new Float32Array(n).fill(100)],
+      );
+      // Single-stain control dimmer than unstained -> negative primaryDelta
+      const dimmerCtrl = makeDataset(
+        [{ name: 'FL1' }, { name: 'FL2' }],
+        [new Float32Array(n).fill(1000), new Float32Array(n).fill(200)],
+      );
+      const validCtrl2 = makeDataset(
+        [{ name: 'FL1' }, { name: 'FL2' }],
+        [
+          Float32Array.from({ length: n }, (_, i) => (i < 100 ? 100 : 120)),
+          Float32Array.from({ length: n }, (_, i) => (i < 100 ? 100 : 20000)),
+        ],
+      );
+      expect(() =>
+        computeSpilloverFromControls({
+          unstained,
+          singleStains: { FL1: dimmerCtrl, FL2: validCtrl2 },
+          channels: ['FL1', 'FL2'],
+        }),
+      ).toThrow(/non-positive|invalid/i);
+
+      // NaN primary column
+      const nanCtrl = makeDataset(
+        [{ name: 'FL1' }, { name: 'FL2' }],
+        [new Float32Array(n).fill(Number.NaN), new Float32Array(n).fill(100)],
+      );
+      expect(() =>
+        computeSpilloverFromControls({
+          singleStains: { FL1: nanCtrl, FL2: validCtrl2 },
+          channels: ['FL1', 'FL2'],
+        }),
+      ).toThrow(/non-positive|invalid/i);
+    });
+
+    it('H-13: rejects empty, non-square, and non-finite matrices in invertMatrix', () => {
+      expect(() => invertMatrix([])).toThrow(/empty/i);
+      expect(() => invertMatrix([[1, 2, 3], [4, 5, 6]])).toThrow(/square/i);
+      expect(() => invertMatrix([[1, 0], [0]])).toThrow(/square/i);
+      expect(() => invertMatrix([[Number.NaN, 0], [0, 1]])).toThrow(/non-finite/i);
+      expect(() => invertMatrix([[Number.POSITIVE_INFINITY, 0], [0, 1]])).toThrow(/non-finite/i);
+    });
+
+    it('H-14: skips non-finite residuals in meanRmsResidual and scales WLS Tikhonov regularization', () => {
+      const n = 50;
+      const d1 = Float32Array.from({ length: n }, (_, i) => (i === 0 ? Number.NaN : 1000 + i * 10));
+      const d2 = Float32Array.from({ length: n }, (_, i) => 500 + i * 5);
+      const d3 = Float32Array.from({ length: n }, (_, i) => 200 + i * 2);
+      const ds = makeDataset([{ name: 'D1' }, { name: 'D2' }, { name: 'D3' }], [d1, d2, d3]);
+      const model = {
+        id: 'm1',
+        name: 'M1',
+        detectors: ['D1', 'D2', 'D3'],
+        endmembers: ['F1', 'F2'],
+        signatures: [
+          [1.0, 0.2],
+          [0.3, 1.0],
+          [0.1, 0.4],
+        ],
+        includeAutofluorescence: false,
+        conditionNumber: 2,
+        method: 'wls' as const,
+      };
+
+      for (const method of ['ols', 'wls', 'nnls'] as const) {
+        const res = unmixSpectral(ds, model, method);
+        expect(Number.isFinite(res.meanRmsResidual)).toBe(true);
+        expect(Number.isNaN(res.rmsResiduals[0])).toBe(true);
+        expect(Number.isFinite(res.rmsResiduals[1])).toBe(true);
+      }
+
+      // Rank-deficient huge-scale WLS signature matrix should stay finite via scaled Tikhonov
+      const rankDefModel = {
+        ...model,
+        signatures: [
+          [1e6, 1e6],
+          [1e6, 1e6],
+          [1e6, 1e6],
+        ],
+      };
+      const wlsRankDef = unmixSpectral(ds, rankDefModel, 'wls');
+      expect(Number.isFinite(wlsRankDef.meanRmsResidual)).toBe(true);
+      expect(Number.isFinite(wlsRankDef.dataset.columns[0][1])).toBe(true);
+    });
+
+    it('H-15: computeSpilloverSpreadingMatrix does not double-compensate already compensated datasets', () => {
+      const bundle = generatePbmcStarterBundle(1500);
+      const raw = parseFcs(bundle.files['PBMC_Healthy_Donor1.fcs']);
+      const comp = computeSpilloverFromControls({
+        unstained: parseFcs(bundle.files['Unstained_Control.fcs']),
+        singleStains: {
+          'FITC-A': parseFcs(bundle.files['Comp_FITCA.fcs']),
+          'PE-A': parseFcs(bundle.files['Comp_PEA.fcs']),
+        },
+        channels: ['FITC-A', 'PE-A'],
+      });
+      const alreadyComp = applyCompensation(raw, comp);
+      expect(alreadyComp.keywords.FLOWCYTO_COMPENSATED).toBe('true');
+
+      const ssmFromRaw = computeSpilloverSpreadingMatrix(raw, comp);
+      const ssmFromComp = computeSpilloverSpreadingMatrix(alreadyComp, comp);
+      expect(ssmFromComp).toEqual(ssmFromRaw);
+    });
+
+    it('M-14, M-15, M-16: guards all-zero signatures, 0 detectors, and zero-diagonal/NaN NNLS', () => {
+      const n = 100;
+      const zeroDs = makeDataset(
+        [{ name: 'D1' }, { name: 'D2' }],
+        [new Float32Array(n).fill(0), new Float32Array(n).fill(0)],
+      );
+
+      // M-14: all-zero single-stain signature rejected
+      expect(() =>
+        extractSpectralSignatures({
+          singleStains: { DeadFluor: zeroDs },
+          detectors: ['D1', 'D2'],
+          includeAutofluorescence: false,
+        }),
+      ).toThrow(/all-zero/i);
+
+      // M-14: all-zero autofluorescence column rejected
+      const posDs = makeDataset(
+        [{ name: 'D1' }, { name: 'D2' }],
+        [
+          Float32Array.from({ length: n }, (_, i) => (i < 50 ? 10 : 10000)),
+          Float32Array.from({ length: n }, (_, i) => (i < 50 ? 10 : 2000)),
+        ],
+      );
+      expect(() =>
+        extractSpectralSignatures({
+          unstained: zeroDs,
+          singleStains: { F1: posDs },
+          detectors: ['D1', 'D2'],
+          includeAutofluorescence: true,
+        }),
+      ).toThrow(/Autofluorescence.*all-zero/i);
+
+      // M-15: 0-detector model rejected in unmixSpectral
+      expect(() =>
+        unmixSpectral(posDs, {
+          id: 'empty',
+          name: 'Empty',
+          detectors: [],
+          endmembers: ['F1'],
+          signatures: [],
+          includeAutofluorescence: false,
+          conditionNumber: 1,
+          method: 'ols',
+        }),
+      ).toThrow(/at least one detector/i);
+
+      // M-16: zero-diagonal Gram matrix does not blow up to 1e10
+      const GZeroDiag = [new Float64Array([4, 0]), new Float64Array([0, 0])];
+      const c = new Float64Array([8, 5]);
+      const xOut = new Float64Array(2);
+      solveNnlsFromGram(GZeroDiag, c, xOut);
+      expect(xOut[0]).toBeCloseTo(2, 8);
+      expect(xOut[1]).toBe(0);
+
+      // M-16: NaN in c or G produces finite non-negative zeros
+      const xNan = new Float64Array(2).fill(99);
+      solveNnlsFromGram(GZeroDiag, new Float64Array([Number.NaN, 1]), xNan);
+      expect(xNan[0]).toBe(0);
+      expect(xNan[1]).toBe(0);
+
+      const GWithNan = [new Float64Array([4, Number.NaN]), new Float64Array([Number.NaN, 3])];
+      solveNnlsFromGram(GWithNan, new Float64Array([8, 6]), xNan);
+      expect(xNan[0]).toBe(0);
+      expect(xNan[1]).toBe(0);
+    });
+  });
+
+  describe('dimred.ts (H-10, H-16, M-19)', () => {
+    it('H-10: produces mutually orthogonal unit-norm PCs on 32-channel PCA', () => {
+      const rng = new SeededRng(3232);
+      const d = 32;
+      const n = 250;
+      const channels = Array.from({ length: d }, (_, j) => ({
+        name: `CH_${j + 1}`,
+        isScatterOrTime: false,
+      }));
+      // Correlated latent structure across all 32 channels
+      const latents = Array.from({ length: 5 }, () =>
+        Float32Array.from({ length: n }, () => rng.normal(0, 1)),
+      );
+      const cols = Array.from({ length: d }, () => new Float32Array(n));
+      for (let j = 0; j < d; j++) {
+        const w = Array.from({ length: 5 }, () => rng.normal(0, 1));
+        for (let i = 0; i < n; i++) {
+          let val = 10000;
+          for (let l = 0; l < 5; l++) val += w[l] * latents[l][i] * 3000;
+          val += rng.normal(0, 1500);
+          cols[j][i] = val;
+        }
+      }
+      const ds = makeDataset(channels, cols);
+      const pca = runPca(ds, {
+        channels: channels.map((c) => c.name),
+        components: 6,
+        maxEvents: n,
+        seed: 7,
+      });
+
+      const loadings = pca.loadings!;
+      expect(loadings).toHaveLength(6);
+      for (let a = 0; a < loadings.length; a++) {
+        let normSq = 0;
+        for (let j = 0; j < d; j++) normSq += loadings[a][j] ** 2;
+        expect(Math.abs(Math.sqrt(normSq) - 1)).toBeLessThan(1e-9);
+        for (let b = a + 1; b < loadings.length; b++) {
+          let dot = 0;
+          for (let j = 0; j < d; j++) dot += loadings[a][j] * loadings[b][j];
+          expect(Math.abs(dot)).toBeLessThan(1e-9);
+        }
+      }
+    });
+
+    it('H-16: isolates single NaN event without poisoning runPca or runUmap', () => {
+      const rng = new SeededRng(777);
+      const n = 80;
+      const c1 = Float32Array.from({ length: n }, () => rng.normal(5000, 1000));
+      const c2 = Float32Array.from({ length: n }, () => rng.normal(8000, 1500));
+      const c3 = Float32Array.from({ length: n }, () => rng.normal(3000, 800));
+      c1[0] = Number.NaN;
+      c2[5] = Number.POSITIVE_INFINITY;
+      const ds = makeDataset(
+        [
+          { name: 'M1', isScatterOrTime: false },
+          { name: 'M2', isScatterOrTime: false },
+          { name: 'M3', isScatterOrTime: false },
+        ],
+        [c1, c2, c3],
+      );
+
+      const pca = runPca(ds, { channels: ['M1', 'M2', 'M3'], components: 2, maxEvents: n });
+      for (const axis of pca.embedding) {
+        for (let i = 0; i < axis.length; i++) {
+          expect(Number.isFinite(axis[i])).toBe(true);
+        }
+      }
+
+      const umap = runUmap(ds, {
+        channels: ['M1', 'M2', 'M3'],
+        maxEvents: n,
+        nNeighbors: 8,
+        nEpochs: 15,
+      });
+      for (const axis of umap.embedding) {
+        for (let i = 0; i < axis.length; i++) {
+          expect(Number.isFinite(axis[i])).toBe(true);
+        }
+      }
+    });
+
+    it('M-19: handles 0-event datasets cleanly in runFlowSom/runLeiden and ignores empty clusters in z-scores', () => {
+      const emptyDs = makeDataset(
+        [
+          { name: 'M1', isScatterOrTime: false },
+          { name: 'M2', isScatterOrTime: false },
+        ],
+        [new Float32Array(0), new Float32Array(0)],
+      );
+
+      const somEmpty = runFlowSom(emptyDs, { channels: ['M1', 'M2'] });
+      expect(somEmpty.clusterCount).toBe(0);
+      expect(somEmpty.clusterIds.length).toBe(0);
+      expect(somEmpty.clusterSizes).toEqual([]);
+      expect(somEmpty.heatmapMedians).toEqual([]);
+      expect(somEmpty.heatmapZScores).toEqual([]);
+
+      const leidenEmpty = runLeidenClustering(emptyDs, { channels: ['M1', 'M2'] });
+      expect(leidenEmpty.clusterCount).toBe(0);
+      expect(leidenEmpty.clusterSizes).toEqual([]);
+
+      // Two tight identical clusters with metaClusters=4 -> empty clusters should have z=0
+      // and populated clusters' z-scores should sum to 0 (unpolluted by empty clusters)
+      const n = 40;
+      const m1 = Float32Array.from({ length: n }, (_, i) => (i < 20 ? 100 : 50000));
+      const m2 = Float32Array.from({ length: n }, (_, i) => (i < 20 ? 50000 : 100));
+      const dsTwo = makeDataset(
+        [
+          { name: 'M1', isScatterOrTime: false },
+          { name: 'M2', isScatterOrTime: false },
+        ],
+        [m1, m2],
+      );
+      const som = runFlowSom(dsTwo, {
+        channels: ['M1', 'M2'],
+        gridSize: 3,
+        metaClusters: 4,
+        maxEvents: n,
+        seed: 42,
+      });
+      for (let j = 0; j < 2; j++) {
+        let activeZSum = 0;
+        for (let c = 0; c < som.clusterCount; c++) {
+          if (som.clusterSizes[c] === 0) {
+            expect(som.heatmapZScores[c][j]).toBe(0);
+          } else {
+            activeZSum += som.heatmapZScores[c][j];
+          }
+        }
+        expect(Math.abs(activeZSum)).toBeLessThan(1e-9);
+      }
+    });
+  });
+
+  describe('gating.ts (H-11, M-18, M-21, L-7)', () => {
+    it('H-11: accumulates bins 0..5 before Otsu split in detectBimodalThreshold', () => {
+      const n = 2000;
+      const rng = new SeededRng(1111);
+      // Half of events clustered tightly at bottom edge (bins 0..4), half near 0.75
+      const col = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        col[i] = i < 1000 ? Math.max(0, rng.normal(0.015, 0.008)) : rng.normal(0.75, 0.05);
+      }
+      const split = detectBimodalThreshold(col, null, { type: 'linear', min: 0, max: 1 });
+      expect(split.isBimodal).toBe(true);
+      // Before H-11 fix, omitting bins 0..5 pushed Otsu split into the upper peak (> 0.65)
+      expect(split.threshold).toBeGreaterThan(0.05);
+      expect(split.threshold).toBeLessThan(0.6);
+      expect(split.lowPeak).toBeLessThan(0.05);
+      expect(split.highPeak).toBeGreaterThan(0.68);
+      expect(split.lowFraction).toBeGreaterThan(0.4);
+      expect(split.lowFraction).toBeLessThan(0.58);
+
+      // Also verify smooth overlapping tails with a unique non-zero valley
+      const col2 = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        col2[i] = i < 1000 ? Math.max(0, rng.normal(0.02, 0.045)) : Math.min(1, rng.normal(0.45, 0.07));
+      }
+      const split2 = detectBimodalThreshold(col2, null, { type: 'linear', min: 0, max: 1 });
+      expect(split2.isBimodal).toBe(true);
+      expect(split2.threshold).toBeGreaterThan(0.14);
+      expect(split2.threshold).toBeLessThan(0.32);
+      expect(split2.lowFraction).toBeGreaterThan(0.42);
+      expect(split2.lowFraction).toBeLessThan(0.58);
+    });
+
+    it('M-18: rejects duplicate IDs and unknown parentId, supports root parent, and rejects NaN coords', () => {
+      const ds = makeDataset(
+        [
+          { name: 'X', range: 1, isScatterOrTime: true },
+          { name: 'Y', range: 1, isScatterOrTime: true },
+        ],
+        [
+          new Float32Array([0.5, Number.NaN, 0.5]),
+          new Float32Array([0.5, 0.5, Number.NaN]),
+        ],
+      );
+
+      // Duplicate gate IDs rejected
+      expect(() =>
+        evaluateGateDag(ds, [
+          { id: 'dup', name: 'A', parentId: null, type: 'range', xChannel: 'X', min: 0, max: 1, coordinateSpace: 'raw' },
+          { id: 'dup', name: 'B', parentId: null, type: 'range', xChannel: 'X', min: 0, max: 1, coordinateSpace: 'raw' },
+        ]),
+      ).toThrow(/Duplicate gate ID/i);
+
+      // Unknown parentId rejected
+      expect(() =>
+        evaluateGateDag(ds, [
+          { id: 'child', name: 'Child', parentId: 'does_not_exist', type: 'range', xChannel: 'X', min: 0, max: 1, coordinateSpace: 'raw' },
+        ]),
+      ).toThrow(/unknown parent/i);
+
+      // 'root', null, undefined parentId all work; NaN coordinates NEVER match any gate type
+      const gates: GateNode[] = [
+        { id: 'g_range', name: 'Range', parentId: 'root', type: 'range', xChannel: 'X', min: -1e9, max: 1e9, coordinateSpace: 'raw' },
+        { id: 'g_rect', name: 'Rect', parentId: null, type: 'rectangle', xChannel: 'X', yChannel: 'Y', xMin: -1e9, xMax: 1e9, yMin: -1e9, yMax: 1e9, coordinateSpace: 'raw' },
+        {
+          id: 'g_poly',
+          name: 'Poly',
+          parentId: null,
+          type: 'polygon',
+          xChannel: 'X',
+          yChannel: 'Y',
+          vertices: [[0, 0], [1, 0], [1, 1], [0, 1]],
+          coordinateSpace: 'raw',
+        },
+        { id: 'g_ell', name: 'Ell', parentId: null, type: 'ellipse', xChannel: 'X', yChannel: 'Y', cx: 0.5, cy: 0.5, rx: 0.4, ry: 0.4, angleRad: 0, coordinateSpace: 'raw' },
+        { id: 'g_ell_zero', name: 'ZeroEll', parentId: null, type: 'ellipse', xChannel: 'X', yChannel: 'Y', cx: 0.5, cy: 0.5, rx: 0, ry: 0.4, angleRad: 0, coordinateSpace: 'raw' },
+        { id: 'g_quad', name: 'Quad', parentId: null, type: 'quadrant', xChannel: 'X', yChannel: 'Y', cx: 0.2, cy: 0.2, region: 'Q2', coordinateSpace: 'raw' },
+      ];
+      const ev = evaluateGateDag(ds, gates);
+      // Event 0 = (0.5, 0.5) matches; event 1 has X=NaN; event 2 has Y=NaN
+      expect(ev.counts.get('g_range')).toBe(2); // X is finite for events 0 and 2
+      expect(ev.masks.get('g_range')![1]).toBe(0);
+      expect(ev.counts.get('g_rect')).toBe(1);
+      expect(ev.counts.get('g_poly')).toBe(1);
+      expect(ev.counts.get('g_ell')).toBe(1);
+      expect(ev.counts.get('g_ell_zero')).toBe(0);
+      expect(ev.counts.get('g_quad')).toBe(1);
+    });
+
+    it('M-21: topologically sorts out-of-order template gates in applyGateTemplate', () => {
+      const ds = makeDataset(
+        [
+          { name: 'FSC-A', range: 1, isScatterOrTime: true },
+          { name: 'FITC-A', stain: 'CD3', range: 1, isScatterOrTime: false },
+        ],
+        [
+          new Float32Array([0.5, 0.6, 0.7, 0.8]),
+          new Float32Array([0.1, 0.2, 0.8, 0.9]),
+        ],
+      );
+
+      // Child listed BEFORE parent!
+      const outOfOrderTemplate: GateNode[] = [
+        {
+          id: 'child_cd3',
+          name: 'CD3+',
+          parentId: 'parent_cells',
+          type: 'range',
+          xChannel: 'FITC-A',
+          min: 0.5,
+          max: 1.0,
+          coordinateSpace: 'raw',
+        },
+        {
+          id: 'parent_cells',
+          name: 'Cells',
+          parentId: null,
+          type: 'range',
+          xChannel: 'FSC-A',
+          min: 0.4,
+          max: 1.0,
+          coordinateSpace: 'raw',
+        },
+      ];
+
+      const applied = applyGateTemplate(ds, outOfOrderTemplate);
+      expect(applied.skippedSteps).toEqual([]);
+      expect(applied.gates.map((g) => g.id)).toEqual(['parent_cells', 'child_cd3']);
+      expect(applied.evaluation.counts.get('parent_cells')).toBe(4);
+      expect(applied.evaluation.counts.get('child_cd3')).toBe(2);
+    });
+
+    it('L-7: proposeGatingStrategy returns empty array on 0-event dataset', () => {
+      const emptyDs = makeDataset(
+        [
+          { name: 'FSC-A', isScatterOrTime: true },
+          { name: 'SSC-A', isScatterOrTime: true },
+          { name: 'FITC-A', stain: 'CD3', isScatterOrTime: false },
+        ],
+        [new Float32Array(0), new Float32Array(0), new Float32Array(0)],
+      );
+      expect(proposeGatingStrategy(emptyDs)).toEqual([]);
+    });
+  });
+
+  describe('qc.ts (H-17)', () => {
+    it('handles n < 10, constant Time, NaN Time, unsorted Time, NaN signal, and range=0', () => {
+      // 1. n < 10
+      const tiny = makeDataset(
+        [
+          { name: 'Time', isScatterOrTime: true },
+          { name: 'FITC-A', isScatterOrTime: false },
+        ],
+        [new Float32Array([1, 2, 3, 4, 5]), new Float32Array([100, 110, 105, 108, 102])],
+      );
+      const qcTiny = runTimeSeriesQc(tiny);
+      expect(qcTiny.totalBins).toBe(1);
+      expect(qcTiny.bins[0].eventCount).toBe(5);
+      expect(Number.isFinite(qcTiny.bins[0].startTime)).toBe(true);
+      expect(Number.isFinite(qcTiny.bins[0].endTime)).toBe(true);
+      expect(Number.isFinite(qcTiny.bins[0].flowRate)).toBe(true);
+
+      // 2. Constant Time & range = 0
+      const n = 500;
+      const constTimeDs = makeDataset(
+        [
+          { name: 'Time', range: 0, isScatterOrTime: true },
+          { name: 'FITC-A', range: 0, isScatterOrTime: false },
+        ],
+        [new Float32Array(n).fill(42), new Float32Array(n).fill(1000)],
+      );
+      const qcConst = runTimeSeriesQc(constTimeDs);
+      expect(qcConst.marginEvents).toBe(0); // range = 0 must NOT flag positive values as margins!
+      expect(qcConst.passed).toBe(true);
+      expect(qcConst.bins.every((b) => Number.isFinite(b.flowRateZ) && b.flowRateZ === 0)).toBe(true);
+
+      // 3. All-NaN Time & NaN signal values
+      const nanDs = makeDataset(
+        [
+          { name: 'Time', isScatterOrTime: true },
+          { name: 'FITC-A', isScatterOrTime: false },
+        ],
+        [
+          new Float32Array(n).fill(Number.NaN),
+          Float32Array.from({ length: n }, (_, i) => (i % 10 === 0 ? Number.NaN : 1000)),
+        ],
+      );
+      const qcNan = runTimeSeriesQc(nanDs);
+      expect(qcNan.bins.every((b) => Number.isFinite(b.startTime) && Number.isFinite(b.maxSignalDriftZ))).toBe(true);
+      expect(qcNan.passed).toBe(true);
+
+      // 4. Unsorted Time with localized signal drift spike around t in [400, 450]
+      const rng = new SeededRng(2026);
+      const m = 1500;
+      const times = new Float32Array(m);
+      const sig = new Float32Array(m);
+      const perm = Array.from({ length: m }, (_, i) => i);
+      for (let i = m - 1; i > 0; i--) {
+        const j = Math.floor(rng.next() * (i + 1));
+        const tmp = perm[i];
+        perm[i] = perm[j];
+        perm[j] = tmp;
+      }
+      for (let k = 0; k < m; k++) {
+        const origIdx = perm[k];
+        const t = k;
+        times[origIdx] = t;
+        sig[origIdx] = t >= 700 && t < 850 ? rng.normal(180000, 5000) : rng.normal(1000, 100);
+      }
+      const unsortedDs = makeDataset(
+        [
+          { name: 'Time', isScatterOrTime: true },
+          { name: 'FITC-A', isScatterOrTime: false },
+        ],
+        [times, sig],
+      );
+      const qcUnsorted = runTimeSeriesQc(unsortedDs);
+      expect(qcUnsorted.flaggedBinCount).toBeGreaterThan(0);
+      expect(qcUnsorted.flaggedChannels).toContain('FITC-A');
+      // Events inside the anomalous time window should be masked out at their ORIGINAL indices
+      let maskedAnom = 0;
+      let totalAnom = 0;
+      for (let i = 0; i < m; i++) {
+        if (times[i] >= 700 && times[i] < 850) {
+          totalAnom++;
+          if (qcUnsorted.mask[i] === 0) maskedAnom++;
+        }
+      }
+      expect(maskedAnom / totalAnom).toBeGreaterThan(0.8);
+    });
+  });
+
+  describe('binning.ts (H-18, M-20, L-6)', () => {
+    it('handles degenerate ranges, non-finite bounds, identical points, sigma<=0, KDE edges, and NaN contours/colormap', () => {
+      const identical = new Float32Array(100).fill(42);
+      const b2dDeg = bin2D(identical, identical, null, { bins: 32, xRange: [42, 42], yRange: [Number.NaN, 10] });
+      expect(b2dDeg.totalPlotted).toBe(100);
+      expect(b2dDeg.xRange[1]).toBeGreaterThan(b2dDeg.xRange[0]);
+      expect(b2dDeg.yRange[1]).toBeGreaterThan(b2dDeg.yRange[0]);
+
+      const b2dAuto = bin2D(identical, identical, null, { bins: 32 });
+      expect(b2dAuto.totalPlotted).toBe(100);
+      expect(b2dAuto.xRange[0]).toBeLessThan(42);
+      expect(b2dAuto.xRange[1]).toBeGreaterThan(42);
+
+      // smoothGrid2D with sigma <= 0 is an exact no-op copy without NaNs
+      const grid = new Uint32Array([1, 2, 3, 4]);
+      const noOp0 = smoothGrid2D(grid, 2, 2, 0);
+      const noOpNeg = smoothGrid2D(grid, 2, 2, -2);
+      expect(Array.from(noOp0)).toEqual([1, 2, 3, 4]);
+      expect(Array.from(noOpNeg)).toEqual([1, 2, 3, 4]);
+
+      // bin1D edge spike must NOT inflate KDE beyond an interior spike of equal height
+      const edgeSpike = new Float32Array(100).fill(0);
+      const midSpike = new Float32Array(100).fill(0.5);
+      const hEdge = bin1D(edgeSpike, null, { bins: 64, range: [0, 1], kdeSigma: 2 });
+      const hMid = bin1D(midSpike, null, { bins: 64, range: [0, 1], kdeSigma: 2 });
+      expect(hEdge.kde[0]).toBeCloseTo(hMid.maxKde, 4);
+      let edgeSum = 0;
+      for (let i = 0; i < hEdge.kde.length; i++) edgeSum += hEdge.kde[i];
+      expect(edgeSum).toBeLessThanOrEqual(100 + 1e-4);
+
+      // extractContourLevels guards NaN cells cleanly
+      const densityWithNan = new Float32Array([0, 1, 0, 1, Number.NaN, 1, 0, 1, 0]);
+      const contours = extractContourLevels(densityWithNan, 3, 3, [0.5, Number.NaN]);
+      for (const lvl of contours) {
+        for (const seg of lvl.segments) {
+          for (const coord of seg) expect(Number.isFinite(coord)).toBe(true);
+        }
+      }
+
+      // sampleColormap(name, NaN) clamps safely to start of colormap (finite RGB in [0, 255])
+      const rgbNan = sampleColormap('viridis', Number.NaN);
+      const rgbZero = sampleColormap('viridis', 0);
+      expect(rgbNan).toEqual(rgbZero);
+    });
+  });
+
+  describe('assays.ts (H-19, M-17, L-5)', () => {
+    it('H-19: constant DNA reports 100% G0/G1 and 0% S-phase (never 100% S-phase)', () => {
+      const ds = makeDataset(
+        [{ name: 'PI-A', stain: 'DNA', isScatterOrTime: false }],
+        [new Float32Array(500).fill(60000)],
+      );
+      const cc = analyzeCellCycle(ds, { dnaChannel: 'PI-A' });
+      expect(cc.pctG0G1).toBe(100);
+      expect(cc.pctS).toBe(0);
+      expect(cc.pctG2M).toBe(0);
+      expect(cc.g0g1Mean).toBe(60000);
+      expect(Number.isFinite(cc.g2g1Ratio)).toBe(true);
+    });
+
+    it('M-17 & L-5: guards 0-channel datasets, invalid proliferation params, and negative c in 4PL', () => {
+      const noChDs = makeDataset([], []);
+      expect(() => analyzeCellCycle(noChDs)).toThrow(/no channels/i);
+      expect(() => analyzeProliferation(noChDs)).toThrow(/no channels/i);
+      expect(() => analyzeMultiplexBeads(noChDs)).toThrow(/no channels/i);
+
+      const cfseDs = makeDataset(
+        [{ name: 'CFSE-A', isScatterOrTime: false }],
+        [Float32Array.from({ length: 100 }, (_, i) => 1000 + i * 500)],
+      );
+      expect(() => analyzeProliferation(cfseDs, { maxGenerations: 0 })).toThrow(/maxGenerations/i);
+      expect(() => analyzeProliferation(cfseDs, { maxGenerations: -3 })).toThrow(/maxGenerations/i);
+      expect(() => analyzeProliferation(cfseDs, { maxGenerations: Number.NaN })).toThrow(/maxGenerations/i);
+      expect(() => analyzeProliferation(cfseDs, { undividedPeak: 0 })).toThrow(/undividedPeak/i);
+      expect(() => analyzeProliferation(cfseDs, { undividedPeak: -50 })).toThrow(/undividedPeak/i);
+      expect(() => analyzeProliferation(cfseDs, { undividedPeak: Number.POSITIVE_INFINITY })).toThrow(/undividedPeak/i);
+
+      // L-5: negative/zero c in evaluate4PL returns NaN even for even integer b = 2
+      expect(Number.isNaN(evaluate4PL(10, { a: 100, b: 2, c: -50, d: 50000 }))).toBe(true);
+      expect(Number.isNaN(evaluate4PL(10, { a: 100, b: 1.2, c: 0, d: 50000 }))).toBe(true);
+      expect(interpolate4PL(Number.NaN, { a: 100, b: 1.2, c: 50, d: 50000 })).toBeUndefined();
+    });
+  });
+
+  describe('stats.ts (M-13)', () => {
+    it('handles NaN/Infinity values and undefined gMFI/sd/cv/rCV/StainIndex cleanly', () => {
+      // Single NaN/Infinity does not poison channel stats
+      const colWithNan = new Float32Array([10, 20, 30, Number.NaN, Number.POSITIVE_INFINITY]);
+      const st = computeChannelStats(colWithNan, null, { name: 'FL1', stain: 'CD3' });
+      expect(st.mean).toBeCloseTo(20, 5);
+      expect(st.median).toBeCloseTo(20, 5);
+      expect(st.sd).toBeCloseTo(10, 5);
+
+      // All-negative values -> gMFI is NaN (not fake 0)
+      const negCol = new Float32Array([-50, -30, -10]);
+      const negSt = computeChannelStats(negCol, null, { name: 'FL1', stain: '' });
+      expect(Number.isNaN(negSt.gMFI)).toBe(true);
+
+      // Zero-mean / zero-median -> cv and rCV are NaN (not fake 0)
+      const zeroMeanCol = new Float32Array([-10, 0, 10]);
+      const zeroSt = computeChannelStats(zeroMeanCol, null, { name: 'FL1', stain: '' });
+      expect(Number.isNaN(zeroSt.cv)).toBe(true);
+      expect(Number.isNaN(zeroSt.rCV)).toBe(true);
+
+      // Zero-dispersion negative population -> computeStainIndex returns NaN (not fake 0)
+      const siCol = new Float32Array([100, 100, 100, 10000, 10500, 11000]);
+      const negMask = new Uint8Array([1, 1, 1, 0, 0, 0]);
+      const posMask = new Uint8Array([0, 0, 0, 1, 1, 1]);
+      expect(Number.isNaN(computeStainIndex(siCol, posMask, negMask))).toBe(true);
+    });
+  });
+});

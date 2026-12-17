@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { Component, lazy, Suspense, useEffect, useState, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import '@fontsource/ibm-plex-sans/400.css';
 import '@fontsource/ibm-plex-sans/500.css';
@@ -219,6 +219,35 @@ function Studio() {
     </Context.Provider>
   );
 }
+class StudioErrorBoundary extends Component<
+  { children: ReactNode },
+  { error: Error | null }
+> {
+  state: { error: Error | null } = { error: null };
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="loading" role="alert">
+          <p>FlowCyto encountered a rendering error: {this.state.error.message}</p>
+          <button
+            className="primary"
+            onClick={() => {
+              this.setState({ error: null });
+              window.location.reload();
+            }}
+          >
+            Reload Studio
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 const root = createRoot(document.getElementById('root')!);
 root.render(
   <div className="loading">
@@ -227,5 +256,11 @@ root.render(
   </div>,
 );
 start()
-  .then(() => root.render(<Studio />))
+  .then(() =>
+    root.render(
+      <StudioErrorBoundary>
+        <Studio />
+      </StudioErrorBoundary>,
+    ),
+  )
   .catch((e) => root.render(<p role="alert">{String(e)}</p>));

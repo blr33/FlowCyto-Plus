@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -31,6 +31,14 @@ pub enum InstallerError {
         #[source]
         source: toml_edit::TomlError,
     },
+    #[error("existing TOML config at {0} has non-table 'mcp_servers' entry")]
+    TomlNotTable(String),
+    #[error("at least one agent target must be specified")]
+    EmptyTargets,
+    #[error("refusing to follow symlink at {0}")]
+    SymlinkNotAllowed(String),
+    #[error("target path is not a regular file: {0}")]
+    NotARegularFile(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -83,52 +91,80 @@ impl AgentTarget {
         }
     }
 
-    /// Resolves the target configuration file path. When `base_dir` is provided (e.g. via
-    /// `--config-dir` or tests), all platform configs are placed neatly under `base_dir`.
-    pub fn resolve_path(&self, base_dir: Option<&Path>) -> Result<PathBuf, InstallerError> {
+    /// Resolves the target configuration file path in the current user's standard OS config location.
+    pub fn resolve_path(&self) -> Result<PathBuf, InstallerError> {
+        let (_, path) = self.resolve_root_and_path(None)?;
+        Ok(path)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resolve_path_in_dir(&self, base_dir: &Path) -> PathBuf {
+        self.resolve_root_and_path(Some(base_dir))
+            .expect("base_dir resolution is infallible")
+            .1
+    }
+
+    /// Returns `(root_dir, target_file_path)` so relative subdirectories beneath `root_dir` can be
+    /// checked for symlinks without falsely flagging OS-level prefixes like `/var -> /private/var`.
+    fn resolve_root_and_path(
+        &self,
+        base_dir: Option<&Path>,
+    ) -> Result<(PathBuf, PathBuf), InstallerError> {
         if let Some(dir) = base_dir {
-            return Ok(match self {
+            let path = match self {
                 Self::ClaudeCode => dir.join("claude-code").join(".claude.json"),
                 Self::ClaudeDesktop => dir.join("claude-desktop").join("claude_desktop_config.json"),
                 Self::Codex => dir.join("codex").join("config.toml"),
                 Self::Antigravity => dir.join("antigravity").join("mcp_config.json"),
                 Self::Chatgpt => dir.join("chatgpt").join("FLOWCYTO_CHATGPT.md"),
-            });
+            };
+            return Ok((dir.to_path_buf(), path));
         }
 
         let home = home_dir().ok_or(InstallerError::NoHomeDir)?;
-        Ok(match self {
-            Self::ClaudeCode => home.join(".claude.json"),
+        match self {
+            Self::ClaudeCode => Ok((home.clone(), home.join(".claude.json"))),
             Self::ClaudeDesktop => {
                 #[cfg(target_os = "macos")]
                 {
-                    home.join("Library")
-                        .join("Application Support")
-                        .join("Claude")
-                        .join("claude_desktop_config.json")
+                    Ok((
+                        home.clone(),
+                        home.join("Library")
+                            .join("Application Support")
+                            .join("Claude")
+                            .join("claude_desktop_config.json"),
+                    ))
                 }
                 #[cfg(target_os = "windows")]
                 {
-                    std::env::var_os("APPDATA")
+                    let appdata = std::env::var_os("APPDATA")
                         .map(PathBuf::from)
-                        .unwrap_or_else(|| home.join("AppData").join("Roaming"))
-                        .join("Claude")
-                        .join("claude_desktop_config.json")
+                        .unwrap_or_else(|| home.join("AppData").join("Roaming"));
+                    let path = appdata.join("Claude").join("claude_desktop_config.json");
+                    Ok((appdata, path))
                 }
                 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                 {
-                    home.join(".config")
-                        .join("Claude")
-                        .join("claude_desktop_config.json")
+                    Ok((
+                        home.clone(),
+                        home.join(".config")
+                            .join("Claude")
+                            .join("claude_desktop_config.json"),
+                    ))
                 }
             }
-            Self::Codex => home.join(".codex").join("config.toml"),
-            Self::Antigravity => home
-                .join(".gemini")
-                .join("antigravity")
-                .join("mcp_config.json"),
-            Self::Chatgpt => home.join(".flowcyto").join("FLOWCYTO_CHATGPT.md"),
-        })
+            Self::Codex => Ok((home.clone(), home.join(".codex").join("config.toml"))),
+            Self::Antigravity => Ok((
+                home.clone(),
+                home.join(".gemini")
+                    .join("antigravity")
+                    .join("mcp_config.json"),
+            )),
+            Self::Chatgpt => Ok((
+                home.clone(),
+                home.join(".flowcyto").join("FLOWCYTO_CHATGPT.md"),
+            )),
+        }
     }
 }
 
@@ -215,6 +251,11 @@ pub fn merge_toml_codex_config(
         doc["mcp_servers"] = Item::Table(servers);
     }
 
+    let servers_table = doc
+        .get_mut("mcp_servers")
+        .and_then(|item| item.as_table_mut())
+        .ok_or_else(|| InstallerError::TomlNotTable(path_label.to_string()))?;
+
     let mut flowcyto = Table::new();
     flowcyto["command"] = toml_edit::value("flowcyto-mcp");
     let args = Array::new();
@@ -225,7 +266,7 @@ pub fn merge_toml_codex_config(
     env_tbl["FLOWCYTO_WS_URL"] = toml_edit::value("ws://127.0.0.1:47831");
     flowcyto["env"] = Item::Table(env_tbl);
 
-    doc["mcp_servers"]["flowcyto"] = Item::Table(flowcyto);
+    servers_table.insert("flowcyto", Item::Table(flowcyto));
 
     let mut rendered = doc.to_string();
     if !rendered.ends_with('\n') {
@@ -270,15 +311,98 @@ pub fn merge_markdown_config(existing: Option<&str>) -> String {
     format!("{trimmed}\n\n{section}\n")
 }
 
-/// Installs/merges FlowCyto configuration for a single agent target with timestamped `.bak` backup.
+/// Rejects symlinks in any relative subdirectory between `root` and `target`'s parent.
+fn ensure_no_symlink_subdirs(root: &Path, target: &Path) -> Result<(), InstallerError> {
+    let parent = match target.parent() {
+        Some(p) => p,
+        None => return Ok(()),
+    };
+    let rel = match parent.strip_prefix(root) {
+        Ok(r) => r,
+        Err(_) => return Ok(()),
+    };
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(InstallerError::SymlinkNotAllowed(cur.display().to_string()));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(InstallerError::NotARegularFile(cur.display().to_string()));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => break,
+            Err(e) => return Err(InstallerError::Io(e)),
+        }
+    }
+    Ok(())
+}
+
+/// Checks `path` using `symlink_metadata` so both live and dangling symlinks are refused.
+/// Returns `Ok(true)` if `path` is an existing regular file, `Ok(false)` if it does not exist.
+fn check_target_not_symlink(path: &Path) -> Result<bool, InstallerError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(InstallerError::SymlinkNotAllowed(path.display().to_string()));
+            }
+            if !meta.file_type().is_file() {
+                return Err(InstallerError::NotARegularFile(path.display().to_string()));
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(InstallerError::Io(e)),
+    }
+}
+
+/// Installs/merges FlowCyto configuration for a single agent target at its standard OS config path.
 pub fn install_target(
+    target: AgentTarget,
+    dry_run: bool,
+) -> Result<InstallReport, InstallerError> {
+    install_target_inner(target, None, dry_run)
+}
+
+/// Installs/merges FlowCyto configuration for one or more explicit agent targets at their standard
+/// OS config paths. Rejects empty `targets` instead of silently installing all targets.
+pub fn install_targets(
+    targets: &[AgentTarget],
+    dry_run: bool,
+) -> Result<Vec<InstallReport>, InstallerError> {
+    install_targets_inner(targets, None, dry_run)
+}
+
+#[cfg(test)]
+pub(crate) fn install_target_in_dir(
+    target: AgentTarget,
+    base_dir: &Path,
+    dry_run: bool,
+) -> Result<InstallReport, InstallerError> {
+    install_target_inner(target, Some(base_dir), dry_run)
+}
+
+#[cfg(test)]
+pub(crate) fn install_targets_in_dir(
+    targets: &[AgentTarget],
+    base_dir: &Path,
+    dry_run: bool,
+) -> Result<Vec<InstallReport>, InstallerError> {
+    install_targets_inner(targets, Some(base_dir), dry_run)
+}
+
+fn install_target_inner(
     target: AgentTarget,
     base_dir: Option<&Path>,
     dry_run: bool,
 ) -> Result<InstallReport, InstallerError> {
-    let path = target.resolve_path(base_dir)?;
+    let (root_dir, path) = target.resolve_root_and_path(base_dir)?;
     let path_label = path.display().to_string();
-    let existed = path.exists();
+
+    ensure_no_symlink_subdirs(&root_dir, &path)?;
+    let existed = check_target_not_symlink(&path)?;
     let existing_content = if existed {
         Some(fs::read_to_string(&path)?)
     } else {
@@ -295,6 +419,7 @@ pub fn install_target(
     let mut backup_path_out: Option<String> = None;
 
     if !dry_run {
+        ensure_no_symlink_subdirs(&root_dir, &path)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -317,25 +442,31 @@ pub fn install_target(
     })
 }
 
-pub fn install_targets(
+fn install_targets_inner(
     targets: &[AgentTarget],
     base_dir: Option<&Path>,
     dry_run: bool,
 ) -> Result<Vec<InstallReport>, InstallerError> {
-    let selected = if targets.is_empty() {
-        AgentTarget::all()
-    } else {
-        targets.to_vec()
-    };
+    if targets.is_empty() {
+        return Err(InstallerError::EmptyTargets);
+    }
 
-    let mut reports = Vec::with_capacity(selected.len());
-    for target in selected {
-        reports.push(install_target(target, base_dir, dry_run)?);
+    let mut reports = Vec::with_capacity(targets.len());
+    for &target in targets {
+        reports.push(install_target_inner(target, base_dir, dry_run)?);
     }
     Ok(reports)
 }
 
 fn create_timestamped_backup(original: &Path) -> Result<PathBuf, InstallerError> {
+    // Refuse symlinks (including dangling symlinks) on the original file.
+    if !check_target_not_symlink(original)? {
+        return Err(InstallerError::Io(std::io::Error::new(
+            ErrorKind::NotFound,
+            format!("original file not found: {}", original.display()),
+        )));
+    }
+
     let stamp = utc_compact_timestamp();
     let file_name = original
         .file_name()
@@ -343,52 +474,97 @@ fn create_timestamped_backup(original: &Path) -> Result<PathBuf, InstallerError>
         .unwrap_or("config");
     let parent = original.parent().unwrap_or_else(|| Path::new("."));
 
+    // Read original bytes once before creating the backup file.
+    let mut orig_bytes = Vec::new();
+    File::open(original)?.read_to_end(&mut orig_bytes)?;
+
     let mut attempt = 0u32;
-    let backup_path = loop {
+    let (backup_path, mut backup_file) = loop {
         let candidate_name = if attempt == 0 {
             format!("{file_name}.{stamp}.bak")
         } else {
             format!("{file_name}.{stamp}.{attempt}.bak")
         };
         let candidate = parent.join(candidate_name);
-        if !candidate.exists() {
-            break candidate;
+
+        // Use symlink_metadata (never .exists()) so dangling symlinks are detected and skipped.
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => {
+                attempt = attempt
+                    .checked_add(1)
+                    .ok_or_else(|| InstallerError::Io(std::io::Error::other("backup attempt overflow")))?;
+                continue;
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(InstallerError::Io(e)),
         }
-        attempt += 1;
+
+        // create_new(true) uses O_CREAT | O_EXCL, atomically refusing to follow any symlink.
+        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                attempt = attempt
+                    .checked_add(1)
+                    .ok_or_else(|| InstallerError::Io(std::io::Error::other("backup attempt overflow")))?;
+                continue;
+            }
+            Err(e) => return Err(InstallerError::Io(e)),
+        }
     };
 
-    fs::copy(original, &backup_path)?;
+    if let Err(err) = (|| -> Result<(), std::io::Error> {
+        backup_file.write_all(&orig_bytes)?;
+        backup_file.sync_all()?;
+        Ok(())
+    })() {
+        let _ = fs::remove_file(&backup_path);
+        return Err(InstallerError::Io(err));
+    }
+
     Ok(backup_path)
 }
 
 fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), InstallerError> {
+    // Refuse writing if target is a symlink (including dangling symlink) or non-regular file.
+    let _ = check_target_not_symlink(target)?;
+
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     let file_name = target
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("config");
     let pid = std::process::id();
-    let tmp_path = loop {
+
+    let (tmp_path, mut tmp_file) = loop {
         let seq = INSTALL_SEQ.fetch_add(1, Ordering::Relaxed);
         let candidate = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
-        if !candidate.exists() {
-            break candidate;
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => continue,
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(InstallerError::Io(e)),
+        }
+        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(InstallerError::Io(e)),
         }
     };
 
     let res = (|| -> Result<(), std::io::Error> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
+        tmp_file.write_all(bytes)?;
+        tmp_file.sync_all()?;
         Ok(())
     })();
 
     if let Err(err) = res {
         let _ = fs::remove_file(&tmp_path);
         return Err(InstallerError::Io(err));
+    }
+
+    // Re-check target is not a symlink right before rename.
+    if let Err(err) = check_target_not_symlink(target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
 
     if let Err(err) = fs::rename(&tmp_path, target) {
@@ -433,9 +609,7 @@ mod tests {
     #[test]
     fn json_merge_preserves_existing_keys_and_creates_timestamped_bak() {
         let dir = tempdir().unwrap();
-        let target_path = AgentTarget::ClaudeDesktop
-            .resolve_path(Some(dir.path()))
-            .unwrap();
+        let target_path = AgentTarget::ClaudeDesktop.resolve_path_in_dir(dir.path());
         fs::create_dir_all(target_path.parent().unwrap()).unwrap();
 
         let original = r#"{
@@ -450,7 +624,7 @@ mod tests {
 "#;
         fs::write(&target_path, original).unwrap();
 
-        let report = install_target(AgentTarget::ClaudeDesktop, Some(dir.path()), false).unwrap();
+        let report = install_target_in_dir(AgentTarget::ClaudeDesktop, dir.path(), false).unwrap();
         assert!(!report.created);
         let bak_path = PathBuf::from(report.backup_path.expect("backup must be created"));
         assert!(bak_path.exists());
@@ -475,7 +649,7 @@ mod tests {
     #[test]
     fn toml_merge_preserves_comments_and_existing_servers_with_bak() {
         let dir = tempdir().unwrap();
-        let target_path = AgentTarget::Codex.resolve_path(Some(dir.path())).unwrap();
+        let target_path = AgentTarget::Codex.resolve_path_in_dir(dir.path());
         fs::create_dir_all(target_path.parent().unwrap()).unwrap();
 
         let original = r#"# User Codex configuration
@@ -487,7 +661,7 @@ args = ["-y", "@modelcontextprotocol/server-github"]
 "#;
         fs::write(&target_path, original).unwrap();
 
-        let report = install_target(AgentTarget::Codex, Some(dir.path()), false).unwrap();
+        let report = install_target_in_dir(AgentTarget::Codex, dir.path(), false).unwrap();
         let bak = PathBuf::from(report.backup_path.expect("TOML backup must be created"));
         assert!(bak.exists());
         assert_eq!(fs::read_to_string(&bak).unwrap(), original);
@@ -503,15 +677,31 @@ args = ["-y", "@modelcontextprotocol/server-github"]
     }
 
     #[test]
+    fn toml_merge_returns_error_when_mcp_servers_is_not_a_table() {
+        for bad_toml in [
+            "mcp_servers = \"not-a-table\"\n",
+            "mcp_servers = 42\n",
+            "mcp_servers = []\n",
+            "mcp_servers = true\n",
+        ] {
+            let err = merge_toml_codex_config(Some(bad_toml), "config.toml").unwrap_err();
+            assert!(
+                matches!(err, InstallerError::TomlNotTable(_)),
+                "expected TomlNotTable for {bad_toml:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
     fn markdown_merge_is_idempotent_and_preserves_user_notes_with_bak() {
         let dir = tempdir().unwrap();
-        let target_path = AgentTarget::Chatgpt.resolve_path(Some(dir.path())).unwrap();
+        let target_path = AgentTarget::Chatgpt.resolve_path_in_dir(dir.path());
         fs::create_dir_all(target_path.parent().unwrap()).unwrap();
 
         let original = "# My Lab Cytometry Notes\n\nKeep compensation beads at 4C.\n";
         fs::write(&target_path, original).unwrap();
 
-        let r1 = install_target(AgentTarget::Chatgpt, Some(dir.path()), false).unwrap();
+        let r1 = install_target_in_dir(AgentTarget::Chatgpt, dir.path(), false).unwrap();
         assert!(r1.backup_path.is_some());
         let first_pass = fs::read_to_string(&target_path).unwrap();
         assert!(first_pass.contains("# My Lab Cytometry Notes"));
@@ -519,7 +709,7 @@ args = ["-y", "@modelcontextprotocol/server-github"]
         assert!(first_pass.contains("http://127.0.0.1:47832/mcp"));
 
         // Second run must replace in-place without duplicating the FlowCyto block.
-        let r2 = install_target(AgentTarget::Chatgpt, Some(dir.path()), false).unwrap();
+        let r2 = install_target_in_dir(AgentTarget::Chatgpt, dir.path(), false).unwrap();
         assert!(r2.backup_path.is_some());
         let second_pass = fs::read_to_string(&target_path).unwrap();
         assert_eq!(second_pass.matches(MD_START_MARKER).count(), 1);
@@ -528,16 +718,22 @@ args = ["-y", "@modelcontextprotocol/server-github"]
     }
 
     #[test]
-    fn installs_all_five_targets_and_supports_dry_run() {
+    fn rejects_empty_targets_and_installs_explicit_five_targets_with_dry_run() {
         let dir = tempdir().unwrap();
-        let dry_reports = install_targets(&[], Some(dir.path()), true).unwrap();
+        let err = install_targets_in_dir(&[], dir.path(), false).unwrap_err();
+        assert!(matches!(err, InstallerError::EmptyTargets));
+        let err_dry = install_targets_in_dir(&[], dir.path(), true).unwrap_err();
+        assert!(matches!(err_dry, InstallerError::EmptyTargets));
+
+        let all = AgentTarget::all();
+        let dry_reports = install_targets_in_dir(&all, dir.path(), true).unwrap();
         assert_eq!(dry_reports.len(), 5);
         for rep in &dry_reports {
             assert!(rep.dry_run);
             assert!(!Path::new(&rep.config_path).exists());
         }
 
-        let live_reports = install_targets(&[], Some(dir.path()), false).unwrap();
+        let live_reports = install_targets_in_dir(&all, dir.path(), false).unwrap();
         assert_eq!(live_reports.len(), 5);
         for rep in &live_reports {
             assert!(rep.created);
@@ -549,14 +745,62 @@ args = ["-y", "@modelcontextprotocol/server-github"]
     #[test]
     fn refuses_to_overwrite_malformed_json() {
         let dir = tempdir().unwrap();
-        let target_path = AgentTarget::Antigravity
-            .resolve_path(Some(dir.path()))
-            .unwrap();
+        let target_path = AgentTarget::Antigravity.resolve_path_in_dir(dir.path());
         fs::create_dir_all(target_path.parent().unwrap()).unwrap();
         fs::write(&target_path, "{ broken json ").unwrap();
 
-        let err = install_target(AgentTarget::Antigravity, Some(dir.path()), false).unwrap_err();
+        let err = install_target_in_dir(AgentTarget::Antigravity, dir.path(), false).unwrap_err();
         assert!(matches!(err, InstallerError::InvalidJson { .. }));
         assert_eq!(fs::read_to_string(&target_path).unwrap(), "{ broken json ");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_live_and_dangling_symlinks_on_target_parent_and_backup() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+
+        // 1. Live symlink target must be rejected without touching the pointed-to file.
+        let outside_file = outside.path().join("victim.json");
+        fs::write(&outside_file, r#"{"keep": true}"#).unwrap();
+        let claude_path = AgentTarget::ClaudeCode.resolve_path_in_dir(dir.path());
+        fs::create_dir_all(claude_path.parent().unwrap()).unwrap();
+        symlink(&outside_file, &claude_path).unwrap();
+
+        let err = install_target_in_dir(AgentTarget::ClaudeCode, dir.path(), false).unwrap_err();
+        assert!(matches!(err, InstallerError::SymlinkNotAllowed(_)));
+        assert_eq!(fs::read_to_string(&outside_file).unwrap(), r#"{"keep": true}"#);
+
+        // 2. Dangling symlink target must be rejected without creating outside target.
+        let dangling_outside = outside.path().join("should_not_be_created.toml");
+        let codex_path = AgentTarget::Codex.resolve_path_in_dir(dir.path());
+        fs::create_dir_all(codex_path.parent().unwrap()).unwrap();
+        symlink(&dangling_outside, &codex_path).unwrap();
+
+        let err = install_target_in_dir(AgentTarget::Codex, dir.path(), false).unwrap_err();
+        assert!(matches!(err, InstallerError::SymlinkNotAllowed(_)));
+        assert!(!dangling_outside.exists());
+
+        // 3. Symlink parent config subdir must be rejected.
+        let antigravity_dir = dir.path().join("antigravity");
+        symlink(outside.path(), &antigravity_dir).unwrap();
+        let err = install_target_in_dir(AgentTarget::Antigravity, dir.path(), false).unwrap_err();
+        assert!(matches!(err, InstallerError::SymlinkNotAllowed(_)));
+
+        // 4. Dangling symlink at candidate backup path must NOT be followed by create_timestamped_backup.
+        let bak_dir = tempdir().unwrap();
+        let orig = bak_dir.path().join("config.json");
+        fs::write(&orig, r#"{"original": true}"#).unwrap();
+        let stamp = utc_compact_timestamp();
+        let dangling_bak_target = outside.path().join("pwned.bak");
+        let trap_bak = bak_dir.path().join(format!("config.json.{stamp}.bak"));
+        symlink(&dangling_bak_target, &trap_bak).unwrap();
+
+        let actual_bak = create_timestamped_backup(&orig).unwrap();
+        assert_ne!(actual_bak, trap_bak);
+        assert!(!dangling_bak_target.exists());
+        assert_eq!(fs::read_to_string(&actual_bak).unwrap(), r#"{"original": true}"#);
     }
 }

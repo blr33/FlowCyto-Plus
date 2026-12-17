@@ -168,7 +168,7 @@ const TOOL_JSON_SCHEMAS: Record<CytoToolName, Record<string, unknown>> = {
       unstainedId: { type: 'string' },
       singleStainMap: { type: 'object', additionalProperties: { type: 'string' } },
       detectors: { type: 'array', items: { type: 'string' } },
-      method: { type: 'string', enum: ['ols', 'nnls'] },
+      method: { type: 'string', enum: ['ols', 'wls', 'nnls'] },
       includeAutofluorescence: { type: 'boolean' },
       outputSampleId: { type: 'string' },
     },
@@ -395,6 +395,82 @@ function isSupportedWorkspaceFile(fileName: string): boolean {
   );
 }
 
+const MAX_FCS_FILE_BYTES = 512 * 1024 * 1024;
+const MAX_TEXT_FILE_BYTES = 50 * 1024 * 1024;
+const MAX_WORKSPACE_SCAN_FILES = 500;
+
+const ALLOWED_PLOT_OUT_EXTS = new Set(['.svg', '.pdf', '.png', '.txt']);
+const ALLOWED_CONVERT_OUT_EXTS = new Set([
+  '.fcs',
+  '.csv',
+  '.tsv',
+  '.wsp',
+  '.xml',
+  '.gatingml',
+  '.acs',
+  '.py',
+  '.r',
+  '.json',
+]);
+const ALLOWED_MIGRATE_IN_EXTS = new Set([
+  '.wsp',
+  '.xml',
+  '.gatingml',
+  '.mtx',
+  '.csv',
+  '.tsv',
+  '.txt',
+  '.json',
+  '.acs',
+]);
+
+function assertSafeOutputTarget(
+  toolName: 'plot' | 'convert',
+  relOut: string,
+  convertTarget?: string,
+): void {
+  const segments = relOut.split('/').filter(Boolean);
+  if (segments.length === 0 || segments.some((seg) => seg.startsWith('.'))) {
+    throw new SecurityError(
+      `Refusing to write to hidden or dot-prefixed path: "${relOut}"`,
+      403,
+    );
+  }
+  const lower = relOut.toLowerCase();
+  const ext = path.extname(lower);
+  if (toolName === 'plot') {
+    if (!ALLOWED_PLOT_OUT_EXTS.has(ext)) {
+      throw new SecurityError(
+        `Disallowed plot output extension "${ext || '(none)'}"; allowed: .svg, .pdf, .png, .txt`,
+        400,
+      );
+    }
+    return;
+  }
+  if (convertTarget === 'anndata' && ext === '') {
+    return;
+  }
+  if (!ALLOWED_CONVERT_OUT_EXTS.has(ext) && !lower.endsWith('.flowcyto.json')) {
+    throw new SecurityError(
+      `Disallowed convert output extension "${ext || '(none)'}" for outPath "${relOut}"`,
+      400,
+    );
+  }
+}
+
+function assertFileSizeWithin(safePath: string, maxBytes: number, label: string): void {
+  const st = fs.statSync(safePath);
+  if (!st.isFile()) {
+    throw new SecurityError(`Expected a regular file for ${label}`, 400);
+  }
+  if (st.size > maxBytes) {
+    throw new SecurityError(
+      `${label} exceeds maximum allowed size (${st.size} > ${maxBytes} bytes)`,
+      413,
+    );
+  }
+}
+
 function writeFileAtomic(targetPath: string, data: string | Uint8Array): number {
   const parentDir = path.dirname(targetPath);
   fs.mkdirSync(parentDir, { recursive: true });
@@ -488,15 +564,24 @@ export class FlowCytoMcpEngine {
     return path.relative(this.canonicalRoot(), safeAbsPath).replace(/\\/g, '/');
   }
 
-  private loadFileIntoContext(userPath: string): string {
+  private loadFileIntoContext(userPath: string, options: { setActive?: boolean } = {}): string {
     const safePath = resolveSafeWorkspacePath(this.workspaceRoot, userPath);
+    if (!/\.(fcs|lmd)$/i.test(safePath)) {
+      throw new SecurityError(
+        `Unsupported cytometry file extension for "${path.basename(safePath)}"; expected .fcs or .lmd`,
+        400,
+      );
+    }
+    assertFileSizeWithin(safePath, MAX_FCS_FILE_BYTES, 'FCS/LMD dataset');
     const bytes = new Uint8Array(fs.readFileSync(safePath));
     const ds = safePath.toLowerCase().endsWith('.lmd') ? parseLmd(bytes).primary : parseFcs(bytes);
     const key = path.basename(safePath);
     const relPath = this.toRelativePath(safePath);
     this.context.datasets.set(key, ds);
     this.samplePaths.set(key, relPath);
-    this.context.activeSampleId = key;
+    if (options.setActive !== false) {
+      this.context.activeSampleId = key;
+    }
     if (!this.context.workspace.samples.some((s) => s.id === key)) {
       this.context.workspace.samples.push({
         id: key,
@@ -510,7 +595,8 @@ export class FlowCytoMcpEngine {
     this.emitWs('sample:load', {
       sampleId: key,
       sampleName: ds.sampleName,
-      samplePath: relPath,
+      samplePath: safePath,
+      relativePath: relPath,
       eventCount: ds.eventCount,
       modality: ds.modality,
       channels: ds.channels.map((c) => ({ name: c.name, stain: c.stain })),
@@ -518,16 +604,16 @@ export class FlowCytoMcpEngine {
     return key;
   }
 
-  private maybeAutoLoadSampleRef(val: string): string {
+  private maybeAutoLoadSampleRef(val: string, options: { setActive?: boolean } = {}): string {
     if (this.context.datasets.has(val)) return val;
     if (val.includes('/') || val.includes('\\') || val.includes('..')) {
-      return this.loadFileIntoContext(val);
+      return this.loadFileIntoContext(val, options);
     }
     // Also auto-load bare filenames (e.g. "unstained.fcs") if present inside workspaceRoot
     try {
       const candidate = resolveSafeWorkspacePath(this.workspaceRoot, val);
       if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-        return this.loadFileIntoContext(val);
+        return this.loadFileIntoContext(val, options);
       }
     } catch (err) {
       if (err instanceof SecurityError) throw err;
@@ -564,6 +650,7 @@ export class FlowCytoMcpEngine {
       visited.add(canonDir);
 
       for (const entry of fs.readdirSync(canonDir, { withFileTypes: true })) {
+        if (results.length >= MAX_WORKSPACE_SCAN_FILES) break;
         if (entry.name.startsWith('.') || entry.name === 'node_modules') continue;
         const full = path.join(canonDir, entry.name);
         let realFull: string;
@@ -647,11 +734,50 @@ export class FlowCytoMcpEngine {
     if (toolName === 'load_workspace') {
       const filePath = typeof args.filePath === 'string' ? args.filePath : '';
       if (!filePath) throw new Error('load_workspace requires filePath');
+      const lower = filePath.toLowerCase();
+      if (!lower.endsWith('.flowcyto.json') && !lower.endsWith('.json')) {
+        throw new SecurityError('load_workspace requires a .flowcyto.json or .json file', 400);
+      }
       const safePath = resolveSafeWorkspacePath(this.workspaceRoot, filePath);
+      assertFileSizeWithin(safePath, MAX_TEXT_FILE_BYTES, 'Workspace JSON');
       const raw = fs.readFileSync(safePath, 'utf8');
       const ws = parseWorkspaceJson(raw);
       this.context.workspace = ws;
       const relPath = this.toRelativePath(safePath);
+      const wsDir = path.dirname(safePath);
+      const reloadedSamples: string[] = [];
+      const warnings: string[] = [];
+      for (const sample of ws.samples) {
+        if (!sample.filePath) continue;
+        const candidates = path.isAbsolute(sample.filePath)
+          ? [sample.filePath]
+          : [sample.filePath, path.relative(this.canonicalRoot(), path.resolve(wsDir, sample.filePath))];
+        let loaded = false;
+        for (const cand of candidates) {
+          try {
+            const resolved = resolveSafeWorkspacePath(this.workspaceRoot, cand);
+            if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) continue;
+            assertFileSizeWithin(resolved, MAX_FCS_FILE_BYTES, 'FCS/LMD dataset');
+            const bytes = new Uint8Array(fs.readFileSync(resolved));
+            const ds = resolved.toLowerCase().endsWith('.lmd') ? parseLmd(bytes).primary : parseFcs(bytes);
+            const sampleKey = sample.id || path.basename(resolved);
+            this.context.datasets.set(sampleKey, ds);
+            this.samplePaths.set(sampleKey, this.toRelativePath(resolved));
+            if (!this.context.activeSampleId) this.context.activeSampleId = sampleKey;
+            reloadedSamples.push(sampleKey);
+            loaded = true;
+            break;
+          } catch {
+            // Try next candidate or warn below
+          }
+        }
+        if (!loaded) {
+          warnings.push(`Referenced sample file not found in workspace: "${sample.filePath}"`);
+        }
+      }
+      if (reloadedSamples.length > 0) {
+        this.context.activeSampleId = reloadedSamples[0];
+      }
       this.emitWs('workspace:update', {
         tool: 'load_workspace',
         filePath: relPath,
@@ -663,6 +789,9 @@ export class FlowCytoMcpEngine {
         name: ws.name,
         gateCount: ws.gates.length,
         sampleCount: ws.samples.length,
+        reloadedSampleCount: reloadedSamples.length,
+        reloadedSamples,
+        warnings,
         compensationMatrixCount: ws.compensationMatrices.length,
         unmixingModelCount: ws.unmixingModels.length,
         workspace: ws,
@@ -716,16 +845,33 @@ export class FlowCytoMcpEngine {
     };
   }
 
-  handleRequest(req: JsonRpcRequest): JsonRpcResponse | null {
-    const id = req.id ?? null;
+  handleRequest(req: unknown): JsonRpcResponse | null {
+    if (!req || typeof req !== 'object' || Array.isArray(req)) {
+      return {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'Invalid Request: expected a JSON-RPC object' },
+      };
+    }
+    const rpc = req as Partial<JsonRpcRequest>;
+    const hasId = Object.prototype.hasOwnProperty.call(rpc, 'id') && rpc.id !== undefined;
+    const id = rpc.id ?? null;
 
-    // Notifications (no id) return null
-    if (req.method === 'notifications/initialized' || req.method === 'initialized') {
+    if (typeof rpc.method !== 'string' || rpc.method.length === 0) {
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32600, message: 'Invalid Request: missing method' },
+      };
+    }
+
+    // JSON-RPC 2.0 notifications (omitted `id`) must never receive a response.
+    if (!hasId || rpc.method === 'notifications/initialized' || rpc.method === 'initialized') {
       return null;
     }
 
     try {
-      switch (req.method) {
+      switch (rpc.method) {
         case 'initialize':
           return {
             jsonrpc: '2.0',
@@ -739,7 +885,7 @@ export class FlowCytoMcpEngine {
               },
               serverInfo: {
                 name: 'flowcyto-mcp',
-                version: '0.1.0',
+                version: '0.1.1',
               },
             },
           };
@@ -768,7 +914,7 @@ export class FlowCytoMcpEngine {
           };
 
         case 'tools/call': {
-          const params = req.params ?? {};
+          const params = rpc.params ?? {};
           const rawName = String(params.name ?? '');
           const args = { ...((params.arguments as Record<string, unknown>) ?? {}) };
 
@@ -822,6 +968,14 @@ export class FlowCytoMcpEngine {
           if (typeof args.filePath === 'string' && args.filePath.length > 0) {
             if (toolName === 'migrate') {
               const safePath = resolveSafeWorkspacePath(this.workspaceRoot, args.filePath);
+              const ext = path.extname(safePath.toLowerCase());
+              if (!ALLOWED_MIGRATE_IN_EXTS.has(ext) && !safePath.toLowerCase().endsWith('.flowcyto.json')) {
+                throw new SecurityError(
+                  `Disallowed migrate file extension "${ext || '(none)'}"`,
+                  400,
+                );
+              }
+              assertFileSizeWithin(safePath, MAX_TEXT_FILE_BYTES, 'Migration artifact');
               args.content = fs.readFileSync(safePath, 'utf8');
               args.fileName = args.fileName ?? path.basename(safePath);
             } else {
@@ -832,27 +986,59 @@ export class FlowCytoMcpEngine {
             delete args.filePath;
           }
 
-          // Reject path-traversal attempts & auto-load workspace-contained files in sample ref fields
-          for (const field of ['sampleId', 'leftId', 'rightId', 'fmoSampleId', 'unstainedId']) {
-            const val = args[field];
-            if (typeof val === 'string' && val.length > 0) {
-              args[field] = this.maybeAutoLoadSampleRef(val);
+          if (toolName === 'diff' && args.kind === 'workspace') {
+            for (const [idField, wsField] of [
+              ['leftId', 'leftWorkspace'],
+              ['rightId', 'rightWorkspace'],
+            ] as const) {
+              const ref = args[idField];
+              if (!args[wsField] && typeof ref === 'string' && ref.length > 0) {
+                if (ref === 'current' || ref === 'workspace://current') {
+                  args[wsField] = this.context.workspace;
+                } else {
+                  const safeWsPath = resolveSafeWorkspacePath(this.workspaceRoot, ref);
+                  const lowerRef = safeWsPath.toLowerCase();
+                  if (!lowerRef.endsWith('.flowcyto.json') && !lowerRef.endsWith('.json')) {
+                    throw new SecurityError(
+                      `Workspace diff requires .flowcyto.json or .json files; got "${ref}"`,
+                      400,
+                    );
+                  }
+                  assertFileSizeWithin(safeWsPath, MAX_TEXT_FILE_BYTES, 'Workspace JSON');
+                  args[wsField] = parseWorkspaceJson(fs.readFileSync(safeWsPath, 'utf8'));
+                }
+              }
+            }
+          } else {
+            // Reject path-traversal attempts & auto-load workspace-contained files in sample ref fields
+            for (const field of ['sampleId', 'leftId', 'rightId'] as const) {
+              const val = args[field];
+              if (typeof val === 'string' && val.length > 0) {
+                args[field] = this.maybeAutoLoadSampleRef(val, { setActive: field === 'sampleId' });
+              }
+            }
+            for (const field of ['fmoSampleId', 'unstainedId'] as const) {
+              const val = args[field];
+              if (typeof val === 'string' && val.length > 0) {
+                args[field] = this.maybeAutoLoadSampleRef(val, { setActive: false });
+              }
             }
           }
 
-          // Auto-load singleStainMap file paths for compensate & unmix
+          // Auto-load singleStainMap file paths for compensate & unmix without mutating activeSampleId
           if (
             (toolName === 'compensate' || toolName === 'unmix') &&
             args.singleStainMap &&
             typeof args.singleStainMap === 'object' &&
             !Array.isArray(args.singleStainMap)
           ) {
-            const resolvedMap: Record<string, string> = {};
+            const resolvedMap: Record<string, string> = Object.create(null);
             for (const [ch, refVal] of Object.entries(
               args.singleStainMap as Record<string, unknown>,
             )) {
+              if (ch === '__proto__' || ch === 'constructor' || ch === 'prototype') continue;
               if (typeof refVal === 'string' && refVal.length > 0) {
-                resolvedMap[ch] = this.maybeAutoLoadSampleRef(refVal);
+                resolvedMap[ch] = this.maybeAutoLoadSampleRef(refVal, { setActive: false });
               }
             }
             args.singleStainMap = resolvedMap;
@@ -887,6 +1073,11 @@ export class FlowCytoMcpEngine {
           if (outPath !== undefined) {
             const safeOut = resolveSafeWorkspacePath(this.workspaceRoot, outPath);
             const relOut = this.toRelativePath(safeOut);
+            assertSafeOutputTarget(
+              toolName as 'plot' | 'convert',
+              relOut,
+              typeof args.to === 'string' ? args.to : undefined,
+            );
             let writtenBytes = 0;
             if (rawResult && rawResult.bytes instanceof Uint8Array) {
               writtenBytes = writeFileAtomic(safeOut, rawResult.bytes);
@@ -968,6 +1159,8 @@ export class FlowCytoMcpEngine {
           ) {
             this.emitWs('workspace:update', {
               tool: toolName,
+              action: toolName === 'gate' ? args.action : undefined,
+              replace: toolName === 'gate' && args.action === 'remove' ? true : undefined,
               ...sampleMeta,
               gates: this.context.workspace.gates,
               gate: args.gate,
@@ -997,7 +1190,7 @@ export class FlowCytoMcpEngine {
           };
 
         case 'resources/read': {
-          const uri = String(req.params?.uri ?? '');
+          const uri = String(rpc.params?.uri ?? '');
           let payload: unknown;
           if (uri === 'flowcyto://workspace/current') {
             payload = this.context.workspace;
@@ -1043,8 +1236,8 @@ export class FlowCytoMcpEngine {
           };
 
         case 'prompts/get': {
-          const name = String(req.params?.name ?? '');
-          const args = (req.params?.arguments as Record<string, string>) ?? {};
+          const name = String(rpc.params?.name ?? '');
+          const args = (rpc.params?.arguments as Record<string, string>) ?? {};
           const promptDef = MCP_PROMPTS.find((p) => p.name === name);
           if (!promptDef) {
             return {
@@ -1077,7 +1270,7 @@ export class FlowCytoMcpEngine {
           return {
             jsonrpc: '2.0',
             id,
-            error: { code: -32601, message: `Method not found: "${req.method}"` },
+            error: { code: -32601, message: `Method not found: "${rpc.method}"` },
           };
       }
     } catch (err) {
@@ -1156,9 +1349,14 @@ export async function startHttpMcpServer(
   const host = options.host ?? '127.0.0.1';
   const requestedPort = options.port ?? 47832;
   const maxBodyBytes = options.maxBodyBytes ?? 4_194_304;
-  const expectedToken = options.token ?? process.env.FLOWCYTO_MCP_TOKEN;
+  const hasEnvToken = Object.prototype.hasOwnProperty.call(process.env, 'FLOWCYTO_MCP_TOKEN');
+  const expectedToken =
+    options.token !== undefined ? options.token : hasEnvToken ? process.env.FLOWCYTO_MCP_TOKEN : undefined;
+  if (expectedToken !== undefined && expectedToken.trim().length === 0) {
+    throw new SecurityError('FLOWCYTO_MCP_TOKEN must not be empty', 400);
+  }
   const engine = new FlowCytoMcpEngine(options);
-  const sessionId = crypto.randomUUID();
+  const issuedSessions = new Set<string>();
 
   const server = http.createServer((req, res) => {
     // 1. Strict Host & Origin checks (mitigate DNS rebinding & cross-site requests)
@@ -1186,8 +1384,17 @@ export async function startHttpMcpServer(
       return;
     }
 
+    let urlPath = '/';
+    try {
+      urlPath = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+    } catch {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Malformed request URL' }));
+      return;
+    }
+
     // 2. Health endpoint
-    if (req.method === 'GET' && req.url === '/health') {
+    if (req.method === 'GET' && urlPath === '/health') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(
         JSON.stringify({
@@ -1196,6 +1403,12 @@ export async function startHttpMcpServer(
           tools: ALL_MCP_TOOL_NAMES.length,
         }),
       );
+      return;
+    }
+
+    if (urlPath !== '/mcp') {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Not Found: use POST /mcp or GET /health' }));
       return;
     }
 
@@ -1212,16 +1425,38 @@ export async function startHttpMcpServer(
       return;
     }
 
+    const contentType = req.headers['content-type'];
+    if (
+      typeof contentType !== 'string' ||
+      !contentType.toLowerCase().includes('application/json')
+    ) {
+      res.writeHead(415, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Unsupported Media Type: expected application/json' }));
+      return;
+    }
+
+    const incomingSession = req.headers['mcp-session-id'];
+    if (incomingSession !== undefined) {
+      if (typeof incomingSession !== 'string' || !issuedSessions.has(incomingSession)) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unknown or expired Mcp-Session-Id' }));
+        return;
+      }
+    }
+
     const chunks: Buffer[] = [];
     let totalBytes = 0;
     let aborted = false;
 
     req.on('data', (chunk: Buffer) => {
+      if (aborted) return;
       totalBytes += chunk.length;
       if (totalBytes > maxBodyBytes) {
         aborted = true;
-        res.writeHead(413, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: `Payload exceeds ${maxBodyBytes} byte limit` }));
+        if (!res.headersSent) {
+          res.writeHead(413, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: `Payload exceeds ${maxBodyBytes} byte limit` }));
+        }
         req.destroy();
         return;
       }
@@ -1229,11 +1464,11 @@ export async function startHttpMcpServer(
     });
 
     req.on('end', () => {
-      if (aborted) return;
+      if (aborted || res.writableEnded) return;
       const bodyStr = Buffer.concat(chunks).toString('utf8');
-      let parsed: JsonRpcRequest;
+      let parsed: unknown;
       try {
-        parsed = JSON.parse(bodyStr) as JsonRpcRequest;
+        parsed = JSON.parse(bodyStr);
       } catch {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(
@@ -1247,10 +1482,20 @@ export async function startHttpMcpServer(
       }
 
       const resp = engine.handleRequest(parsed);
-      res.writeHead(resp ? 200 : 202, {
-        'Content-Type': 'application/json',
-        'Mcp-Session-Id': sessionId,
-      });
+      let activeSession = typeof incomingSession === 'string' ? incomingSession : undefined;
+      if (
+        !activeSession &&
+        parsed &&
+        typeof parsed === 'object' &&
+        !Array.isArray(parsed) &&
+        (parsed as { method?: unknown }).method === 'initialize'
+      ) {
+        activeSession = crypto.randomUUID();
+        issuedSessions.add(activeSession);
+      }
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (activeSession) headers['Mcp-Session-Id'] = activeSession;
+      res.writeHead(resp ? 200 : 202, headers);
       res.end(resp ? JSON.stringify(resp) : '');
     });
   });

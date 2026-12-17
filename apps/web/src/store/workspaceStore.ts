@@ -1,11 +1,11 @@
 import { createContext, useContext, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import * as c from '@flowcyto/cyto-core';
 import type { Fixture, Study, View, jobs } from '../workers/engine';
-import { getState, subscribe, update, query, openWindow, popout } from './windowManager';
+import { getState, subscribe, update, query, openWindow, popout, onSyncConflict } from './windowManager';
 import { watchFiles, openedFile, type OpenedFile } from './desktop';
 import { linked, mergeGates, partition, replaceGate } from './gates';
 import { snapshot, studioKey, viewKey, type Layout } from './model';
-import { nudge } from '../components/plots/GateOverlay';
+import { isGateDragging, nudge } from '../components/plots/GateOverlay';
 import { run, useResult } from './compute';
 
 export const tabs = {
@@ -120,7 +120,9 @@ export function useWorkspace() {
   const [tab, setTab] = useState<Tab>('canvas');
   const [dialog, setDialog] = useState<Dialog>(null),
     [notice, notify] = useState(''),
-    [busy, setBusy] = useState(false);
+    [busyCount, setBusyCount] = useState(0);
+  const busy = busyCount > 0;
+  const loadSeq = useRef(0);
   const [tool, setTool] = useState<Drawing>('select');
   const [proposal, setProposal] = useState<Proposal>(),
     [connected, setConnected] = useState(false);
@@ -212,6 +214,7 @@ export function useWorkspace() {
   useEffect(() => {
     if (result.error) notify(result.error);
   }, [result.error]);
+  useEffect(() => onSyncConflict((message) => notify(message)), []);
   useEffect(() => {
     if (notice) {
       const t = setTimeout(() => notify(''), 3300);
@@ -283,18 +286,21 @@ export function useWorkspace() {
     return () => window.removeEventListener('beforeunload', warn);
   }, [shared.dirty]);
   async function task(fn: () => Promise<void>) {
-    setBusy(true);
+    setBusyCount((c) => c + 1);
     try {
       await fn();
     } catch (e) {
       notify(String(e));
     } finally {
-      setBusy(false);
+      setBusyCount((c) => Math.max(0, c - 1));
     }
   }
   const load = (name: Fixture) =>
     task(async () => {
-      change(await run('fixture', name));
+      const seq = ++loadSeq.current;
+      const next = await run('fixture', name);
+      if (seq !== loadSeq.current) return;
+      change(next);
     });
   const trees = () => study.samples.map((s) => s.gates);
   function write(lists: Trees, drag = false, base = study) {
@@ -390,8 +396,10 @@ export function useWorkspace() {
   const toggleComp = () =>
     task(async () => {
       if (!study.comp && !disabledComp) return;
-      const next = await run('correct', study, study.comp ? 'raw' : disabledComp!);
-      update({ study: next, disabledComp: study.comp, dirty: true });
+      const origin = study;
+      const next = await run('correct', origin, origin.comp ? 'raw' : disabledComp!);
+      if (getState().study !== origin) return;
+      update({ study: next, disabledComp: origin.comp, dirty: true });
     });
   function openPlot(id = gateId, plot?: View, sampleIndex = index) {
     const sample = study.samples[sampleIndex];
@@ -408,34 +416,40 @@ export function useWorkspace() {
   }
   const propose = () =>
     task(async () => {
+      const origin = study;
       const response = await run(
         'propose',
         data,
-        study.samples.find((x) => x.role === 'fmo')?.data,
+        origin.samples.find((x) => x.role === 'fmo')?.data,
         root,
-        study.samples.find((x) => x.role === 'unstained')?.data,
+        origin.samples.find((x) => x.role === 'unstained')?.data,
       );
+      if (getState().study !== origin) return;
       setProposal(response);
       setDialog('ai');
     });
   const batch = () =>
     task(async () => {
-      const lists = await run('batch', study, index);
+      const origin = study;
+      const lists = await run('batch', origin, index);
+      if (getState().study !== origin) return;
       remember(trees());
       write(lists);
       notify(
         'Applied ' +
           gates.length +
           ' gates to ' +
-          study.samples.filter((s) => s.role === 'sample').length +
+          origin.samples.filter((s) => s.role === 'sample').length +
           ' samples',
       );
     });
   const useTemplate = (id: string) =>
     task(async () => {
+      const origin = study;
       const list = await run('template', data, id);
       if (!list.length) throw Error('Template has no matching channels');
       await run('validate', data, list);
+      if (getState().study !== origin) return;
       commit(list);
       select(list[0].id, list);
       setTab('canvas');
@@ -465,20 +479,43 @@ export function useWorkspace() {
   }, []);
 
   async function remote(type: string, p: Record<string, unknown>) {
-    if (!['sample:load', 'plot:focus', 'gate:propose', 'workspace:update', 'qc:highlight'].includes(type))
+    if (
+      ![
+        'sample:load',
+        'plot:focus',
+        'gate:propose',
+        'gate:remove',
+        'gates:sync',
+        'workspace:update',
+        'qc:highlight',
+      ].includes(type)
+    )
       return;
+    const ws = p.workspace as Partial<c.FlowCytoWorkspace> | undefined;
+    if (
+      type === 'workspace:update' &&
+      ws?.schemaVersion &&
+      (p.tool === 'load_workspace' || ws.provenance?.some((e) => e.tool === studioKey))
+    ) {
+      await importFiles([
+        { name: 'workspace.flowcyto.json', bytes: new TextEncoder().encode(JSON.stringify(ws)) },
+      ]);
+      return;
+    }
     const path = String(p.samplePath ?? '');
     const name = String(p.sampleName ?? path.split(/[\\/]/).at(-1) ?? '');
     const target = name
       ? study.samples.findIndex((a) => [a.raw.sampleName, a.data.sampleName, a.name].includes(name))
-      : index;
-    if (target < 0) {
+      : study.samples.length > 0
+        ? Math.min(index, study.samples.length - 1)
+        : -1;
+    if (target < 0 || !study.samples[target]) {
       if (type === 'sample:load' && path && window.__TAURI__) {
         if (shared.dirty) throw Error('Save changes before loading ' + name);
         await importFiles([await openedFile({ path, name: path.split(/[\\/]/).at(-1)! })]);
         return;
       }
-      throw Error('Open ' + (path || name) + ' in Studio to receive bridge updates.');
+      throw Error('Open ' + (path || name || 'a sample') + ' in Studio to receive bridge updates.');
     }
     const sample = study.samples[target],
       { data, gates } = sample;
@@ -510,15 +547,36 @@ export function useWorkspace() {
       setTab('canvas');
       return;
     }
-    const ws = p.workspace as Partial<c.FlowCytoWorkspace> | undefined;
-    if (
-      type === 'workspace:update' &&
-      ws?.schemaVersion &&
-      (p.tool === 'load_workspace' || ws.provenance?.some((e) => e.tool === studioKey))
-    ) {
-      await importFiles([
-        { name: 'workspace.flowcyto.json', bytes: new TextEncoder().encode(JSON.stringify(ws)) },
-      ]);
+    if (type === 'gate:remove') {
+      const removeIds = new Set<string>(
+        Array.isArray(p.gateIds)
+          ? p.gateIds.map(String)
+          : p.gateId
+            ? [String(p.gateId)]
+            : [],
+      );
+      if (removeIds.size > 0) {
+        let size: number;
+        do {
+          size = removeIds.size;
+          for (const g of gates) {
+            if (
+              (g.parentId && removeIds.has(g.parentId)) ||
+              (g.type === 'boolean' && g.refs.some((r) => removeIds.has(r)))
+            ) {
+              removeIds.add(g.id);
+            }
+          }
+        } while (removeIds.size !== size);
+        const remaining = gates.filter((g) => !removeIds.has(g.id));
+        const lists = trees();
+        lists[target] = remaining;
+        remember(trees());
+        write(lists, false, study);
+        const nextNode = remaining.find((g) => g.id === gateId);
+        setFocus({ index: target, gateId: nextNode?.id ?? 'root', view: viewFor(data, nextNode) });
+        setTab('canvas');
+      }
       return;
     }
     const input =
@@ -527,7 +585,11 @@ export function useWorkspace() {
         : (p.gates ?? ws?.gates ?? (p.gate ? [p.gate] : []));
     if (!Array.isArray(input)) throw Error('Invalid bridge gates');
     const list = input.map((x) => c.GateNodeSchema.parse(x.gate ?? x));
-    const merged = mergeGates(gates, list);
+    const shouldReplace =
+      p.replace === true ||
+      p.action === 'remove' ||
+      (type === 'gates:sync' && p.replace !== false);
+    const merged = shouldReplace ? list : mergeGates(gates, list);
     let base = study;
     if (type === 'workspace:update') {
       const correction =
@@ -610,14 +672,23 @@ export function useWorkspace() {
   useEffect(() => {
     function key(e: KeyboardEvent) {
       if (shared.syncing || shared.syncError) return;
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        setDialog('palette');
-      }
       if (e.key === 'Escape') {
         setDialog(null);
         setTool('select');
         setConsole(false);
+        return;
+      }
+      if (busy || isGateDragging()) {
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+          e.preventDefault();
+          return;
+        }
+        if (busy) return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setDialog('palette');
+        return;
       }
       if (
         dialog ||

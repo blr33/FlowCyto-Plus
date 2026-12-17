@@ -40,6 +40,9 @@ export function parseCompensationMatrixText(
       throw new Error('No <spilloverMatrix> element found in FlowJo XML');
     }
     const rows = findChildren(matNodes[0], 'spillover');
+    if (rows.length === 0) {
+      throw new Error('Invalid FlowJo XML compensation matrix: no <spillover> rows found');
+    }
     const channels = rows.map((r) => getAttr(r, 'parameter') ?? '');
     const idx = new Map(channels.map((c, i) => [c, i]));
     const n = channels.length;
@@ -67,13 +70,25 @@ export function parseCompensationMatrixText(
     .map((l) => l.trim())
     .filter((l) => l.length > 0 && !l.startsWith('#'));
 
+  if (lines.length === 0) {
+    throw new Error('Empty compensation matrix input');
+  }
+
   if (detected === 'mtx' || (lines.length >= 4 && /^<.*>$/.test(lines[1]))) {
+    if (lines.length < 4) {
+      throw new Error(
+        `Invalid .mtx compensation matrix: expected at least 4 lines (name, delimiter, channels, rows), got ${lines.length}`,
+      );
+    }
     const delim = lines[1].replace(/^</, '').replace(/>$/, '') || '\t';
     const channels = lines[2]
       .split(delim)
       .map((s) => s.trim())
       .filter((s) => s.length > 0);
     const n = channels.length;
+    if (n === 0) {
+      throw new Error('Invalid .mtx compensation matrix: empty channel header');
+    }
     const matrix: number[][] = [];
     for (let r = 0; r < n; r++) {
       const rowStr = lines[3 + r] ?? '';
@@ -90,6 +105,9 @@ export function parseCompensationMatrixText(
   }
 
   // CSV / TSV / Cytobank CSV / OMIQ CSV
+  if (lines.length < 2) {
+    throw new Error('Invalid compensation matrix: expected header and at least one data row');
+  }
   const sep = detected === 'tsv' ? '\t' : ',';
   const splitLine = (line: string): string[] =>
     line
@@ -251,9 +269,16 @@ export function migrateWorkspace(options: {
     ],
   };
 
+  const MAX_FINITE_CONDITION_NUMBER = 1e15;
   const toCompEntry = (id: string, name: string, spill: SpilloverMatrixData): CompensationMatrix => {
     try {
-      return buildCompensationMatrix(spill, id, name);
+      const built = buildCompensationMatrix(spill, id, name);
+      return {
+        ...built,
+        conditionNumber: Number.isFinite(built.conditionNumber)
+          ? built.conditionNumber
+          : MAX_FINITE_CONDITION_NUMBER,
+      };
     } catch (err) {
       warnings.push(
         `Compensation matrix "${name}" could not be inverted (${err instanceof Error ? err.message : String(err)}).`,
@@ -264,7 +289,7 @@ export function migrateWorkspace(options: {
         channels: [...spill.channels],
         spillover: spill.matrix.map((r) => [...r]),
         inverse: spill.matrix.map((r, ri) => r.map((_, ci) => (ri === ci ? 1 : 0))),
-        conditionNumber: Infinity,
+        conditionNumber: MAX_FINITE_CONDITION_NUMBER,
       };
     }
   };

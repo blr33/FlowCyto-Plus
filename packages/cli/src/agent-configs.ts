@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -29,17 +30,48 @@ function timestampSlug(): string {
   return new Date().toISOString().replace(/[:.]/g, '-');
 }
 
+function assertNotSymlink(filePath: string): fs.Stats | null {
+  try {
+    const st = fs.lstatSync(filePath);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing to operate on symbolic link: "${filePath}"`);
+    }
+    return st;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return null;
+    throw err;
+  }
+}
+
 function atomicWrite(filePath: string, content: string): void {
+  const existingStat = assertNotSymlink(filePath);
+  if (existingStat) {
+    // Respect read-only permissions (e.g. 0444) instead of silently bypassing via rename.
+    fs.accessSync(filePath, fs.constants.W_OK);
+  }
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, content, 'utf8');
-  fs.renameSync(tmpPath, filePath);
+  const rand = crypto.randomBytes(6).toString('hex');
+  const tmpPath = `${filePath}.${process.pid}.${rand}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, content, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // ignore cleanup failure
+    }
+    throw err;
+  }
 }
 
 function backupIfExists(filePath: string): string | undefined {
-  if (!fs.existsSync(filePath)) return undefined;
-  const bak = `${filePath}.${timestampSlug()}.bak`;
-  fs.copyFileSync(filePath, bak);
+  const st = assertNotSymlink(filePath);
+  if (!st) return undefined;
+  const rand = crypto.randomBytes(4).toString('hex');
+  const bak = `${filePath}.${timestampSlug()}.${rand}.bak`;
+  const data = fs.readFileSync(filePath);
+  fs.writeFileSync(bak, data, { flag: 'wx', mode: 0o600 });
   return bak;
 }
 
@@ -111,6 +143,94 @@ function mergeJsonMcpConfig(existingContent: string | null): string {
   return JSON.stringify(obj, null, 2) + '\n';
 }
 
+/** Validate basic TOML structural integrity before merging so malformed files are rejected. */
+function validateTomlStructure(content: string): void {
+  const lines = content.split(/\r?\n/);
+  let bracketDepth = 0;
+  let inMultilineBasic = false;
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    if (inMultilineBasic) {
+      if (raw.includes('"""')) inMultilineBasic = false;
+      continue;
+    }
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (bracketDepth === 0 && trimmed.startsWith('[')) {
+      const noComment = trimmed.replace(/#.*$/, '').trim();
+      if (
+        (noComment.startsWith('[[') && !noComment.endsWith(']]')) ||
+        (!noComment.startsWith('[[') && !noComment.endsWith(']'))
+      ) {
+        throw new Error(`Malformed TOML table header at line ${i + 1}`);
+      }
+      continue;
+    }
+    if (bracketDepth === 0) {
+      // Check non-table assignment to mcp_servers (e.g. mcp_servers = "foo")
+      if (/^mcp_servers\s*=\s*(?!\{)/.test(trimmed)) {
+        throw new Error(`Invalid TOML at line ${i + 1}: "mcp_servers" must be a table`);
+      }
+      const eqIdx = trimmed.indexOf('=');
+      if (eqIdx < 0) {
+        throw new Error(`Malformed TOML line ${i + 1}: expected key = value or [table]`);
+      }
+      const rhs = trimmed.slice(eqIdx + 1).trim();
+      if (rhs.startsWith('"""')) {
+        if (!rhs.slice(3).includes('"""')) inMultilineBasic = true;
+        continue;
+      }
+      if (rhs.startsWith('"')) {
+        let escaped = false;
+        let closed = false;
+        for (let j = 1; j < rhs.length; j++) {
+          const ch = rhs[j];
+          if (escaped) {
+            escaped = false;
+            continue;
+          }
+          if (ch === '\\') {
+            escaped = true;
+            continue;
+          }
+          if (ch === '"') {
+            closed = true;
+            break;
+          }
+        }
+        if (!closed) {
+          throw new Error(`Malformed TOML at line ${i + 1}: unclosed string literal`);
+        }
+      }
+    }
+    // Track bracket/brace nesting outside strings/comments
+    let inStr: '"' | "'" | null = null;
+    let esc = false;
+    for (let j = 0; j < trimmed.length; j++) {
+      const ch = trimmed[j];
+      if (inStr) {
+        if (inStr === '"' && esc) {
+          esc = false;
+          continue;
+        }
+        if (inStr === '"' && ch === '\\') {
+          esc = true;
+          continue;
+        }
+        if (ch === inStr) inStr = null;
+        continue;
+      }
+      if (ch === '#') break;
+      if (ch === '"' || ch === "'") inStr = ch;
+      else if (ch === '[' || ch === '{') bracketDepth++;
+      else if (ch === ']' || ch === '}') bracketDepth = Math.max(0, bracketDepth - 1);
+    }
+  }
+  if (inMultilineBasic || bracketDepth !== 0) {
+    throw new Error('Malformed TOML: unclosed multiline string or bracket/brace');
+  }
+}
+
 /** Non-destructively merge `[mcp_servers.flowcyto]` into a TOML config file preserving existing comments & tables. */
 function mergeCodexTomlConfig(existingContent: string | null): string {
   const block = [
@@ -127,6 +247,8 @@ function mergeCodexTomlConfig(existingContent: string | null): string {
   if (!existingContent || existingContent.trim().length === 0) {
     return `# FlowCyto MCP server configuration for OpenAI Codex\n${block}`;
   }
+
+  validateTomlStructure(existingContent);
 
   // Replace existing [mcp_servers.flowcyto] (and optional [mcp_servers.flowcyto.env]) if present
   const envSectionRegex = /^\[mcp_servers\.flowcyto\.env\][^\S\r\n]*\r?\n(?:(?!^\[)[\s\S]*?)*/m;
@@ -177,7 +299,8 @@ export function installAgentConfigs(options: {
 
   for (const target of options.targets) {
     const configPath = defaultTargetPath(target, options.configDir);
-    const exists = fs.existsSync(configPath);
+    const st = assertNotSymlink(configPath);
+    const exists = st !== null;
     const existing = exists ? fs.readFileSync(configPath, 'utf8') : null;
 
     let format: 'json' | 'toml' | 'markdown';
@@ -249,12 +372,12 @@ export function runGitInit(targetDir: string): {
     if (!nextCfg.includes('[diff "flowcyto-fcs"]')) {
       nextCfg =
         nextCfg.trimEnd() +
-        '\n\n[diff "flowcyto-fcs"]\n\ttextconv = flowcyto inspect --json\n';
+        '\n\n[diff "flowcyto-fcs"]\n\ttextconv = flowcyto inspect --json --\n';
     }
     if (!nextCfg.includes('[diff "flowcyto-workspace"]')) {
       nextCfg =
         nextCfg.trimEnd() +
-        '\n\n[diff "flowcyto-workspace"]\n\tcommand = flowcyto diff\n';
+        '\n\n[diff "flowcyto-workspace"]\n\tcommand = flowcyto diff --\n';
     }
     if (nextCfg !== existingCfg) {
       backupIfExists(gitConfigPath);

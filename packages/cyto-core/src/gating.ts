@@ -86,10 +86,15 @@ export function resolveChannelIndex(dataset: FcsDataset, query: string): number 
   return -1;
 }
 
-/** Topological sort of GateNode DAG with explicit cycle detection. */
+/** Topological sort of GateNode DAG with explicit duplicate-ID and cycle detection. */
 export function topologicalSortGates(gates: readonly GateNode[]): GateNode[] {
   const byId = new Map<string, GateNode>();
-  for (const g of gates) byId.set(g.id, g);
+  for (const g of gates) {
+    if (byId.has(g.id)) {
+      throw new Error(`Duplicate gate ID "${g.id}" in gating DAG`);
+    }
+    byId.set(g.id, g);
+  }
 
   const state = new Map<string, 0 | 1 | 2>(); // 0=unvisited, 1=visiting, 2=done
   const order: GateNode[] = [];
@@ -214,12 +219,15 @@ function evaluateSingleGate(
     const xCol = getColumn(gate.xChannel, space, gate.xTransform);
     const lo = Math.min(gate.min, gate.max);
     const hi = Math.max(gate.min, gate.max);
-    for (let i = 0; i < n; i++) {
-      if (parentMask && parentMask[i] === 0) continue;
-      const x = xCol[i];
-      if (x >= lo && x <= hi) {
-        out[i] = 1;
-        count++;
+    if (!Number.isNaN(lo) && !Number.isNaN(hi)) {
+      for (let i = 0; i < n; i++) {
+        if (parentMask && parentMask[i] === 0) continue;
+        const x = xCol[i];
+        if (Number.isNaN(x)) continue;
+        if (x >= lo && x <= hi) {
+          out[i] = 1;
+          count++;
+        }
       }
     }
   } else if (gate.type === 'rectangle') {
@@ -229,64 +237,94 @@ function evaluateSingleGate(
     const xHi = Math.max(gate.xMin, gate.xMax);
     const yLo = Math.min(gate.yMin, gate.yMax);
     const yHi = Math.max(gate.yMin, gate.yMax);
-    for (let i = 0; i < n; i++) {
-      if (parentMask && parentMask[i] === 0) continue;
-      const x = xCol[i];
-      const y = yCol[i];
-      if (x >= xLo && x <= xHi && y >= yLo && y <= yHi) {
-        out[i] = 1;
-        count++;
+    if (
+      !Number.isNaN(xLo) &&
+      !Number.isNaN(xHi) &&
+      !Number.isNaN(yLo) &&
+      !Number.isNaN(yHi)
+    ) {
+      for (let i = 0; i < n; i++) {
+        if (parentMask && parentMask[i] === 0) continue;
+        const x = xCol[i];
+        const y = yCol[i];
+        if (Number.isNaN(x) || Number.isNaN(y)) continue;
+        if (x >= xLo && x <= xHi && y >= yLo && y <= yHi) {
+          out[i] = 1;
+          count++;
+        }
       }
     }
   } else if (gate.type === 'polygon') {
     const xCol = getColumn(gate.xChannel, space, gate.xTransform);
     const yCol = getColumn(gate.yChannel, space, gate.yTransform);
     const nv = gate.vertices.length;
-    const vx = new Float64Array(nv);
-    const vy = new Float64Array(nv);
-    let minX = Infinity;
-    let maxX = -Infinity;
-    let minY = Infinity;
-    let maxY = -Infinity;
-    for (let k = 0; k < nv; k++) {
-      const px = gate.vertices[k][0];
-      const py = gate.vertices[k][1];
-      vx[k] = px;
-      vy[k] = py;
-      if (px < minX) minX = px;
-      if (px > maxX) maxX = px;
-      if (py < minY) minY = py;
-      if (py > maxY) maxY = py;
-    }
-    for (let i = 0; i < n; i++) {
-      if (parentMask && parentMask[i] === 0) continue;
-      const x = xCol[i];
-      const y = yCol[i];
-      if (x < minX || x > maxX || y < minY || y > maxY) continue;
-      if (pointInPolygon(x, y, vx, vy, nv)) {
-        out[i] = 1;
-        count++;
+    if (nv >= 3) {
+      const vx = new Float64Array(nv);
+      const vy = new Float64Array(nv);
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minY = Infinity;
+      let maxY = -Infinity;
+      let validVerts = true;
+      for (let k = 0; k < nv; k++) {
+        const px = gate.vertices[k][0];
+        const py = gate.vertices[k][1];
+        if (!Number.isFinite(px) || !Number.isFinite(py)) {
+          validVerts = false;
+          break;
+        }
+        vx[k] = px;
+        vy[k] = py;
+        if (px < minX) minX = px;
+        if (px > maxX) maxX = px;
+        if (py < minY) minY = py;
+        if (py > maxY) maxY = py;
+      }
+      if (validVerts) {
+        for (let i = 0; i < n; i++) {
+          if (parentMask && parentMask[i] === 0) continue;
+          const x = xCol[i];
+          const y = yCol[i];
+          if (!(x >= minX && x <= maxX && y >= minY && y <= maxY)) continue;
+          if (pointInPolygon(x, y, vx, vy, nv)) {
+            out[i] = 1;
+            count++;
+          }
+        }
       }
     }
   } else if (gate.type === 'ellipse') {
     const xCol = getColumn(gate.xChannel, space, gate.xTransform);
     const yCol = getColumn(gate.yChannel, space, gate.yTransform);
-    const cos = Math.cos(gate.angleRad);
-    const sin = Math.sin(gate.angleRad);
-    const invRx = 1 / Math.max(1e-12, gate.rx);
-    const invRy = 1 / Math.max(1e-12, gate.ry);
-    const cx = gate.cx;
-    const cy = gate.cy;
+    if (
+      Number.isFinite(gate.cx) &&
+      Number.isFinite(gate.cy) &&
+      Number.isFinite(gate.angleRad) &&
+      Number.isFinite(gate.rx) &&
+      Number.isFinite(gate.ry) &&
+      gate.rx > 0 &&
+      gate.ry > 0
+    ) {
+      const cos = Math.cos(gate.angleRad);
+      const sin = Math.sin(gate.angleRad);
+      const invRx = 1 / gate.rx;
+      const invRy = 1 / gate.ry;
+      const cx = gate.cx;
+      const cy = gate.cy;
 
-    for (let i = 0; i < n; i++) {
-      if (parentMask && parentMask[i] === 0) continue;
-      const dx = xCol[i] - cx;
-      const dy = yCol[i] - cy;
-      const u = (dx * cos + dy * sin) * invRx;
-      const v = (-dx * sin + dy * cos) * invRy;
-      if (u * u + v * v <= 1.0) {
-        out[i] = 1;
-        count++;
+      for (let i = 0; i < n; i++) {
+        if (parentMask && parentMask[i] === 0) continue;
+        const x = xCol[i];
+        const y = yCol[i];
+        if (Number.isNaN(x) || Number.isNaN(y)) continue;
+        const dx = x - cx;
+        const dy = y - cy;
+        const u = (dx * cos + dy * sin) * invRx;
+        const v = (-dx * sin + dy * cos) * invRy;
+        if (u * u + v * v <= 1.0) {
+          out[i] = 1;
+          count++;
+        }
       }
     }
   } else if (gate.type === 'quadrant') {
@@ -295,22 +333,24 @@ function evaluateSingleGate(
     const cx = gate.cx;
     const cy = gate.cy;
     const reg = gate.region ?? 'Q2';
-
-    for (let i = 0; i < n; i++) {
-      if (parentMask && parentMask[i] === 0) continue;
-      const x = xCol[i];
-      const y = yCol[i];
-      const match =
-        reg === 'Q1'
-          ? x < cx && y >= cy
-          : reg === 'Q2'
-            ? x >= cx && y >= cy
-            : reg === 'Q3'
-              ? x >= cx && y < cy
-              : x < cx && y < cy;
-      if (match) {
-        out[i] = 1;
-        count++;
+    if (!Number.isNaN(cx) && !Number.isNaN(cy)) {
+      for (let i = 0; i < n; i++) {
+        if (parentMask && parentMask[i] === 0) continue;
+        const x = xCol[i];
+        const y = yCol[i];
+        if (Number.isNaN(x) || Number.isNaN(y)) continue;
+        const match =
+          reg === 'Q1'
+            ? x < cx && y >= cy
+            : reg === 'Q2'
+              ? x >= cx && y >= cy
+              : reg === 'Q3'
+                ? x >= cx && y < cy
+                : x < cx && y < cy;
+        if (match) {
+          out[i] = 1;
+          count++;
+        }
       }
     }
   }
@@ -379,7 +419,16 @@ export function evaluateGateDag(
   const getColumn = createColumnAccessor(dataset, options.transforms);
 
   for (const gate of sorted) {
-    const parentMask = gate.parentId ? masks.get(gate.parentId) ?? rootMask : rootMask;
+    let parentMask: Uint8Array | null;
+    if (!gate.parentId || gate.parentId === 'root') {
+      parentMask = rootMask;
+    } else {
+      const resolved = masks.get(gate.parentId);
+      if (!resolved) {
+        throw new Error(`Gate "${gate.id}" references unknown parent gate "${gate.parentId}"`);
+      }
+      parentMask = resolved;
+    }
     const { mask, count } = evaluateSingleGate(n, gate, parentMask, masks, getColumn);
     masks.set(gate.id, mask);
     counts.set(gate.id, count);
@@ -476,12 +525,19 @@ export function detectBimodalThreshold(
   let bestMB = 30;
   let bestMF = 90;
 
-  for (let i = 6; i < kde.length - 6; i++) {
+  // Pre-accumulate lower edge bins 0..5 into background class before Otsu split scan
+  const startBin = Math.min(6, kde.length);
+  for (let i = 0; i < startBin; i++) {
     wB += kde[i];
+    sumB += i * kde[i];
+  }
+
+  for (let i = startBin; i < kde.length - 6; i++) {
+    wB += kde[i];
+    sumB += i * kde[i];
     if (wB <= 0) continue;
     const wF = total - wB;
     if (wF <= 0) break;
-    sumB += i * kde[i];
     const mB = sumB / wB;
     const mF = (sumAll - sumB) / wF;
     const between = (wB / total) * (wF / total) * (mB - mF) ** 2;
@@ -1045,6 +1101,9 @@ export function proposeGatingStrategy(
     fmoDatasets?: Record<string, FcsDataset>;
   } = {},
 ): ProposedGate[] {
+  if (dataset.eventCount === 0 || dataset.channels.length === 0) {
+    return [];
+  }
   const proposed: ProposedGate[] = [];
   const builtGates: GateNode[] = [];
   const coveredChannels = new Set<string>();
@@ -1107,6 +1166,9 @@ export function proposeGatingStrategy(
   if (rootMask) {
     rootCount = 0;
     for (let i = 0; i < dataset.eventCount; i++) if (rootMask[i]) rootCount++;
+  }
+  if (rootCount === 0) {
+    return [];
   }
   const incMasks = new Map<string, Uint8Array>();
   const incCounts = new Map<string, number>([['root', rootCount]]);
@@ -2097,13 +2159,14 @@ export function applyGateTemplate(
   } = {},
 ): { gates: GateNode[]; evaluation: GateEvaluationResult; skippedSteps: string[] } {
   if (Array.isArray(template)) {
-    // Remap channel names via ontology onto target dataset
+    // Topologically sort template gates (parents before children) before remapping channels
+    const orderedTemplate = topologicalSortGates(template as readonly GateNode[]);
     const mapped: GateNode[] = [];
     const skippedSteps: string[] = [];
     const validIds = new Set<string>();
 
-    for (const g of template as readonly GateNode[]) {
-      if (g.parentId && !validIds.has(g.parentId)) {
+    for (const g of orderedTemplate) {
+      if (g.parentId && g.parentId !== 'root' && !validIds.has(g.parentId)) {
         skippedSteps.push(g.id);
         continue;
       }
@@ -2165,8 +2228,29 @@ export function applyGateTemplate(
     validIds.add(g.id);
   };
 
-  for (const step of pack.steps) {
-    if (step.parentId && !validIds.has(step.parentId)) {
+  // Topologically sort template pack steps (parents & boolean refs before dependents)
+  const stepById = new Map(pack.steps.map((s) => [s.id, s]));
+  const stepState = new Map<string, 0 | 1 | 2>();
+  const orderedSteps: Array<(typeof pack.steps)[number]> = [];
+  const visitStep = (s: (typeof pack.steps)[number]) => {
+    const st = stepState.get(s.id) ?? 0;
+    if (st === 2 || st === 1) return;
+    stepState.set(s.id, 1);
+    if (s.parentId && stepById.has(s.parentId)) {
+      visitStep(stepById.get(s.parentId)!);
+    }
+    if (s.gateType === 'boolean' && s.booleanRefs) {
+      for (const ref of s.booleanRefs) {
+        if (stepById.has(ref)) visitStep(stepById.get(ref)!);
+      }
+    }
+    stepState.set(s.id, 2);
+    orderedSteps.push(s);
+  };
+  for (const s of pack.steps) visitStep(s);
+
+  for (const step of orderedSteps) {
+    if (step.parentId && step.parentId !== 'root' && !validIds.has(step.parentId)) {
       skippedSteps.push(step.id);
       continue;
     }

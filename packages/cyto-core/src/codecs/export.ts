@@ -6,7 +6,11 @@ import {
   smoothGrid2D,
   type ColormapName,
 } from '../binning.js';
-import { defaultTransformForChannel, generateAxisTicks } from '../transforms.js';
+import {
+  defaultTransformForChannel,
+  forwardTransformValue,
+  generateAxisTicks,
+} from '../transforms.js';
 import type {
   FcsDataset,
   GateNode,
@@ -15,6 +19,22 @@ import type {
 } from '../types.js';
 import { escapeXml } from './xml.js';
 
+const CSV_FORMULA_PREFIX_RE = /^[=+\-@\t\r]/;
+
+function formatCsvCell(v: string | number, sep: string): string {
+  if (typeof v === 'number') {
+    return String(v);
+  }
+  let s = String(v);
+  if (CSV_FORMULA_PREFIX_RE.test(s)) {
+    s = `'${s}`;
+  }
+  if (s.includes(sep) || s.includes('"') || s.includes('\n') || s.includes('\r')) {
+    return `"${s.replaceAll('"', '""')}"`;
+  }
+  return s;
+}
+
 /** Export population statistics as tidy CSV or TSV. */
 export function exportStatsTable(
   stats: readonly PopulationStats[],
@@ -22,13 +42,7 @@ export function exportStatsTable(
   sampleName = 'Sample',
 ): string {
   const sep = format === 'tsv' ? '\t' : ',';
-  const esc = (v: string | number): string => {
-    const s = String(v);
-    if (s.includes(sep) || s.includes('"') || s.includes('\n')) {
-      return `"${s.replaceAll('"', '""')}"`;
-    }
-    return s;
-  };
+  const esc = (v: string | number): string => formatCsvCell(v, sep);
 
   // Collect all channel names present across stats
   const chNames = new Set<string>();
@@ -163,7 +177,7 @@ export function exportEventsCsv(
   mask: Uint8Array | null = null,
   maxEvents?: number,
 ): string {
-  const header = dataset.channels.map((c) => c.name).join(',');
+  const header = dataset.channels.map((c) => formatCsvCell(c.name, ',')).join(',');
   const lines = [header];
   const par = dataset.channels.length;
   let written = 0;
@@ -332,10 +346,8 @@ export interface PlotExportOptions {
   primaryLabel?: string;
 }
 
-function findChannelIndex(dataset: FcsDataset, query: string): number {
-  if (!query || !query.trim()) {
-    throw new Error(`Channel query is empty for dataset "${dataset.sampleName}"`);
-  }
+function tryFindChannelIndex(dataset: FcsDataset, query: string | undefined): number {
+  if (!query || !query.trim()) return -1;
   const trimmed = query.trim();
   const exact = dataset.channels.findIndex(
     (c) =>
@@ -346,7 +358,7 @@ function findChannelIndex(dataset: FcsDataset, query: string): number {
   if (exact >= 0) return exact;
   const lower = trimmed.toLowerCase();
   const stripped = lower.replace(/^(?:fjcomp-|comp-|unmixed-)/i, '');
-  const ci = dataset.channels.findIndex(
+  return dataset.channels.findIndex(
     (c) =>
       c.name.toLowerCase() === lower ||
       c.name.toLowerCase() === stripped ||
@@ -354,10 +366,33 @@ function findChannelIndex(dataset: FcsDataset, query: string): number {
       c.name.toLowerCase().includes(stripped) ||
       (c.stain.length > 0 && c.stain.toLowerCase().includes(stripped)),
   );
+}
+
+function findChannelIndex(dataset: FcsDataset, query: string): number {
+  if (!query || !query.trim()) {
+    throw new Error(`Channel query is empty for dataset "${dataset.sampleName}"`);
+  }
+  const ci = tryFindChannelIndex(dataset, query);
   if (ci < 0) {
     throw new Error(`Channel "${query}" not found in dataset "${dataset.sampleName}"`);
   }
   return ci;
+}
+
+const SAFE_SVG_COLOR_RE =
+  /^(?:#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})|(?:rgb|hsl)a?\(\s*[0-9.]+%?(?:\s*,\s*[0-9.]+%?){2}(?:\s*,\s*[0-9.]+%?)?\s*\)|[a-zA-Z]{3,20})$/;
+
+function sanitizeSvgColor(color: string | undefined, fallback = '#2563eb'): string {
+  if (!color) return fallback;
+  const trimmed = color.trim();
+  return SAFE_SVG_COLOR_RE.test(trimmed) ? trimmed : fallback;
+}
+
+function toDisplayCoord(val: number, tx: TransformSpec | undefined, isRaw: boolean): number {
+  if (!isRaw || !tx) return val;
+  if (val === -Infinity) return 0;
+  if (val === Infinity) return 1;
+  return forwardTransformValue(val, tx);
 }
 
 function formatAxisLabel(ch: { name: string; stain: string; label: string }): string {
@@ -374,51 +409,105 @@ function hexToPdfRgb(hex: string, fallback = '0.976 0.451 0.086'): string {
   return `${(((n >> 16) & 255) / 255).toFixed(3)} ${(((n >> 8) & 255) / 255).toFixed(3)} ${((n & 255) / 255).toFixed(3)}`;
 }
 
+function sampleRawEllipseDisplayPoints(
+  cx: number,
+  cy: number,
+  rx: number,
+  ry: number,
+  angleRad: number,
+  xTx: TransformSpec,
+  yTx: TransformSpec,
+  segments = 48,
+): Array<[number, number]> {
+  const cosA = Math.cos(angleRad);
+  const sinA = Math.sin(angleRad);
+  const pts: Array<[number, number]> = [];
+  for (let i = 0; i < segments; i++) {
+    const t = (i / segments) * Math.PI * 2;
+    const ex = rx * Math.cos(t);
+    const ey = ry * Math.sin(t);
+    const rawX = cx + ex * cosA - ey * sinA;
+    const rawY = cy + ex * sinA + ey * cosA;
+    pts.push([forwardTransformValue(rawX, xTx), forwardTransformValue(rawY, yTx)]);
+  }
+  return pts;
+}
+
 function renderGateSvg(
+  dataset: FcsDataset,
   gate: GateNode,
-  xChannel: string,
-  yChannel: string | undefined,
+  xIdx: number,
+  yIdx: number | undefined,
+  xTx: TransformSpec,
+  yTx: TransformSpec | undefined,
   px: (nx: number) => number,
   py: (ny: number) => number,
   strokeColor: string,
 ): string {
-  if (gate.type === 'polygon' && gate.xChannel === xChannel && gate.yChannel === yChannel) {
-    const pts = gate.vertices.map(([vx, vy]) => `${px(vx).toFixed(1)},${py(vy).toFixed(1)}`).join(' ');
-    const cx = gate.vertices.reduce((a, v) => a + v[0], 0) / gate.vertices.length;
-    const cy = gate.vertices.reduce((a, v) => a + v[1], 0) / gate.vertices.length;
-    return `<polygon points="${pts}" fill="${strokeColor}" fill-opacity="0.10" stroke="${strokeColor}" stroke-width="1.6"/>
-    <text x="${px(cx).toFixed(1)}" y="${(py(cy) - 4).toFixed(1)}" fill="${strokeColor}" font-size="10" font-weight="600" text-anchor="middle">${escapeXml(gate.name)}</text>`;
+  const safeStroke = escapeXml(strokeColor);
+  const isRaw = gate.coordinateSpace === 'raw';
+  const gxTx = gate.xTransform ?? xTx;
+  const gyTx = gate.yTransform ?? yTx;
+  const matchesX = (ch: string) => tryFindChannelIndex(dataset, ch) === xIdx;
+  const matchesY = (ch: string) => yIdx !== undefined && tryFindChannelIndex(dataset, ch) === yIdx;
+
+  if (gate.type === 'polygon' && matchesX(gate.xChannel) && matchesY(gate.yChannel) && gate.vertices.length >= 3) {
+    const dispVerts = gate.vertices.map(([vx, vy]) => [
+      toDisplayCoord(vx, gxTx, isRaw),
+      toDisplayCoord(vy, gyTx, isRaw),
+    ]);
+    const pts = dispVerts.map(([dx, dy]) => `${px(dx).toFixed(1)},${py(dy).toFixed(1)}`).join(' ');
+    const cx = dispVerts.reduce((a, v) => a + v[0], 0) / dispVerts.length;
+    const cy = dispVerts.reduce((a, v) => a + v[1], 0) / dispVerts.length;
+    return `<polygon points="${pts}" fill="${safeStroke}" fill-opacity="0.10" stroke="${safeStroke}" stroke-width="1.6"/>
+    <text x="${px(cx).toFixed(1)}" y="${(py(cy) - 4).toFixed(1)}" fill="${safeStroke}" font-size="10" font-weight="600" text-anchor="middle">${escapeXml(gate.name)}</text>`;
   }
-  if (gate.type === 'rectangle' && gate.xChannel === xChannel && gate.yChannel === yChannel) {
-    const x1 = px(gate.xMin);
-    const x2 = px(gate.xMax);
-    const y1 = py(gate.yMax);
-    const y2 = py(gate.yMin);
-    return `<rect x="${Math.min(x1, x2).toFixed(1)}" y="${Math.min(y1, y2).toFixed(1)}" width="${Math.abs(x2 - x1).toFixed(1)}" height="${Math.abs(y2 - y1).toFixed(1)}" fill="${strokeColor}" fill-opacity="0.10" stroke="${strokeColor}" stroke-width="1.6"/>
-    <text x="${((x1 + x2) / 2).toFixed(1)}" y="${(Math.min(y1, y2) - 4).toFixed(1)}" fill="${strokeColor}" font-size="10" font-weight="600" text-anchor="middle">${escapeXml(gate.name)}</text>`;
+  if (gate.type === 'rectangle' && matchesX(gate.xChannel) && matchesY(gate.yChannel)) {
+    const x1 = px(toDisplayCoord(gate.xMin, gxTx, isRaw));
+    const x2 = px(toDisplayCoord(gate.xMax, gxTx, isRaw));
+    const y1 = py(toDisplayCoord(gate.yMax, gyTx, isRaw));
+    const y2 = py(toDisplayCoord(gate.yMin, gyTx, isRaw));
+    return `<rect x="${Math.min(x1, x2).toFixed(1)}" y="${Math.min(y1, y2).toFixed(1)}" width="${Math.abs(x2 - x1).toFixed(1)}" height="${Math.abs(y2 - y1).toFixed(1)}" fill="${safeStroke}" fill-opacity="0.10" stroke="${safeStroke}" stroke-width="1.6"/>
+    <text x="${((x1 + x2) / 2).toFixed(1)}" y="${(Math.min(y1, y2) - 4).toFixed(1)}" fill="${safeStroke}" font-size="10" font-weight="600" text-anchor="middle">${escapeXml(gate.name)}</text>`;
   }
-  if (gate.type === 'ellipse' && gate.xChannel === xChannel && gate.yChannel === yChannel) {
+  if (gate.type === 'ellipse' && matchesX(gate.xChannel) && matchesY(gate.yChannel)) {
+    if (isRaw && gyTx) {
+      const dispPts = sampleRawEllipseDisplayPoints(
+        gate.cx,
+        gate.cy,
+        gate.rx,
+        gate.ry,
+        gate.angleRad,
+        gxTx,
+        gyTx,
+      );
+      const pts = dispPts.map(([dx, dy]) => `${px(dx).toFixed(1)},${py(dy).toFixed(1)}`).join(' ');
+      const cx = px(toDisplayCoord(gate.cx, gxTx, true));
+      const topY = Math.min(...dispPts.map(([, dy]) => py(dy)));
+      return `<polygon points="${pts}" fill="${safeStroke}" fill-opacity="0.10" stroke="${safeStroke}" stroke-width="1.6"/>
+    <text x="${cx.toFixed(1)}" y="${(topY - 4).toFixed(1)}" fill="${safeStroke}" font-size="10" font-weight="600" text-anchor="middle">${escapeXml(gate.name)}</text>`;
+    }
     const cx = px(gate.cx);
     const cy = py(gate.cy);
     const rx = Math.abs(px(gate.cx + gate.rx) - cx);
     const ry = Math.abs(py(gate.cy + gate.ry) - cy);
     const deg = (-gate.angleRad * 180) / Math.PI;
-    return `<ellipse cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" rx="${rx.toFixed(1)}" ry="${ry.toFixed(1)}" transform="rotate(${deg.toFixed(2)} ${cx.toFixed(1)} ${cy.toFixed(1)})" fill="${strokeColor}" fill-opacity="0.10" stroke="${strokeColor}" stroke-width="1.6"/>
-    <text x="${cx.toFixed(1)}" y="${(cy - ry - 4).toFixed(1)}" fill="${strokeColor}" font-size="10" font-weight="600" text-anchor="middle">${escapeXml(gate.name)}</text>`;
+    return `<ellipse cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" rx="${rx.toFixed(1)}" ry="${ry.toFixed(1)}" transform="rotate(${deg.toFixed(2)} ${cx.toFixed(1)} ${cy.toFixed(1)})" fill="${safeStroke}" fill-opacity="0.10" stroke="${safeStroke}" stroke-width="1.6"/>
+    <text x="${cx.toFixed(1)}" y="${(cy - ry - 4).toFixed(1)}" fill="${safeStroke}" font-size="10" font-weight="600" text-anchor="middle">${escapeXml(gate.name)}</text>`;
   }
-  if (gate.type === 'quadrant' && gate.xChannel === xChannel && gate.yChannel === yChannel) {
-    const cx = px(gate.cx);
-    const cy = py(gate.cy);
-    return `<line x1="${px(0).toFixed(1)}" y1="${cy.toFixed(1)}" x2="${px(1).toFixed(1)}" y2="${cy.toFixed(1)}" stroke="${strokeColor}" stroke-width="1.2" stroke-dasharray="4 3"/>
-    <line x1="${cx.toFixed(1)}" y1="${py(0).toFixed(1)}" x2="${cx.toFixed(1)}" y2="${py(1).toFixed(1)}" stroke="${strokeColor}" stroke-width="1.2" stroke-dasharray="4 3"/>`;
+  if (gate.type === 'quadrant' && matchesX(gate.xChannel) && matchesY(gate.yChannel)) {
+    const cx = px(toDisplayCoord(gate.cx, gxTx, isRaw));
+    const cy = py(toDisplayCoord(gate.cy, gyTx, isRaw));
+    return `<line x1="${px(0).toFixed(1)}" y1="${cy.toFixed(1)}" x2="${px(1).toFixed(1)}" y2="${cy.toFixed(1)}" stroke="${safeStroke}" stroke-width="1.2" stroke-dasharray="4 3"/>
+    <line x1="${cx.toFixed(1)}" y1="${py(0).toFixed(1)}" x2="${cx.toFixed(1)}" y2="${py(1).toFixed(1)}" stroke="${safeStroke}" stroke-width="1.2" stroke-dasharray="4 3"/>`;
   }
-  if (gate.type === 'range' && gate.xChannel === xChannel) {
-    const x1 = px(gate.min);
-    const x2 = px(gate.max);
+  if (gate.type === 'range' && matchesX(gate.xChannel)) {
+    const x1 = px(toDisplayCoord(gate.min, gxTx, isRaw));
+    const x2 = px(toDisplayCoord(gate.max, gxTx, isRaw));
     const midY = (py(0) + py(1)) / 2;
-    return `<line x1="${x1.toFixed(1)}" y1="${midY.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${midY.toFixed(1)}" stroke="${strokeColor}" stroke-width="2"/>
-    <line x1="${x1.toFixed(1)}" y1="${(midY - 8).toFixed(1)}" x2="${x1.toFixed(1)}" y2="${(midY + 8).toFixed(1)}" stroke="${strokeColor}" stroke-width="2"/>
-    <line x1="${x2.toFixed(1)}" y1="${(midY - 8).toFixed(1)}" x2="${x2.toFixed(1)}" y2="${(midY + 8).toFixed(1)}" stroke="${strokeColor}" stroke-width="2"/>`;
+    return `<line x1="${x1.toFixed(1)}" y1="${midY.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${midY.toFixed(1)}" stroke="${safeStroke}" stroke-width="2"/>
+    <line x1="${x1.toFixed(1)}" y1="${(midY - 8).toFixed(1)}" x2="${x1.toFixed(1)}" y2="${(midY + 8).toFixed(1)}" stroke="${safeStroke}" stroke-width="2"/>
+    <line x1="${x2.toFixed(1)}" y1="${(midY - 8).toFixed(1)}" x2="${x2.toFixed(1)}" y2="${(midY + 8).toFixed(1)}" stroke="${safeStroke}" stroke-width="2"/>`;
   }
   return '';
 }
@@ -457,6 +546,8 @@ export function exportPlotSvg(dataset: FcsDataset, options: PlotExportOptions): 
 
   const elements: string[] = [];
   let yLabelText: string | undefined;
+  let resolvedYIdx: number | undefined;
+  let resolvedYTx: TransformSpec | undefined;
 
   if (plotType === 'histogram' || !options.yChannel) {
     const h = bin1D(dataset.columns[xIdx], options.mask ?? null, {
@@ -476,7 +567,7 @@ export function exportPlotSvg(dataset: FcsDataset, options: PlotExportOptions): 
     );
 
     if (options.comparator) {
-      const compColor = options.comparator.color ?? '#f97316';
+      const compColor = sanitizeSvgColor(options.comparator.color, '#f97316');
       const compIdx = findChannelIndex(options.comparator.dataset, options.xChannel);
       const compH = bin1D(options.comparator.dataset.columns[compIdx], options.comparator.mask ?? null, {
         bins: options.bins ?? 128,
@@ -498,6 +589,8 @@ export function exportPlotSvg(dataset: FcsDataset, options: PlotExportOptions): 
     const yCh = dataset.channels[yIdx];
     yLabelText = formatAxisLabel(yCh);
     const yTx = options.yTransform ?? defaultTransformForChannel(yCh, dataset.modality);
+    resolvedYIdx = yIdx;
+    resolvedYTx = yTx;
     const bins = options.bins ?? 64;
     const binned = bin2D(dataset.columns[xIdx], dataset.columns[yIdx], options.mask ?? null, {
       bins,
@@ -559,7 +652,7 @@ export function exportPlotSvg(dataset: FcsDataset, options: PlotExportOptions): 
 
   // Comparator legend box (top-right inside plot)
   if (options.comparator) {
-    const compColor = options.comparator.color ?? '#f97316';
+    const compColor = sanitizeSvgColor(options.comparator.color, '#f97316');
     const primaryName = options.primaryLabel ?? dataset.sampleName;
     const compName = options.comparator.label ?? options.comparator.dataset.sampleName;
     const maxLen = Math.max(primaryName.length, compName.length);
@@ -594,7 +687,18 @@ export function exportPlotSvg(dataset: FcsDataset, options: PlotExportOptions): 
   // Gate overlays
   if (options.gates) {
     for (const g of options.gates) {
-      const svg = renderGateSvg(g, xCh.name, options.yChannel, px, py, g.color ?? gateStroke);
+      const resolvedColor = g.color !== undefined ? sanitizeSvgColor(g.color, '#2563eb') : gateStroke;
+      const svg = renderGateSvg(
+        dataset,
+        g,
+        xIdx,
+        resolvedYIdx,
+        xTx,
+        resolvedYTx,
+        px,
+        py,
+        resolvedColor,
+      );
       if (svg) elements.push(svg);
     }
   }
@@ -673,6 +777,8 @@ export function exportPlotPdf(dataset: FcsDataset, options: PlotExportOptions): 
   cmds.push(`${bgRgb} rg 0 0 ${width} ${height} re f`);
   cmds.push(`${panelRgb} rg ${padL} ${padB} ${pw} ${ph} re f`);
   let yLabelText: string | undefined;
+  let resolvedYIdx: number | undefined;
+  let resolvedYTx: TransformSpec | undefined;
 
   if (!options.yChannel || options.plotType === 'histogram') {
     const h = bin1D(dataset.columns[xIdx], options.mask ?? null, {
@@ -707,6 +813,8 @@ export function exportPlotPdf(dataset: FcsDataset, options: PlotExportOptions): 
     const yCh = dataset.channels[yIdx];
     yLabelText = formatAxisLabel(yCh);
     const yTx = options.yTransform ?? defaultTransformForChannel(yCh, dataset.modality);
+    resolvedYIdx = yIdx;
+    resolvedYTx = yTx;
     const bins = options.bins ?? 64;
     const binned = bin2D(dataset.columns[xIdx], dataset.columns[yIdx], options.mask ?? null, {
       bins,
@@ -760,23 +868,67 @@ export function exportPlotPdf(dataset: FcsDataset, options: PlotExportOptions): 
     cmds.push(`[] 0 d ${fgRgb} rg BT /F1 9 Tf ${(legX + 28).toFixed(2)} ${(legY + 7).toFixed(2)} Td (${compName}) Tj ET Q`);
   }
 
-  // Gate overlays (polygon/rectangle)
+  // Gate overlays (polygon/rectangle/ellipse/quadrant/range with raw->display projection & channel resolution)
   if (options.gates) {
+    const matchesX = (ch: string) => tryFindChannelIndex(dataset, ch) === xIdx;
+    const matchesY = (ch: string) =>
+      resolvedYIdx !== undefined && tryFindChannelIndex(dataset, ch) === resolvedYIdx;
     cmds.push('0.008 0.518 0.780 RG 1.5 w');
     for (const g of options.gates) {
-      if (g.type === 'polygon' && g.xChannel === xCh.name && g.yChannel === options.yChannel && g.vertices.length >= 3) {
+      const isRaw = g.coordinateSpace === 'raw';
+      const gxTx = g.xTransform ?? xTx;
+      const gyTx = g.yTransform ?? resolvedYTx;
+      if (g.color) {
+        cmds.push(`${hexToPdfRgb(sanitizeSvgColor(g.color, '#2563eb'), '0.008 0.518 0.780')} RG`);
+      }
+      if (g.type === 'polygon' && matchesX(g.xChannel) && matchesY(g.yChannel) && g.vertices.length >= 3) {
         const [x0, y0] = g.vertices[0];
-        cmds.push(`${px(x0).toFixed(2)} ${py(y0).toFixed(2)} m`);
+        cmds.push(
+          `${px(toDisplayCoord(x0, gxTx, isRaw)).toFixed(2)} ${py(toDisplayCoord(y0, gyTx, isRaw)).toFixed(2)} m`,
+        );
         for (let i = 1; i < g.vertices.length; i++) {
-          cmds.push(`${px(g.vertices[i][0]).toFixed(2)} ${py(g.vertices[i][1]).toFixed(2)} l`);
+          cmds.push(
+            `${px(toDisplayCoord(g.vertices[i][0], gxTx, isRaw)).toFixed(2)} ${py(toDisplayCoord(g.vertices[i][1], gyTx, isRaw)).toFixed(2)} l`,
+          );
         }
         cmds.push('s');
-      } else if (g.type === 'rectangle' && g.xChannel === xCh.name && g.yChannel === options.yChannel) {
-        const rx = px(g.xMin);
-        const ry = py(g.yMin);
-        const rw = px(g.xMax) - rx;
-        const rh = py(g.yMax) - ry;
+      } else if (g.type === 'rectangle' && matchesX(g.xChannel) && matchesY(g.yChannel)) {
+        const x1 = px(toDisplayCoord(g.xMin, gxTx, isRaw));
+        const x2 = px(toDisplayCoord(g.xMax, gxTx, isRaw));
+        const y1 = py(toDisplayCoord(g.yMin, gyTx, isRaw));
+        const y2 = py(toDisplayCoord(g.yMax, gyTx, isRaw));
+        const rx = Math.min(x1, x2);
+        const ry = Math.min(y1, y2);
+        const rw = Math.abs(x2 - x1);
+        const rh = Math.abs(y2 - y1);
         cmds.push(`${rx.toFixed(2)} ${ry.toFixed(2)} ${rw.toFixed(2)} ${rh.toFixed(2)} re S`);
+      } else if (g.type === 'ellipse' && matchesX(g.xChannel) && matchesY(g.yChannel) && gyTx) {
+        const pts = isRaw
+          ? sampleRawEllipseDisplayPoints(g.cx, g.cy, g.rx, g.ry, g.angleRad, gxTx, gyTx)
+          : Array.from({ length: 48 }, (_, i) => {
+              const t = (i / 48) * Math.PI * 2;
+              const ex = g.rx * Math.cos(t);
+              const ey = g.ry * Math.sin(t);
+              return [
+                g.cx + ex * Math.cos(g.angleRad) - ey * Math.sin(g.angleRad),
+                g.cy + ex * Math.sin(g.angleRad) + ey * Math.cos(g.angleRad),
+              ] as [number, number];
+            });
+        cmds.push(`${px(pts[0][0]).toFixed(2)} ${py(pts[0][1]).toFixed(2)} m`);
+        for (let i = 1; i < pts.length; i++) {
+          cmds.push(`${px(pts[i][0]).toFixed(2)} ${py(pts[i][1]).toFixed(2)} l`);
+        }
+        cmds.push('s');
+      } else if (g.type === 'quadrant' && matchesX(g.xChannel) && matchesY(g.yChannel)) {
+        const cx = px(toDisplayCoord(g.cx, gxTx, isRaw));
+        const cy = py(toDisplayCoord(g.cy, gyTx, isRaw));
+        cmds.push(`${px(0).toFixed(2)} ${cy.toFixed(2)} m ${px(1).toFixed(2)} ${cy.toFixed(2)} l S`);
+        cmds.push(`${cx.toFixed(2)} ${py(0).toFixed(2)} m ${cx.toFixed(2)} ${py(1).toFixed(2)} l S`);
+      } else if (g.type === 'range' && matchesX(g.xChannel)) {
+        const x1 = px(toDisplayCoord(g.min, gxTx, isRaw));
+        const x2 = px(toDisplayCoord(g.max, gxTx, isRaw));
+        const midY = (py(0) + py(1)) / 2;
+        cmds.push(`${x1.toFixed(2)} ${midY.toFixed(2)} m ${x2.toFixed(2)} ${midY.toFixed(2)} l S`);
       }
     }
   }

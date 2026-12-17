@@ -318,8 +318,9 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
       const ds = getDataset(ctx, input.sampleId);
       let comp: CompensationMatrix;
       if (input.singleStainMap && Object.keys(input.singleStainMap).length > 0) {
-        const singleStains: Record<string, FcsDataset> = {};
+        const singleStains: Record<string, FcsDataset> = Object.create(null);
         for (const [ch, refId] of Object.entries(input.singleStainMap)) {
+          if (ch === '__proto__' || ch === 'constructor' || ch === 'prototype') continue;
           singleStains[ch] = getDataset(ctx, refId as string);
         }
         const unstained = input.unstainedId ? getDataset(ctx, input.unstainedId) : undefined;
@@ -354,8 +355,9 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
     inputSchema: TOOL_SCHEMAS.unmix,
     execute(input, ctx) {
       const ds = getDataset(ctx, input.sampleId);
-      const singleStains: Record<string, FcsDataset> = {};
+      const singleStains: Record<string, FcsDataset> = Object.create(null);
       for (const [fluor, refId] of Object.entries(input.singleStainMap)) {
+        if (fluor === '__proto__' || fluor === 'constructor' || fluor === 'prototype') continue;
         singleStains[fluor] = getDataset(ctx, refId as string);
       }
       const unstained = input.unstainedId ? getDataset(ctx, input.unstainedId) : undefined;

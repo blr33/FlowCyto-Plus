@@ -92,15 +92,48 @@ function serializeWspTransforms(
   return `${indent}<Transformations>\n${items.join('\n')}\n${indent}</Transformations>`;
 }
 
+function validateAcyclicParents(gates: readonly GateNode[]): void {
+  const byId = new Map<string, GateNode>();
+  for (const g of gates) {
+    byId.set(g.id, g);
+  }
+  const state = new Map<string, 1 | 2>(); // 1 = visiting, 2 = visited
+  for (const g of gates) {
+    let cur: GateNode | undefined = g;
+    const trail: string[] = [];
+    while (cur) {
+      const st = state.get(cur.id);
+      if (st === 1) {
+        throw new Error(`Cannot serialize cyclic gate hierarchy in writeWsp: cycle involving "${cur.id}"`);
+      }
+      if (st === 2) break;
+      state.set(cur.id, 1);
+      trail.push(cur.id);
+      cur = cur.parentId ? byId.get(cur.parentId) : undefined;
+    }
+    for (const id of trail) state.set(id, 2);
+  }
+}
+
 function renderPopulationTree(
   gates: readonly GateNode[],
   parentId: string | null,
   indent: string,
+  visited: Set<string>,
+  knownIds: Set<string>,
 ): string {
-  const children = gates.filter((g) => g.parentId === parentId);
+  const children = gates.filter((g) => {
+    if (visited.has(g.id)) return false;
+    if (parentId === null) {
+      // Include root gates AND orphan gates whose parentId does not exist in `gates`
+      return g.parentId === null || !knownIds.has(g.parentId);
+    }
+    return g.parentId === parentId;
+  });
   if (children.length === 0) return '';
   const blocks = children.map((g) => {
-    const sub = renderPopulationTree(gates, g.id, indent + '    ');
+    visited.add(g.id);
+    const sub = renderPopulationTree(gates, g.id, indent + '    ', visited, knownIds);
     const subXml = sub ? `\n${indent}  <Subpopulations>\n${sub}\n${indent}  </Subpopulations>` : '';
     const gateInner = serializeGatingMlGate(g, indent + '    ');
     return `${indent}<Population name="${escapeXml(g.name)}" annotation="" owningGroup="" expanded="1" sortPriority="10">
@@ -133,7 +166,9 @@ export function writeWsp(options: {
       ? serializeSpilloverMatrixXml(`comp_${sid}`, `${s.name} Matrix`, s.spillover, '      ')
       : '';
     const txXml = s.transforms ? serializeWspTransforms(s.transforms, '      ') : '';
-    const popTree = renderPopulationTree(s.gates, null, '          ');
+    validateAcyclicParents(s.gates);
+    const knownIds = new Set(s.gates.map((g) => g.id));
+    const popTree = renderPopulationTree(s.gates, null, '          ', new Set<string>(), knownIds);
     const subpops = popTree ? `\n        <Subpopulations>\n${popTree}\n        </Subpopulations>` : '';
 
     return `    <Sample>
@@ -253,9 +288,69 @@ function parseWspTransforms(txRoot: XmlNode | undefined): Record<string, Transfo
 
 interface PopulationParseContext {
   out: GateNode[];
+  usedIds: Set<string>;
   pathToId: Map<string, string>;
   nameToId: Map<string, string>;
   pendingBoolNodes: Array<{ gate: BooleanGateNode; rawRefs: string[] }>;
+}
+
+function ensureUniqueGateId(baseId: string, usedIds: Set<string>): string {
+  if (!usedIds.has(baseId)) {
+    usedIds.add(baseId);
+    return baseId;
+  }
+  let n = 2;
+  while (usedIds.has(`${baseId}_${n}`)) n++;
+  const unique = `${baseId}_${n}`;
+  usedIds.add(unique);
+  return unique;
+}
+
+function validateWspGateGraph(gates: readonly GateNode[]): void {
+  const byId = new Map<string, GateNode>();
+  for (const g of gates) {
+    byId.set(g.id, g);
+  }
+  // Ensure every boolean gate has valid non-empty references pointing to existing gates
+  for (const g of gates) {
+    if (g.type === 'boolean') {
+      if (g.refs.length === 0) {
+        throw new Error(`Invalid WSP boolean gate "${g.name}" (${g.id}): missing references`);
+      }
+      for (const ref of g.refs) {
+        if (ref === g.id) {
+          throw new Error(`Cycle detected in WSP boolean gate "${g.name}" (${g.id}): self-reference`);
+        }
+        if (!byId.has(ref)) {
+          throw new Error(
+            `Invalid WSP boolean gate "${g.name}" (${g.id}): references unknown gate "${ref}"`,
+          );
+        }
+      }
+    }
+  }
+
+  // Detect any cycle across parentId + boolean refs using 3-color DFS
+  const color = new Map<string, 1 | 2>(); // 1 = visiting, 2 = done
+  const visit = (id: string) => {
+    const c = color.get(id);
+    if (c === 1) {
+      throw new Error(`Cycle detected in WSP gate graph involving "${id}"`);
+    }
+    if (c === 2) return;
+    color.set(id, 1);
+    const g = byId.get(id);
+    if (g) {
+      if (g.parentId && byId.has(g.parentId)) visit(g.parentId);
+      if (g.type === 'boolean') {
+        for (const ref of g.refs) visit(ref);
+      }
+    }
+    color.set(id, 2);
+  };
+  for (const g of gates) {
+    visit(g.id);
+  }
 }
 
 function collectPopulations(
@@ -269,31 +364,42 @@ function collectPopulations(
 
   for (const child of sub.children) {
     const local = child.localName;
-    if (local === 'Population') {
-      const popName = getAttr(child, 'name') ?? 'Population';
+    if (local === 'Population' || local === 'CurlyQuad') {
+      const popName = getAttr(child, 'name') ?? (local === 'CurlyQuad' ? 'CurlyQuad' : 'Population');
       const curPath = parentPath ? `${parentPath}/${popName}` : popName;
       const gateWrap = findChild(child, 'Gate');
       let thisGateId: string | null = parentGateId;
 
-      if (gateWrap) {
-        const wrapId = getAttr(gateWrap, 'id');
-        const inner = gateWrap.children.find((c) =>
-          [
-            'PolygonGate',
-            'RectangleGate',
-            'EllipsoidGate',
-            'QuadrantGate',
-            'BooleanGate',
-          ].includes(c.localName),
-        );
-        if (inner) {
-          const parsed = parseGatingMlGateNode(inner, wrapId, parentGateId, popName);
-          for (const g of parsed) {
-            g.metadata = { ...g.metadata, proposedBy: 'wsp' };
-            ctx.out.push(g);
-            thisGateId = g.id;
-            ctx.pathToId.set(curPath, g.id);
+      const inner = gateWrap
+        ? gateWrap.children.find((c) =>
+            [
+              'PolygonGate',
+              'RectangleGate',
+              'EllipsoidGate',
+              'QuadrantGate',
+              'CurlyQuad',
+              'BooleanGate',
+            ].includes(c.localName),
+          )
+        : local === 'CurlyQuad'
+          ? child
+          : undefined;
+
+      if (inner) {
+        const wrapId = gateWrap ? getAttr(gateWrap, 'id') : getAttr(child, 'id');
+        const parsed = parseGatingMlGateNode(inner, wrapId, parentGateId, popName);
+        for (const g of parsed) {
+          g.id = ensureUniqueGateId(g.id, ctx.usedIds);
+          g.metadata = { ...g.metadata, proposedBy: 'wsp' };
+          ctx.out.push(g);
+          thisGateId = g.id;
+          ctx.pathToId.set(curPath, g.id);
+          ctx.nameToId.set(g.name, g.id);
+          if (parsed.length === 1) {
             ctx.nameToId.set(popName, g.id);
+          }
+          if (g.type === 'boolean') {
+            ctx.pendingBoolNodes.push({ gate: g, rawRefs: [...g.refs] });
           }
         }
       }
@@ -305,10 +411,11 @@ function collectPopulations(
       const popName = getAttr(child, 'name') ?? `${op} Gate`;
       const curPath = parentPath ? `${parentPath}/${popName}` : popName;
       const gateWrap = findChild(child, 'Gate');
-      const gateId =
+      const baseGateId =
         getAttr(child, 'id') ??
         (gateWrap ? getAttr(gateWrap, 'id') : undefined) ??
         `wsp_${op.toLowerCase()}_${ctx.out.length + 1}`;
+      const gateId = ensureUniqueGateId(baseGateId, ctx.usedIds);
 
       const rawRefs: string[] = [];
       const depsNode = findChild(child, 'Dependents');
@@ -392,6 +499,7 @@ export function parseWsp(xml: string): WspWorkspaceData {
     if (sampleNode) {
       const ctx: PopulationParseContext = {
         out: gates,
+        usedIds: new Set(),
         pathToId: new Map(),
         nameToId: new Map(),
         pendingBoolNodes: [],
@@ -410,6 +518,7 @@ export function parseWsp(xml: string): WspWorkspaceData {
           return raw;
         });
       }
+      validateWspGateGraph(gates);
     }
 
     samples.push({

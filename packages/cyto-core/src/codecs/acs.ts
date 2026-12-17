@@ -4,8 +4,14 @@
  * containing the ISAC `TOC.xml` manifest alongside `.fcs`, `.wsp`, Gating-ML, and `.flowcyto.json` files.
  */
 
+import { findChildren, findDescendants, getAttr, parseXml } from './xml.js';
+
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder('utf-8');
+
+export const MAX_ZIP_ENTRY_BYTES = 256 * 1024 * 1024; // 256 MiB per entry
+export const MAX_ZIP_TOTAL_BYTES = 512 * 1024 * 1024; // 512 MiB total uncompressed
+const MAX_INITIAL_INFLATE_ALLOC = 1024 * 1024; // Never pre-allocate > 1 MiB from untrusted headers
 
 const LEN_BASE = new Uint16Array([
   3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
@@ -97,20 +103,34 @@ const FIXED_DIST_TABLE: HuffmanTable = (() => {
  * Pure-TypeScript RFC 1951 raw DEFLATE decompressor (supports stored, fixed Huffman,
  * and dynamic Huffman blocks with zero Node-only dependencies for browser/worker parity).
  */
-export function inflateRaw(src: Uint8Array, expectedSize = 0): Uint8Array {
+export function inflateRaw(
+  src: Uint8Array,
+  expectedSize = 0,
+  maxOutputBytes = MAX_ZIP_ENTRY_BYTES,
+): Uint8Array {
   const srcLen = src.length;
   let inPos = 0;
   let bitBuf = 0;
   let bitCnt = 0;
 
-  let out = new Uint8Array(Math.max(256, expectedSize > 0 ? expectedSize : srcLen * 2));
+  // Never blindly pre-allocate from untrusted expectedSize; start proportional to srcLen and cap at 1 MiB
+  const cap = Math.max(0, Math.floor(maxOutputBytes));
+  const hint = expectedSize > 0 ? Math.min(expectedSize, Math.max(256, srcLen * 8)) : srcLen * 2;
+  const initSize = Math.min(cap, Math.max(Math.min(256, cap), Math.min(hint, MAX_INITIAL_INFLATE_ALLOC)));
+  let out = new Uint8Array(initSize);
   let outPos = 0;
 
   const ensureOut = (extra: number) => {
     const needed = outPos + extra;
+    if (needed > cap) {
+      throw new Error(
+        `DEFLATE output exceeds maximum allowed size (${cap} bytes)`,
+      );
+    }
     if (needed <= out.length) return;
-    let newLen = out.length * 2;
+    let newLen = Math.max(256, out.length * 2);
     while (newLen < needed) newLen *= 2;
+    if (newLen > cap) newLen = cap;
     const next = new Uint8Array(newLen);
     next.set(out.subarray(0, outPos));
     out = next;
@@ -371,28 +391,79 @@ export function createZipArchive(entries: readonly ZipEntry[]): Uint8Array {
   return out;
 }
 
+function validateZipEntryName(name: string): void {
+  if (!name || name.length === 0) {
+    throw new Error('Invalid ZIP entry name: empty name');
+  }
+  if (name.includes('\0')) {
+    throw new Error(`Invalid ZIP entry name "${name}": contains null byte`);
+  }
+  if (name.startsWith('/') || name.startsWith('\\')) {
+    throw new Error(`Invalid ZIP entry name "${name}": absolute path is not allowed`);
+  }
+  if (/^[a-zA-Z]:/.test(name)) {
+    throw new Error(`Invalid ZIP entry name "${name}": drive prefix is not allowed`);
+  }
+  const segments = name.split(/[/\\]/);
+  for (const seg of segments) {
+    if (seg === '..') {
+      throw new Error(`Invalid ZIP entry name "${name}": path traversal ("..") is not allowed`);
+    }
+  }
+}
+
 /** Extract entries from a ZIP archive (supports Store method 0 and Deflate method 8; validates CRC32). */
-export function extractZipArchive(input: Uint8Array | ArrayBuffer): Record<string, Uint8Array> {
+export function extractZipArchive(
+  input: Uint8Array | ArrayBuffer,
+  options: { maxEntryBytes?: number; maxTotalBytes?: number } = {},
+): Record<string, Uint8Array> {
+  const maxEntryBytes = options.maxEntryBytes ?? MAX_ZIP_ENTRY_BYTES;
+  const maxTotalBytes = options.maxTotalBytes ?? MAX_ZIP_TOTAL_BYTES;
   const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
-  // Locate EOCD signature 0x06054b50 from end
+  // Locate EOCD signature 0x06054b50 from end, ensuring comment length matches trailing bytes
   let eocdPos = -1;
-  for (let i = bytes.length - 22; i >= Math.max(0, bytes.length - 65558); i--) {
+  const minEocd = Math.max(0, bytes.length - 65557);
+  for (let i = bytes.length - 22; i >= minEocd; i--) {
     if (view.getUint32(i, true) === 0x06054b50) {
-      eocdPos = i;
-      break;
+      const commentLen = view.getUint16(i + 20, true);
+      if (i + 22 + commentLen === bytes.length) {
+        eocdPos = i;
+        break;
+      }
     }
   }
   if (eocdPos < 0) {
     throw new Error('Invalid ZIP/ACS archive: End of Central Directory not found');
   }
 
+  const diskNum = view.getUint16(eocdPos + 4, true);
+  const cdDisk = view.getUint16(eocdPos + 6, true);
+  const diskEntries = view.getUint16(eocdPos + 8, true);
   const entryCount = view.getUint16(eocdPos + 10, true);
+  const centralSize = view.getUint32(eocdPos + 12, true);
   const centralOffset = view.getUint32(eocdPos + 16, true);
 
-  const files: Record<string, Uint8Array> = {};
+  if (
+    diskNum === 0xffff ||
+    cdDisk === 0xffff ||
+    diskEntries === 0xffff ||
+    entryCount === 0xffff ||
+    centralSize === 0xffffffff ||
+    centralOffset === 0xffffffff
+  ) {
+    throw new Error('Unsupported ZIP64 archive');
+  }
+  if (centralOffset > eocdPos || centralSize > eocdPos - centralOffset) {
+    throw new Error(
+      `Invalid ZIP central directory bounds (offset ${centralOffset}, size ${centralSize}, EOCD ${eocdPos})`,
+    );
+  }
+
+  const files: Record<string, Uint8Array> = Object.create(null);
   let pos = centralOffset;
+  let totalUncompressed = 0;
 
   for (let i = 0; i < entryCount; i++) {
     if (pos + 46 > bytes.length || view.getUint32(pos, true) !== 0x02014b50) {
@@ -407,8 +478,25 @@ export function extractZipArchive(input: Uint8Array | ArrayBuffer): Record<strin
     const commentLen = view.getUint16(pos + 32, true);
     const localOffset = view.getUint32(pos + 42, true);
 
+    if (pos + 46 + nameLen + extraLen + commentLen > bytes.length) {
+      throw new Error(`Truncated ZIP central directory entry at offset ${pos}`);
+    }
+
     const name = textDecoder.decode(bytes.subarray(pos + 46, pos + 46 + nameLen));
     pos += 46 + nameLen + extraLen + commentLen;
+
+    validateZipEntryName(name);
+    if (Object.prototype.hasOwnProperty.call(files, name)) {
+      throw new Error(`Duplicate ZIP entry "${name}"`);
+    }
+
+    if (
+      compSize === 0xffffffff ||
+      uncompSize === 0xffffffff ||
+      localOffset === 0xffffffff
+    ) {
+      throw new Error(`Unsupported ZIP64 entry "${name}"`);
+    }
 
     if (method !== 0 && method !== 8) {
       throw new Error(
@@ -419,14 +507,58 @@ export function extractZipArchive(input: Uint8Array | ArrayBuffer): Record<strin
     if (localOffset + 30 > bytes.length || view.getUint32(localOffset, true) !== 0x04034b50) {
       throw new Error(`Invalid local file header for "${name}"`);
     }
+    const localCompSize = view.getUint32(localOffset + 18, true);
+    const localUncompSize = view.getUint32(localOffset + 22, true);
+    if (localCompSize === 0xffffffff || localUncompSize === 0xffffffff) {
+      throw new Error(`Unsupported ZIP64 local header for "${name}"`);
+    }
     const localNameLen = view.getUint16(localOffset + 26, true);
     const localExtraLen = view.getUint16(localOffset + 28, true);
     const dataStart = localOffset + 30 + localNameLen + localExtraLen;
-    const rawSlice = bytes.subarray(dataStart, dataStart + compSize);
-    const data =
-      method === 8
-        ? new Uint8Array(inflateRaw(rawSlice, uncompSize))
-        : bytes.slice(dataStart, dataStart + compSize);
+    if (dataStart > bytes.length || compSize > bytes.length - dataStart) {
+      throw new Error(
+        `Truncated ZIP entry "${name}": data range [${dataStart}, ${dataStart + compSize}] exceeds archive length ${bytes.length}`,
+      );
+    }
+
+    const remainingBudget = maxTotalBytes - totalUncompressed;
+    const entryBudget = Math.min(maxEntryBytes, remainingBudget);
+    if (uncompSize > maxEntryBytes) {
+      throw new Error(
+        `ZIP entry "${name}" uncompressed size (${uncompSize} bytes) exceeds maximum entry limit (${maxEntryBytes} bytes)`,
+      );
+    }
+    if (uncompSize > remainingBudget) {
+      throw new Error(
+        `ZIP archive total uncompressed size exceeds maximum limit (${maxTotalBytes} bytes)`,
+      );
+    }
+
+    let data: Uint8Array;
+    if (method === 8) {
+      const rawSlice = bytes.subarray(dataStart, dataStart + compSize);
+      const inflated = inflateRaw(rawSlice, 0, entryBudget);
+      data = new Uint8Array(inflated);
+    } else {
+      if (compSize !== uncompSize) {
+        throw new Error(
+          `Invalid stored ZIP entry "${name}": compressed size (${compSize}) does not match uncompressed size (${uncompSize})`,
+        );
+      }
+      if (compSize > entryBudget) {
+        throw new Error(
+          `ZIP entry "${name}" size (${compSize} bytes) exceeds maximum allowed limit (${entryBudget} bytes)`,
+        );
+      }
+      data = bytes.slice(dataStart, dataStart + compSize);
+    }
+
+    totalUncompressed += data.length;
+    if (totalUncompressed > maxTotalBytes) {
+      throw new Error(
+        `ZIP archive total uncompressed size exceeds maximum limit (${maxTotalBytes} bytes)`,
+      );
+    }
 
     const actualCrc = crc32(data);
     if (actualCrc !== expectedCrc) {
@@ -460,14 +592,6 @@ function escapeXmlAttr(s: string): string {
     .replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;')
     .replaceAll('"', '&quot;');
-}
-
-function unescapeXml(s: string): string {
-  return s
-    .replaceAll('&quot;', '"')
-    .replaceAll('&gt;', '>')
-    .replaceAll('&lt;', '<')
-    .replaceAll('&amp;', '&');
 }
 
 function inferMimeType(fileName: string): string {
@@ -510,36 +634,30 @@ export function buildAcsTocXml(entries: readonly AcsTocFileEntry[]): string {
 }
 
 export function parseAcsTocXml(xml: string): AcsTocFileEntry[] {
+  const root = parseXml(xml);
+  const fileNodes =
+    root.localName.toLowerCase() === 'file' ? [root] : findDescendants(root, 'file');
   const entries: AcsTocFileEntry[] = [];
-  const fileRegex = /<(?:toc:)?file\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:toc:)?file>)/gi;
-  let match: RegExpExecArray | null;
-  while ((match = fileRegex.exec(xml)) !== null) {
-    const attrs = match[1];
-    const body = match[2] ?? '';
-    const uriMatch = /(?:toc:)?URI\s*=\s*"([^"]+)"/i.exec(attrs);
-    if (!uriMatch) continue;
-    const mimeMatch = /(?:toc:)?mimeType\s*=\s*"([^"]+)"/i.exec(attrs);
-    const descMatch = /(?:toc:)?description\s*=\s*"([^"]+)"/i.exec(attrs);
+
+  for (const fileNode of fileNodes) {
+    const rawUri = getAttr(fileNode, 'URI');
+    if (!rawUri) continue;
+    const mimeType = getAttr(fileNode, 'mimeType') ?? 'application/octet-stream';
+    const description = getAttr(fileNode, 'description');
 
     const associations: Array<{ with: string; relationship: string }> = [];
-    const assocRegex = /<(?:toc:)?associated\b([^>]*?)\/>/gi;
-    let am: RegExpExecArray | null;
-    while ((am = assocRegex.exec(body)) !== null) {
-      const aAttrs = am[1];
-      const wMatch = /(?:toc:)?with\s*=\s*"([^"]+)"/i.exec(aAttrs);
-      const rMatch = /(?:toc:)?relationship\s*=\s*"([^"]+)"/i.exec(aAttrs);
-      if (wMatch && rMatch) {
-        associations.push({
-          with: unescapeXml(wMatch[1]),
-          relationship: unescapeXml(rMatch[1]),
-        });
+    for (const assocNode of findChildren(fileNode, 'associated')) {
+      const w = getAttr(assocNode, 'with');
+      const r = getAttr(assocNode, 'relationship');
+      if (w && r) {
+        associations.push({ with: w, relationship: r });
       }
     }
 
     entries.push({
-      uri: unescapeXml(uriMatch[1]).replace(/^file:\/\/\//, ''),
-      mimeType: mimeMatch ? unescapeXml(mimeMatch[1]) : 'application/octet-stream',
-      description: descMatch ? unescapeXml(descMatch[1]) : undefined,
+      uri: rawUri.replace(/^file:\/\/\//, ''),
+      mimeType,
+      description,
       associations: associations.length > 0 ? associations : undefined,
     });
   }
@@ -582,7 +700,7 @@ export function parseAcs(input: Uint8Array | ArrayBuffer): AcsArchive {
   }
   const tocXml = textDecoder.decode(rawFiles[tocKey]);
   const tocEntries = parseAcsTocXml(tocXml);
-  const files: Record<string, Uint8Array> = {};
+  const files: Record<string, Uint8Array> = Object.create(null);
   for (const [k, v] of Object.entries(rawFiles)) {
     if (k !== tocKey) files[k] = v;
   }

@@ -231,9 +231,19 @@ async function maybeSync(
   }
 }
 
+function writeCliOutputFile(outPath: string, data: string | Uint8Array): void {
+  const resolved = path.resolve(outPath);
+  fs.mkdirSync(path.dirname(resolved), { recursive: true });
+  if (typeof data === 'string') {
+    fs.writeFileSync(resolved, data, 'utf8');
+  } else {
+    fs.writeFileSync(resolved, data);
+  }
+}
+
 /**
  * Apply the workspace's active compensation matrix (or embedded `$SPILLOVER` if present)
- * unless the user explicitly passed `--raw`.
+ * unless the user explicitly passed `--raw` or the dataset is already compensated.
  */
 function maybeCompensateDataset(
   ds: FcsDataset,
@@ -241,6 +251,12 @@ function maybeCompensateDataset(
   rawFlag: boolean,
 ): FcsDataset {
   if (rawFlag) return ds;
+  const alreadyComp = String(
+    ds.keywords.FLOWCYTO_COMPENSATED ?? ds.keywords.$FLOWCYTO_COMPENSATED ?? '',
+  )
+    .trim()
+    .toLowerCase();
+  if (alreadyComp === 'true' || alreadyComp === '1') return ds;
   const sampleRef = ws.samples.find(
     (s) => s.name === ds.sampleName || s.id === ds.sampleName,
   );
@@ -385,11 +401,19 @@ export async function runCli(argv: string[]): Promise<number> {
   const { command, positionals, flags } = parsed;
 
   if (flags.version || command === 'version') {
-    emitOutput(parsed, { name: '@flowcyto/cli', version: '0.1.0' }, 'flowcyto 0.1.0');
+    emitOutput(parsed, { name: '@flowcyto/cli', version: '0.1.1' }, 'flowcyto 0.1.1');
     return EXIT_OK;
   }
   if (flags.help || command === 'help') {
-    process.stdout.write(CLI_HELP_TEXT);
+    emitOutput(
+      parsed,
+      {
+        name: '@flowcyto/cli',
+        version: '0.1.1',
+        usage: CLI_HELP_TEXT.trim(),
+      },
+      CLI_HELP_TEXT.trim(),
+    );
     return EXIT_OK;
   }
 
@@ -399,6 +423,10 @@ export async function runCli(argv: string[]): Promise<number> {
         throw new CliError('Usage: flowcyto inspect <file-or-dir> [--ascii --x <ch> --y <ch>]', EXIT_USAGE);
       }
       const files = positionals.flatMap(listFcsFiles);
+      if (files.length === 0) {
+        emitOutput(parsed, { files: [] }, 'No FCS/LMD files found.');
+        return EXIT_OK;
+      }
       const summaries = files.map((fp) => {
         const ds = loadDatasetFile(fp);
         const ascii = flags.ascii
@@ -588,9 +616,9 @@ export async function runCli(argv: string[]): Promise<number> {
         }
       }
       const detectors = ds.channels.filter((c) => !c.isScatterOrTime).map((c) => c.name);
-      const method = (strFlag(flags, 'method') ?? 'ols') as 'ols' | 'nnls';
-      if (method !== 'ols' && method !== 'nnls') {
-        throw new CliError('--method must be "ols" or "nnls"', EXIT_USAGE);
+      const method = (strFlag(flags, 'method') ?? 'ols') as 'ols' | 'wls' | 'nnls';
+      if (method !== 'ols' && method !== 'wls' && method !== 'nnls') {
+        throw new CliError('--method must be "ols", "wls", or "nnls"', EXIT_USAGE);
       }
       const includeAF = flags['no-autofluorescence'] ? false : Boolean(flags.autofluorescence || unstained);
       const model = extractSpectralSignatures({
@@ -644,8 +672,8 @@ export async function runCli(argv: string[]): Promise<number> {
       }
       const samplePath = path.resolve(positionals[0]);
       const rawFlag = Boolean(flags.raw);
-      const ds = loadDatasetFile(positionals[0]);
       const ws = loadWorkspaceOrNew(parsed.workspacePath);
+      const ds = maybeCompensateDataset(loadDatasetFile(positionals[0]), ws, rawFlag);
 
       if (flags.propose) {
         const unstainedPath = strFlag(flags, 'unstained');
@@ -732,7 +760,7 @@ export async function runCli(argv: string[]): Promise<number> {
 
       const fmoPath = strFlag(flags, 'fmo');
       if (fmoPath) {
-        const fmoDs = loadDatasetFile(fmoPath);
+        const fmoDs = maybeCompensateDataset(loadDatasetFile(fmoPath), ws, rawFlag);
         const gateId = strFlag(flags, 'gate');
         const targetGate =
           (gateId ? ws.gates.find((g) => g.id === gateId) : ws.gates[ws.gates.length - 1]) ?? null;
@@ -875,6 +903,12 @@ export async function runCli(argv: string[]): Promise<number> {
       const ws = loadWorkspaceOrNew(parsed.workspacePath);
       const rawFlag = Boolean(flags.raw);
       const format = strFlag(flags, 'format') ?? (parsed.json ? 'json' : 'table');
+      if (!['table', 'csv', 'tsv', 'prism', 'json'].includes(format)) {
+        throw new CliError(
+          `Unsupported stats format "${format}" (expected table|csv|tsv|prism|json)`,
+          EXIT_USAGE,
+        );
+      }
       const channels = strFlag(flags, 'channels')?.split(',').map((s) => s.trim()).filter(Boolean);
       const files = positionals.flatMap(listFcsFiles);
 
@@ -898,6 +932,11 @@ export async function runCli(argv: string[]): Promise<number> {
       if (format === 'prism') {
         const pzfx = exportPrismPzfx([{ groupName: 'Samples', samples: perSample }]);
         emitOutput(parsed, { format: 'prism', pzfx, samples: perSample }, pzfx);
+        return EXIT_OK;
+      }
+      if (format === 'json') {
+        const payload = { format: 'json', samples: perSample };
+        emitOutput(parsed, payload, JSON.stringify(payload, null, 2));
         return EXIT_OK;
       }
       const table = perSample
@@ -1076,7 +1115,7 @@ export async function runCli(argv: string[]): Promise<number> {
 
       if (format === 'ascii') {
         const ascii = renderAsciiPlot(ds, { xChannel, yChannel });
-        if (outPath) fs.writeFileSync(path.resolve(outPath), ascii, 'utf8');
+        if (outPath) writeCliOutputFile(outPath, ascii);
         emitOutput(parsed, { format: 'ascii', content: ascii }, ascii);
         return EXIT_OK;
       }
@@ -1088,7 +1127,7 @@ export async function runCli(argv: string[]): Promise<number> {
           plotType,
           gates: ws.gates,
         });
-        if (outPath) fs.writeFileSync(path.resolve(outPath), svg, 'utf8');
+        if (outPath) writeCliOutputFile(outPath, svg);
         emitOutput(parsed, { format: 'svg', outputFile: outPath ?? null, byteLength: svg.length }, outPath ? `Wrote SVG to ${outPath}` : svg);
         return EXIT_OK;
       }
@@ -1100,7 +1139,7 @@ export async function runCli(argv: string[]): Promise<number> {
           plotType,
           gates: ws.gates,
         });
-        if (outPath) fs.writeFileSync(path.resolve(outPath), pdf);
+        if (outPath) writeCliOutputFile(outPath, pdf);
         emitOutput(
           parsed,
           { format: 'pdf', outputFile: outPath ?? null, byteLength: pdf.length },
@@ -1110,7 +1149,7 @@ export async function runCli(argv: string[]): Promise<number> {
       }
       if (format === 'png') {
         const png = exportPlotPng(ds, { xChannel, yChannel, theme });
-        if (outPath) fs.writeFileSync(path.resolve(outPath), png);
+        if (outPath) writeCliOutputFile(outPath, png);
         emitOutput(
           parsed,
           { format: 'png', outputFile: outPath ?? null, byteLength: png.length },
@@ -1136,13 +1175,13 @@ export async function runCli(argv: string[]): Promise<number> {
 
       if (to === 'fcs31') {
         const bytes = writeFcs(ds, { version: 'FCS3.1' });
-        if (outPath) fs.writeFileSync(path.resolve(outPath), bytes);
+        if (outPath) writeCliOutputFile(outPath, bytes);
         emitOutput(parsed, { to, byteLength: bytes.length, outputFile: outPath ?? null }, `Wrote FCS 3.1 (${bytes.length} bytes)`);
         return EXIT_OK;
       }
       if (to === 'csv') {
         const csv = exportEventsCsv(ds, null, maxEvents);
-        if (outPath) fs.writeFileSync(path.resolve(outPath), csv, 'utf8');
+        if (outPath) writeCliOutputFile(outPath, csv);
         emitOutput(parsed, { to, byteLength: csv.length, outputFile: outPath ?? null }, outPath ? `Wrote CSV to ${outPath}` : csv);
         return EXIT_OK;
       }
@@ -1161,7 +1200,7 @@ export async function runCli(argv: string[]): Promise<number> {
       }
       if (to === 'r-script') {
         const script = exportRFlowCoreScript(ds);
-        if (outPath) fs.writeFileSync(path.resolve(outPath), script, 'utf8');
+        if (outPath) writeCliOutputFile(outPath, script);
         emitOutput(parsed, { to, outputFile: outPath ?? null, content: script }, outPath ? `Wrote R script to ${outPath}` : script);
         return EXIT_OK;
       }
@@ -1169,13 +1208,13 @@ export async function runCli(argv: string[]): Promise<number> {
         const xml = writeWsp({
           samples: [{ name: ds.sampleName, gates: ws.gates, spillover: ds.spillover, transforms: ws.transforms }],
         });
-        if (outPath) fs.writeFileSync(path.resolve(outPath), xml, 'utf8');
+        if (outPath) writeCliOutputFile(outPath, xml);
         emitOutput(parsed, { to, outputFile: outPath ?? null, byteLength: xml.length }, outPath ? `Wrote .wsp to ${outPath}` : xml);
         return EXIT_OK;
       }
       if (to === 'gatingml') {
         const xml = writeGatingMl(ws.gates, ws.transforms);
-        if (outPath) fs.writeFileSync(path.resolve(outPath), xml, 'utf8');
+        if (outPath) writeCliOutputFile(outPath, xml);
         emitOutput(parsed, { to, outputFile: outPath ?? null, byteLength: xml.length }, outPath ? `Wrote Gating-ML to ${outPath}` : xml);
         return EXIT_OK;
       }
@@ -1184,7 +1223,7 @@ export async function runCli(argv: string[]): Promise<number> {
           [ds.sampleName]: writeFcs(ds, { version: 'FCS3.1' }),
           'workspace.flowcyto.json': new TextEncoder().encode(serializeWorkspaceJson(ws)),
         });
-        if (outPath) fs.writeFileSync(path.resolve(outPath), acsBytes);
+        if (outPath) writeCliOutputFile(outPath, acsBytes);
         emitOutput(parsed, { to, byteLength: acsBytes.length, outputFile: outPath ?? null }, `Wrote .acs (${acsBytes.length} bytes)`);
         return EXIT_OK;
       }
@@ -1235,12 +1274,15 @@ export async function runCli(argv: string[]): Promise<number> {
       const aPath = isGitDriver ? positionals[1] : positionals[0];
       const bPath = isGitDriver ? positionals[4] : positionals[1];
 
+      const isNullPath = (p: string) => p === '/dev/null' || p.toLowerCase() === 'nul';
       const isWs =
         Boolean(logicalPath && logicalPath.toLowerCase().endsWith('.json')) ||
-        (aPath.toLowerCase().endsWith('.json') && bPath.toLowerCase().endsWith('.json'));
+        (aPath.toLowerCase().endsWith('.json') &&
+          (bPath.toLowerCase().endsWith('.json') || isNullPath(bPath))) ||
+        (bPath.toLowerCase().endsWith('.json') && isNullPath(aPath));
       if (isWs) {
         const readWsOrEmpty = (p: string): FlowCytoWorkspace => {
-          if (p === '/dev/null' || p.toLowerCase() === 'nul') {
+          if (isNullPath(p)) {
             return createEmptyWorkspace(logicalPath ?? 'empty');
           }
           return parseWorkspaceJson(fs.readFileSync(path.resolve(p), 'utf8'));
@@ -1257,8 +1299,25 @@ export async function runCli(argv: string[]): Promise<number> {
         );
         return EXIT_OK;
       }
-      const dsA = loadDatasetFile(aPath);
-      const dsB = loadDatasetFile(bPath);
+      const loadFcsOrEmpty = (p: string): FcsDataset => {
+        if (isNullPath(p)) {
+          return {
+            version: 'FCS3.1',
+            sampleName: logicalPath ?? 'empty',
+            modality: 'conventional',
+            byteOrder: 'LE',
+            dataType: 'F',
+            delimiter: '/',
+            eventCount: 0,
+            channels: [],
+            columns: [],
+            keywords: {},
+          };
+        }
+        return loadDatasetFile(p);
+      };
+      const dsA = loadFcsOrEmpty(aPath);
+      const dsB = loadFcsOrEmpty(bPath);
       const diff = diffFcsHeaders(dsA, dsB);
       emitOutput(
         parsed,

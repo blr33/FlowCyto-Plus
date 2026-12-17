@@ -10,7 +10,7 @@ import { popout } from '../store/windowManager';
 import { useStudio, viewFor, type Drawing } from '../store/workspaceStore';
 import { useResult, run } from '../store/compute';
 import { AxisScale, GateInspector } from './GateInspector';
-import { CytoPlot } from './plots/CytoPlot';
+import { CytoPlot, isGateCompatible } from './plots/CytoPlot';
 import { Channel, Icon, num, pct } from './UI';
 import type { View } from '../workers/engine';
 
@@ -570,7 +570,12 @@ export function CanvasWorkspace() {
                 : s.tool === 'quadrant'
                   ? 'Click to split into Q1–Q4'
                   : 'Drag to draw'}{' '}
-              · Child of {gate?.name ?? 'All Events'} · Esc cancels
+              · Child of{' '}
+              {(() => {
+                const parentId = isGateCompatible(data, gate, v) ? (gate?.parentId ?? null) : (gate?.id ?? null);
+                return parentId ? (s.gates.find((g) => g.id === parentId)?.name ?? 'All Events') : 'All Events';
+              })()}{' '}
+              · Esc cancels
             </div>
           ) : (
             <Metrics />

@@ -11,8 +11,10 @@ try {
   worker.onmessage = ({ data: { id, result, error } }) => {
     const p = pending.get(id);
     pending.delete(id);
-    if (error) p?.reject(Error(error));
-    else p?.resolve(result as never);
+    if (error) {
+      const msg = typeof error === 'string' ? error.replace(/^Error:\s*/i, '') : String(error);
+      p?.reject(Error(msg));
+    } else p?.resolve(result as never);
   };
   worker.onerror = (e) => {
     e.preventDefault();

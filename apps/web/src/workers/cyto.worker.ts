@@ -33,6 +33,6 @@ self.onmessage = ({ data: { id, key, args, ref, drop } }) => {
     }
     self.postMessage({ id, result }, { transfer: [...new Set(transfer)] });
   } catch (e) {
-    self.postMessage({ id, error: String(e) });
+    self.postMessage({ id, error: e instanceof Error ? e.message : String(e) });
   }
 };

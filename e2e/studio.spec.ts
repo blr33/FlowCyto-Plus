@@ -323,7 +323,8 @@ test('hydrates custom gates and propagates deletes and Auto-Gate from a tree pop
   await expect(graph.getByTestId('gate-count')).toHaveText(await page.getByTestId('gate-count').innerText());
   await graph.getByTestId('delete-gate').click();
   await expect(page.getByTestId(hook)).toHaveCount(0);
-  await expect(page.getByTestId('gate-count')).toHaveText('1,061');
+  await expect(page.getByTestId('gate-count')).toHaveText('3,370');
+  await graph.getByLabel('Child population').selectOption('ai_cd4_cm');
   await graph.getByTestId('delete-gate').click();
   await expect(page.getByTestId('gate-ai_cd4_cm')).toHaveCount(0);
   await graph.getByTestId('ai-propose-gates').click();

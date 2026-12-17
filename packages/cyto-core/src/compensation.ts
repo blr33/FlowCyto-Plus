@@ -13,10 +13,24 @@ import type {
 /** Invert a square matrix using Gauss-Jordan elimination with partial pivoting (Float64). */
 export function invertMatrix(matrix: readonly (readonly number[])[]): number[][] {
   const n = matrix.length;
-  if (n === 0) return [];
+  if (n === 0) {
+    throw new Error('Cannot invert an empty matrix');
+  }
   const a: Float64Array[] = Array.from({ length: n }, (_, i) => {
+    const srcRow = matrix[i];
+    if (!srcRow || srcRow.length !== n) {
+      throw new Error(
+        `Matrix must be square (${n}x${n}), but row ${i} has length ${srcRow?.length ?? 0}`,
+      );
+    }
     const row = new Float64Array(2 * n);
-    for (let j = 0; j < n; j++) row[j] = matrix[i][j];
+    for (let j = 0; j < n; j++) {
+      const val = srcRow[j];
+      if (!Number.isFinite(val)) {
+        throw new Error(`Matrix contains non-finite value (${val}) at [${i}, ${j}]`);
+      }
+      row[j] = val;
+    }
     row[n + i] = 1;
     return row;
   });
@@ -31,7 +45,7 @@ export function invertMatrix(matrix: readonly (readonly number[])[]): number[][]
         pivotRow = r;
       }
     }
-    if (maxAbs < 1e-12) {
+    if (!Number.isFinite(maxAbs) || maxAbs < 1e-12) {
       throw new Error(`Matrix is singular or nearly singular at pivot column ${col}`);
     }
     if (pivotRow !== col) {
@@ -57,57 +71,68 @@ export function invertMatrix(matrix: readonly (readonly number[])[]): number[][]
 
   return Array.from({ length: n }, (_, i) => {
     const out = new Array<number>(n);
-    for (let j = 0; j < n; j++) out[j] = a[i][n + j];
+    for (let j = 0; j < n; j++) {
+      const v = a[i][n + j];
+      if (!Number.isFinite(v)) {
+        throw new Error(`Matrix inversion produced non-finite value at [${i}, ${j}]`);
+      }
+      out[j] = v;
+    }
     return out;
   });
 }
 
-/** Symmetric Jacobi eigendecomposition returning eigenvalues of a real symmetric matrix. */
+/** Symmetric cyclic Jacobi eigendecomposition returning eigenvalues of a real symmetric matrix. */
 export function symmetricEigenvalues(mat: readonly (readonly number[])[]): number[] {
   const n = mat.length;
   if (n === 0) return [];
   if (n === 1) return [mat[0][0]];
   const A = mat.map((r) => Float64Array.from(r));
 
-  for (let sweep = 0; sweep < 60; sweep++) {
+  for (let sweep = 0; sweep < 50; sweep++) {
     let maxOff = 0;
-    let p = 0;
-    let q = 1;
+    let diagScale = 1e-12;
     for (let i = 0; i < n; i++) {
+      const dAbs = Math.abs(A[i][i]);
+      if (dAbs > diagScale) diagScale = dAbs;
       for (let j = i + 1; j < n; j++) {
         const v = Math.abs(A[i][j]);
-        if (v > maxOff) {
-          maxOff = v;
-          p = i;
-          q = j;
-        }
+        if (v > maxOff) maxOff = v;
       }
     }
-    if (maxOff < 1e-12) break;
+    if (maxOff <= 1e-12 * diagScale) break;
 
-    const app = A[p][p];
-    const aqq = A[q][q];
-    const apq = A[p][q];
-    const tau = (aqq - app) / (2 * apq);
-    const t = tau >= 0 ? 1 / (tau + Math.hypot(1, tau)) : -1 / (-tau + Math.hypot(1, tau));
-    const c = 1 / Math.hypot(1, t);
-    const s = t * c;
+    const thresh = sweep < 3 ? (0.2 * maxOff) / (n * n) : 0;
+    for (let p = 0; p < n - 1; p++) {
+      for (let q = p + 1; q < n; q++) {
+        const apq = A[p][q];
+        const absApq = Math.abs(apq);
+        if (absApq <= 1e-15 * diagScale || absApq < thresh) continue;
 
-    A[p][p] = app - t * apq;
-    A[q][q] = aqq + t * apq;
-    A[p][q] = 0;
-    A[q][p] = 0;
+        const app = A[p][p];
+        const aqq = A[q][q];
+        const tau = (aqq - app) / (2 * apq);
+        const t = tau >= 0 ? 1 / (tau + Math.hypot(1, tau)) : -1 / (-tau + Math.hypot(1, tau));
+        const c = 1 / Math.hypot(1, t);
+        const s = t * c;
 
-    for (let k = 0; k < n; k++) {
-      if (k === p || k === q) continue;
-      const akp = A[k][p];
-      const akq = A[k][q];
-      const np = c * akp - s * akq;
-      const nq = s * akp + c * akq;
-      A[k][p] = np;
-      A[p][k] = np;
-      A[k][q] = nq;
-      A[q][k] = nq;
+        A[p][p] = app - t * apq;
+        A[q][q] = aqq + t * apq;
+        A[p][q] = 0;
+        A[q][p] = 0;
+
+        for (let k = 0; k < n; k++) {
+          if (k === p || k === q) continue;
+          const akp = A[k][p];
+          const akq = A[k][q];
+          const np = c * akp - s * akq;
+          const nq = s * akp + c * akq;
+          A[k][p] = np;
+          A[p][k] = np;
+          A[k][q] = nq;
+          A[q][k] = nq;
+        }
+      }
     }
   }
 
@@ -339,8 +364,10 @@ export function computeSpilloverFromControls(options: {
     }
 
     const primaryDelta = posMed[i] - negMed[i];
-    if (Math.abs(primaryDelta) < 1e-6) {
-      throw new Error(`Single-stain control for "${chName}" has negligible positive signal`);
+    if (!Number.isFinite(primaryDelta) || primaryDelta <= 1e-6) {
+      throw new Error(
+        `Single-stain control for "${chName}" has non-positive or invalid primary signal delta (${primaryDelta})`,
+      );
     }
 
     for (let j = 0; j < k; j++) {
@@ -348,6 +375,11 @@ export function computeSpilloverFromControls(options: {
         spillover[i][j] = 1.0;
       } else {
         const rawRatio = (posMed[j] - negMed[j]) / primaryDelta;
+        if (!Number.isFinite(rawRatio)) {
+          throw new Error(
+            `Single-stain control for "${chName}" produced non-finite spillover ratio into "${channels[j]}"`,
+          );
+        }
         spillover[i][j] = Math.max(-0.05, Math.min(5.0, rawRatio));
       }
     }
@@ -447,7 +479,9 @@ export function computeSpilloverSpreadingMatrix(
       ? (datasetOrControls as FcsDataset)
       : (datasetOrControls as Record<string, FcsDataset>)[channels[i]];
     if (!rawDs) continue;
-    const ds = applyCompensation(rawDs, comp);
+    const alreadyCompensated =
+      rawDs.keywords?.FLOWCYTO_COMPENSATED?.toLowerCase() === 'true';
+    const ds = alreadyCompensated ? rawDs : applyCompensation(rawDs, comp);
     const pIdx = getChannelIdx(ds, channels[i]);
     const pCol = ds.columns[pIdx];
     const q80 = quantileOf(pCol, 0.8);
@@ -511,6 +545,12 @@ export function extractSpectralSignatures(options: {
 
   const D = detectors.length;
   const F = endmembers.length;
+  if (D === 0) {
+    throw new Error('extractSpectralSignatures requires at least one detector channel');
+  }
+  if (fluorNames.length === 0) {
+    throw new Error('extractSpectralSignatures requires at least one single-stain control');
+  }
   const signatures: number[][] = Array.from({ length: D }, () => new Array<number>(F).fill(0));
 
   // Unstained median spectrum (used as AF endmember and fallback background)
@@ -569,9 +609,13 @@ export function extractSpectralSignatures(options: {
       if (diff > maxVal) maxVal = diff;
     }
 
-    const denom = maxVal > 1e-9 ? maxVal : 1;
+    if (!(maxVal > 1e-9)) {
+      throw new Error(
+        `Single-stain spectral control "${fName}" produced an all-zero signature across all ${D} detectors`,
+      );
+    }
     for (let d = 0; d < D; d++) {
-      signatures[d][f] = rawSig[d] / denom;
+      signatures[d][f] = rawSig[d] / maxVal;
     }
   }
 
@@ -583,9 +627,13 @@ export function extractSpectralSignatures(options: {
       const v = Math.max(0, unstainedVec[d]);
       if (v > maxAf) maxAf = v;
     }
-    const denom = maxAf > 1e-9 ? maxAf : 1;
+    if (!(maxAf > 1e-9)) {
+      throw new Error(
+        'Autofluorescence endmember produced an all-zero signature across all detectors',
+      );
+    }
     for (let d = 0; d < D; d++) {
-      signatures[d][afCol] = Math.max(0, unstainedVec[d]) / denom;
+      signatures[d][afCol] = Math.max(0, unstainedVec[d]) / maxAf;
     }
   }
 
@@ -635,14 +683,23 @@ function solveSmallLinearSystemFlat(
   solOut: Float64Array,
 ): void {
   const stride = m + 1;
+  let maxDiag = 0;
   for (let i = 0; i < m; i++) {
     const rowOff = i * stride;
     const gi = G[passive[i]];
     for (let j = 0; j < m; j++) {
-      aug[rowOff + j] = gi[passive[j]];
+      const val = gi[passive[j]];
+      aug[rowOff + j] = val;
+      if (i === j && Number.isFinite(val)) {
+        const absD = Math.abs(val);
+        if (absD > maxDiag) maxDiag = absD;
+      }
     }
     aug[rowOff + m] = c[passive[i]];
   }
+  const scale = Math.max(1, maxDiag);
+  const pivTol = 1e-14 * scale;
+  const reg = 1e-10 * scale;
 
   for (let col = 0; col < m; col++) {
     let piv = col;
@@ -654,9 +711,10 @@ function solveSmallLinearSystemFlat(
         piv = r;
       }
     }
-    if (maxV < 1e-14) {
-      // Tikhonov micro-regularization for numerical safety
-      aug[piv * stride + col] += 1e-10;
+    if (!Number.isFinite(maxV) || maxV < pivTol) {
+      // Scale-aware Tikhonov micro-regularization for numerical safety
+      const cur = aug[piv * stride + col];
+      aug[piv * stride + col] = Number.isFinite(cur) ? cur + (cur < 0 ? -reg : reg) : reg;
     }
     if (piv !== col) {
       const offA = col * stride;
@@ -693,12 +751,23 @@ function solveFlatSystemInPlace(
   xOut: Float64Array,
 ): void {
   const stride = F + 1;
+  let maxDiag = 0;
   for (let i = 0; i < F; i++) {
     const aOff = i * F;
     const rowOff = i * stride;
-    for (let j = 0; j < F; j++) aug[rowOff + j] = Aflat[aOff + j];
+    for (let j = 0; j < F; j++) {
+      const val = Aflat[aOff + j];
+      aug[rowOff + j] = val;
+      if (i === j && Number.isFinite(val)) {
+        const absD = Math.abs(val);
+        if (absD > maxDiag) maxDiag = absD;
+      }
+    }
     aug[rowOff + F] = b[i];
   }
+  const scale = Math.max(1, maxDiag);
+  const pivTol = 1e-14 * scale;
+  const reg = 1e-10 * scale;
 
   for (let col = 0; col < F; col++) {
     let piv = col;
@@ -710,8 +779,9 @@ function solveFlatSystemInPlace(
         piv = r;
       }
     }
-    if (maxV < 1e-14) {
-      aug[piv * stride + col] += 1e-10;
+    if (!Number.isFinite(maxV) || maxV < pivTol) {
+      const cur = aug[piv * stride + col];
+      aug[piv * stride + col] = Number.isFinite(cur) ? cur + (cur < 0 ? -reg : reg) : reg;
     }
     if (piv !== col) {
       const offA = col * stride;
@@ -750,6 +820,18 @@ export function solveNnlsFromGram(
 ): void {
   const F = c.length;
   xOut.fill(0);
+  if (F === 0 || G.length < F) return;
+
+  // Guard non-finite inputs in c or G before active-set iteration
+  for (let i = 0; i < F; i++) {
+    if (!Number.isFinite(c[i])) return;
+    const gi = G[i];
+    if (!gi || gi.length < F) return;
+    for (let j = 0; j < F; j++) {
+      if (!Number.isFinite(gi[j])) return;
+    }
+  }
+
   const buf = scratch ?? createNnlsScratch(F);
   const { inPassive, passive, s, aug, sSub } = buf;
   inPassive.fill(0);
@@ -761,11 +843,13 @@ export function solveNnlsFromGram(
     let maxW = 1e-11;
     for (let j = 0; j < F; j++) {
       if (inPassive[j]) continue;
+      // Skip degenerate zero/non-positive diagonal variables
+      if (!(G[j][j] > 1e-15)) continue;
       let gx = 0;
       const gj = G[j];
       for (let k = 0; k < F; k++) gx += gj[k] * xOut[k];
       const wj = c[j] - gx;
-      if (wj > maxW) {
+      if (Number.isFinite(wj) && wj > maxW) {
         maxW = wj;
         bestJ = j;
       }
@@ -785,10 +869,19 @@ export function solveNnlsFromGram(
       solveSmallLinearSystemFlat(G, c, passive, m, aug, sSub);
       s.fill(0);
       let minS = Infinity;
+      let allFinite = true;
       for (let idx = 0; idx < m; idx++) {
         const val = sSub[idx];
+        if (!Number.isFinite(val)) {
+          allFinite = false;
+          break;
+        }
         s[passive[idx]] = val;
         if (val < minS) minS = val;
+      }
+      if (!allFinite) {
+        inPassive[bestJ] = 0;
+        break;
       }
 
       if (minS > 0) {
@@ -845,6 +938,18 @@ export function unmixSpectral(
   const F = endmembers.length;
   const n = dataset.eventCount;
 
+  if (D === 0) {
+    throw new Error('unmixSpectral requires at least one detector channel');
+  }
+  if (F === 0) {
+    throw new Error('unmixSpectral requires at least one endmember in the spectral model');
+  }
+  if (signatures.length !== D || signatures.some((row) => !row || row.length !== F)) {
+    throw new Error(
+      `Spectral signature matrix dimensions do not match ${D} detectors x ${F} endmembers`,
+    );
+  }
+
   const detIdxSet = new Set<number>();
   const detCols = detectors.map((det) => {
     const idx = getChannelIdx(dataset, det);
@@ -876,6 +981,7 @@ export function unmixSpectral(
   const rmsResiduals = new Float32Array(n);
   const invSqrtD = 1 / Math.sqrt(Math.max(1, D));
   let sumRms = 0;
+  let validRmsCount = 0;
 
   if (method === 'ols') {
     const Ginv = invertMatrix(G.map((r) => Array.from(r)));
@@ -910,7 +1016,10 @@ export function unmixSpectral(
       }
       const rms = Math.sqrt(sqErr) * invSqrtD;
       rmsResiduals[e] = rms;
-      sumRms += rms;
+      if (Number.isFinite(rms)) {
+        sumRms += rms;
+        validRmsCount++;
+      }
     }
   } else if (method === 'wls') {
     // Poisson-inspired Weighted Least Squares: w_d = 1 / (max(|y_d|, 50) + sigma0^2)
@@ -926,14 +1035,19 @@ export function unmixSpectral(
       for (let d = 0; d < D; d++) {
         const yd = detCols[d][e];
         y[d] = yd;
-        const absY = yd >= 0 ? yd : -yd;
-        w[d] = 1 / ((absY > 50 ? absY : 50) + sigma0Sq);
+        if (!Number.isFinite(yd)) {
+          w[d] = 0;
+        } else {
+          const absY = yd >= 0 ? yd : -yd;
+          w[d] = 1 / ((absY > 50 ? absY : 50) + sigma0Sq);
+        }
       }
 
       Gw.fill(0);
       cw.fill(0);
       for (let d = 0; d < D; d++) {
         const wd = w[d];
+        if (wd === 0) continue;
         const mOff = d * F;
         const wy = wd * y[d];
         for (let i = 0; i < F; i++) {
@@ -965,7 +1079,10 @@ export function unmixSpectral(
       }
       const rms = Math.sqrt(sqErr) * invSqrtD;
       rmsResiduals[e] = rms;
-      sumRms += rms;
+      if (Number.isFinite(rms)) {
+        sumRms += rms;
+        validRmsCount++;
+      }
     }
   } else {
     // Fast preallocated Lawson-Hanson NNLS per event (zero allocations inside event loop)
@@ -995,7 +1112,10 @@ export function unmixSpectral(
       }
       const rms = Math.sqrt(sqErr) * invSqrtD;
       rmsResiduals[e] = rms;
-      sumRms += rms;
+      if (Number.isFinite(rms)) {
+        sumRms += rms;
+        validRmsCount++;
+      }
     }
   }
 
@@ -1026,21 +1146,39 @@ export function unmixSpectral(
     outColumns.push(unmixedCols[f]);
   }
 
+  // Strip all stale per-parameter ($P{k}*) and spillover/analysis keywords so re-export
+  // never inherits old detector gains, amplification, voltages, or spillover matrices
+  const outKeywords: Record<string, string> = {};
+  for (const [key, val] of Object.entries(dataset.keywords)) {
+    const upper = key.toUpperCase();
+    if (/^\$P\d+/i.test(upper)) continue;
+    if (
+      upper === '$SPILL' ||
+      upper === '$SPILLOVER' ||
+      upper === 'SPILL' ||
+      upper === '$BEGINANALYSIS' ||
+      upper === '$ENDANALYSIS'
+    ) {
+      continue;
+    }
+    outKeywords[key] = val;
+  }
+  outKeywords.$PAR = String(outChannels.length);
+  outKeywords.FLOWCYTO_UNMIX_METHOD = method;
+  outKeywords.FLOWCYTO_UNMIX_AF = String(model.includeAutofluorescence);
+
   const outDataset: FcsDataset = {
     ...dataset,
     channels: outChannels,
     columns: outColumns,
-    keywords: {
-      ...dataset.keywords,
-      FLOWCYTO_UNMIX_METHOD: method,
-      FLOWCYTO_UNMIX_AF: String(model.includeAutofluorescence),
-    },
+    keywords: outKeywords,
+    spillover: undefined,
   };
 
   return {
     dataset: outDataset,
     method,
     rmsResiduals,
-    meanRmsResidual: n > 0 ? sumRms / n : 0,
+    meanRmsResidual: validRmsCount > 0 ? sumRms / validRmsCount : 0,
   };
 }

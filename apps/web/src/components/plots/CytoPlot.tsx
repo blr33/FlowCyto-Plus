@@ -4,6 +4,7 @@ import {
   generateAxisTicks,
   resolveChannelIndex,
   type ColormapName,
+  type FcsDataset,
   type GateNode,
   type TransformSpec,
 } from '@flowcyto/cyto-core';
@@ -103,6 +104,20 @@ function Ticks({ spec, y = false, small }: { spec: TransformSpec; y?: boolean; s
     );
   });
 }
+export function isGateCompatible(
+  data: FcsDataset,
+  gate: GateNode | undefined,
+  v: View,
+): gate is Exclude<GateNode, { type: 'boolean' }> {
+  if (!gate || gate.type === 'boolean') return false;
+  const hist = v.type === 'histogram' || v.type === 'ridge';
+  const x = data.channels[resolveChannelIndex(data, v.x)];
+  const y = data.channels[resolveChannelIndex(data, v.y)];
+  return (
+    resolveChannelIndex(data, gate.xChannel) === x?.index - 1 &&
+    (gate.type === 'range' || (!hist && resolveChannelIndex(data, gate.yChannel) === y?.index - 1))
+  );
+}
 export function CytoPlot({
   v,
   gate,
@@ -125,16 +140,13 @@ export function CytoPlot({
   const hist = v.type === 'histogram' || v.type === 'ridge';
   const x = data.channels[resolveChannelIndex(data, v.x)],
     y = data.channels[resolveChannelIndex(data, v.y)];
-  const compatible =
-    gate &&
-    gate.type !== 'boolean' &&
-    resolveChannelIndex(data, gate.xChannel) === x?.index - 1 &&
-    (gate.type === 'range' || (!hist && resolveChannelIndex(data, gate.yChannel) === y?.index - 1));
+  const compatible = isGateCompatible(data, gate, v);
   // When viewing a gate on its defining axes, plot its parent population so all sibling
   // clusters (e.g. all 4 quadrants, doublets vs singlets) remain visible around the boundary.
   // When viewing a 1D histogram of a 2D gate or exploring other axes, plot the selected child.
   // A tool change never alters which population is plotted.
   const mask = overlay || compatible ? s.mask(gate?.parentId) : selected;
+  const drawParentId = compatible ? (gate?.parentId ?? null) : (gate?.id ?? null);
   const original = viewFor(data, gate);
   const shown = compatible && !drawing ? gate : undefined;
   const ready = !!s.ev && (!gate || !!selected);
@@ -203,7 +215,13 @@ export function CytoPlot({
                 </button>
               ),
           )}
-        <GateOverlay saved={original} current={v} gate={shown} studio={small ? undefined : s} />
+        <GateOverlay
+          saved={original}
+          current={v}
+          gate={shown}
+          parentId={drawParentId}
+          studio={small ? undefined : s}
+        />
         <b className="xlabel">{axes(x.name, x.stain)}</b>
         <b className="ylabel">
           {hist ? (v.type === 'ridge' ? 'All / parent / gate' : 'Relative density') : axes(y.name, y.stain)}

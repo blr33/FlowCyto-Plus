@@ -28,10 +28,9 @@ export function computeChannelStats(
 ): ChannelStats {
   const nTotal = col.length;
   let count = 0;
-  if (mask) {
-    for (let i = 0; i < nTotal; i++) if (mask[i]) count++;
-  } else {
-    count = nTotal;
+  for (let i = 0; i < nTotal; i++) {
+    if (mask && mask[i] === 0) continue;
+    if (Number.isFinite(col[i])) count++;
   }
 
   if (count === 0) {
@@ -60,6 +59,7 @@ export function computeChannelStats(
   for (let i = 0; i < nTotal; i++) {
     if (mask && mask[i] === 0) continue;
     const v = col[i];
+    if (!Number.isFinite(v)) continue;
     vals[k++] = v;
     sum += v;
     if (v > 0) {
@@ -69,14 +69,14 @@ export function computeChannelStats(
   }
 
   const mean = sum / count;
-  const gMFI = posCount > 0 ? Math.exp(logSum / posCount) : 0;
+  const gMFI = posCount > 0 ? Math.exp(logSum / posCount) : Number.NaN;
 
   let sqDiff = 0;
   for (let i = 0; i < count; i++) {
     const d = vals[i] - mean;
     sqDiff += d * d;
   }
-  const sd = count > 1 ? Math.sqrt(sqDiff / (count - 1)) : 0;
+  const sd = count > 1 ? Math.sqrt(sqDiff / (count - 1)) : Number.NaN;
 
   vals.sort();
   const median = sortedPercentile(vals, 0.5);
@@ -91,8 +91,8 @@ export function computeChannelStats(
   const mad = sortedPercentile(absDevs, 0.5);
   const rSD = 1.4826 * mad;
 
-  const cv = Math.abs(mean) > 1e-9 ? (sd / Math.abs(mean)) * 100 : 0;
-  const rCV = Math.abs(median) > 1e-9 ? (rSD / Math.abs(median)) * 100 : 0;
+  const cv = Number.isFinite(sd) && Math.abs(mean) > 1e-9 ? (sd / Math.abs(mean)) * 100 : Number.NaN;
+  const rCV = Math.abs(median) > 1e-9 ? (rSD / Math.abs(median)) * 100 : Number.NaN;
 
   return {
     channel: channel.name,
@@ -123,14 +123,14 @@ export function computeStainIndex(
   const posStats = computeChannelStats(col, posMask, { name: '', stain: '' });
   const negStats = computeChannelStats(col, negMask, { name: '', stain: '' });
   if (
-    Number.isNaN(posStats.median) ||
-    Number.isNaN(negStats.median) ||
-    Number.isNaN(negStats.rSD)
+    !Number.isFinite(posStats.median) ||
+    !Number.isFinite(negStats.median) ||
+    !Number.isFinite(negStats.rSD)
   ) {
     return Number.NaN;
   }
   const denom = 2 * negStats.rSD;
-  if (denom <= 1e-9) return 0;
+  if (denom <= 1e-9) return Number.NaN;
   return (posStats.median - negStats.median) / denom;
 }
 

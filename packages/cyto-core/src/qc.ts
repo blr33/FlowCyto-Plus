@@ -56,16 +56,25 @@ function isMonotonicCounterColumn(col: Float32Array): boolean {
 }
 
 function median(arr: Float64Array): number {
-  if (arr.length === 0) return 0;
-  const sorted = Float64Array.from(arr).sort();
-  const mid = sorted.length >>> 1;
-  return sorted.length % 2 === 1 ? sorted[mid] : 0.5 * (sorted[mid - 1] + sorted[mid]);
+  const finite: number[] = [];
+  for (let i = 0; i < arr.length; i++) {
+    if (Number.isFinite(arr[i])) finite.push(arr[i]);
+  }
+  if (finite.length === 0) return 0;
+  finite.sort((a, b) => a - b);
+  const mid = finite.length >>> 1;
+  return finite.length % 2 === 1 ? finite[mid] : 0.5 * (finite[mid - 1] + finite[mid]);
 }
 
 function mad(arr: Float64Array, med: number): number {
-  const devs = new Float64Array(arr.length);
-  for (let i = 0; i < arr.length; i++) devs[i] = Math.abs(arr[i] - med);
-  return median(devs);
+  const devs: number[] = [];
+  for (let i = 0; i < arr.length; i++) {
+    if (Number.isFinite(arr[i])) devs.push(Math.abs(arr[i] - med));
+  }
+  if (devs.length === 0) return 0;
+  devs.sort((a, b) => a - b);
+  const mid = devs.length >>> 1;
+  return devs.length % 2 === 1 ? devs[mid] : 0.5 * (devs[mid - 1] + devs[mid]);
 }
 
 /**
@@ -106,12 +115,62 @@ export function runTimeSeriesQc(dataset: FcsDataset, options: QcOptions = {}): Q
   // Locate Time channel or synthesize monotonic acquisition time
   const timeIdx = dataset.channels.findIndex((c) => /^time$/i.test(c.name));
   let timeCol: Float32Array;
+  let globalTMin = Infinity;
+  let globalTMax = -Infinity;
+  let hasFiniteTime = false;
+  let isTimeSorted = true;
+
   if (timeIdx >= 0) {
-    timeCol = dataset.columns[timeIdx];
+    const rawTime = dataset.columns[timeIdx];
+    let prevFinite = -Infinity;
+    let sawNonFinite = false;
+    for (let i = 0; i < n; i++) {
+      const t = rawTime[i];
+      if (Number.isFinite(t)) {
+        hasFiniteTime = true;
+        if (t < globalTMin) globalTMin = t;
+        if (t > globalTMax) globalTMax = t;
+        if (sawNonFinite || t < prevFinite) isTimeSorted = false;
+        prevFinite = t;
+      } else {
+        sawNonFinite = true;
+      }
+    }
+    if (hasFiniteTime) {
+      timeCol = rawTime;
+    } else {
+      // All-NaN / non-finite Time channel: fall back to synthetic monotonic index
+      timeCol = new Float32Array(n);
+      for (let i = 0; i < n; i++) timeCol[i] = i;
+      globalTMin = 0;
+      globalTMax = Math.max(0, n - 1);
+      isTimeSorted = true;
+    }
   } else {
     timeCol = new Float32Array(n);
     for (let i = 0; i < n; i++) timeCol[i] = i;
+    globalTMin = 0;
+    globalTMax = Math.max(0, n - 1);
+    hasFiniteTime = true;
+    isTimeSorted = true;
   }
+
+  // Chronological event order (zero overhead O(n) identity when already sorted by Time)
+  const order = new Int32Array(n);
+  for (let i = 0; i < n; i++) order[i] = i;
+  if (!isTimeSorted) {
+    order.sort((a, b) => {
+      const ta = timeCol[a];
+      const tb = timeCol[b];
+      const fa = Number.isFinite(ta);
+      const fb = Number.isFinite(tb);
+      if (fa && fb) return ta - tb || a - b;
+      if (fa) return -1;
+      if (fb) return 1;
+      return a - b;
+    });
+  }
+  const hasVaryingTime = Number.isFinite(globalTMin) && Number.isFinite(globalTMax) && globalTMax > globalTMin;
 
   // Pre-detect monotonic acquisition counter columns so they are excluded from both signal-drift & margin QC
   const monotonicFlags = dataset.channels.map((ch, i) =>
@@ -143,10 +202,12 @@ export function runTimeSeriesQc(dataset: FcsDataset, options: QcOptions = {}): Q
       const ch = dataset.channels[c];
       if (/^time$/i.test(ch.name) || monotonicFlags[c]) continue;
       const col = dataset.columns[c];
-      const upperMargin = ch.range * 0.999;
+      const hasValidRange = Number.isFinite(ch.range) && ch.range > 0;
+      const upperMargin = hasValidRange ? ch.range * 0.999 : Infinity;
       const isScatter = /^(FSC|SSC|FS|SS)/i.test(ch.name);
       for (let e = 0; e < n; e++) {
         const v = col[e];
+        if (!Number.isFinite(v)) continue;
         if (v >= upperMargin || (isScatter && v <= 0)) {
           if (marginMask[e] === 0) {
             marginMask[e] = 1;
@@ -157,8 +218,10 @@ export function runTimeSeriesQc(dataset: FcsDataset, options: QcOptions = {}): Q
     }
   }
 
-  // 2. Partition acquisition into equal-event bins
-  const numBins = options.numBins ?? Math.max(10, Math.min(80, Math.floor(n / 150)));
+  // 2. Partition acquisition into equal-event bins (guarantee >= 1 event per bin even for n < 10)
+  const defaultBins = n < 10 ? 1 : Math.max(10, Math.min(80, Math.floor(n / 150)));
+  const requestedBins = options.numBins ?? defaultBins;
+  const numBins = Math.max(1, Math.min(n, Math.floor(Number.isFinite(requestedBins) ? requestedBins : defaultBins)));
   const binStarts = new Int32Array(numBins);
   const binEnds = new Int32Array(numBins);
   const binFlowRates = new Float64Array(numBins);
@@ -175,28 +238,49 @@ export function runTimeSeriesQc(dataset: FcsDataset, options: QcOptions = {}): Q
 
     let tMin = Infinity;
     let tMax = -Infinity;
+    let finiteTimeCount = 0;
     let mCount = 0;
     for (let e = start; e < end; e++) {
-      const t = timeCol[e];
-      if (t < tMin) tMin = t;
-      if (t > tMax) tMax = t;
-      if (marginMask[e]) mCount++;
+      const idx = order[e];
+      const t = timeCol[idx];
+      if (Number.isFinite(t)) {
+        if (t < tMin) tMin = t;
+        if (t > tMax) tMax = t;
+        finiteTimeCount++;
+      }
+      if (marginMask[idx]) mCount++;
     }
-    binStartTimes[b] = tMin;
-    binEndTimes[b] = tMax;
-    const dt = Math.max(1e-6, tMax - tMin);
-    binFlowRates[b] = count / dt;
+    if (finiteTimeCount > 0) {
+      binStartTimes[b] = tMin;
+      binEndTimes[b] = tMax;
+      if (hasVaryingTime) {
+        const dt = Math.max(1e-6, tMax - tMin);
+        binFlowRates[b] = count / dt;
+      } else {
+        binFlowRates[b] = 0;
+      }
+    } else {
+      binStartTimes[b] = start;
+      binEndTimes[b] = Math.max(start, end - 1);
+      binFlowRates[b] = Number.NaN;
+    }
     binMarginFracs[b] = mCount / count;
   }
 
-  // Robust flow-rate MAD z-score
-  const medRate = median(binFlowRates);
-  const madRate = mad(binFlowRates, medRate);
-  // Floor scale to 2% of median rate so perfectly uniform synthetic time doesn't divide by 0
-  const rateScale = Math.max(1.4826 * madRate, Math.abs(medRate) * 0.02, 1e-9);
+  // Robust flow-rate MAD z-score (skip when Time is constant or single-bin)
   const flowRateZs = new Float64Array(numBins);
+  if (hasVaryingTime && numBins >= 2) {
+    const medRate = median(binFlowRates);
+    const madRate = mad(binFlowRates, medRate);
+    // Floor scale to 2% of median rate so perfectly uniform synthetic time doesn't divide by 0
+    const rateScale = Math.max(1.4826 * madRate, Math.abs(medRate) * 0.02, 1e-9);
+    for (let b = 0; b < numBins; b++) {
+      const rate = binFlowRates[b];
+      flowRateZs[b] = Number.isFinite(rate) ? Math.abs(rate - medRate) / rateScale : 0;
+    }
+  }
   for (let b = 0; b < numBins; b++) {
-    flowRateZs[b] = Math.abs(binFlowRates[b] - medRate) / rateScale;
+    if (!Number.isFinite(binFlowRates[b])) binFlowRates[b] = 0;
   }
 
   // 3. Per-channel signal drift in stabilized display space (Logicle/Arcsinh/Linear).
@@ -215,14 +299,22 @@ export function runTimeSeriesQc(dataset: FcsDataset, options: QcOptions = {}): Q
       const start = binStarts[b];
       const end = binEnds[b];
       let sum = 0;
-      for (let e = start; e < end; e++) sum += col[e];
-      binMean[b] = sum / Math.max(1, end - start);
+      let valid = 0;
+      for (let e = start; e < end; e++) {
+        const v = col[order[e]];
+        if (Number.isFinite(v)) {
+          sum += v;
+          valid++;
+        }
+      }
+      binMean[b] = valid > 0 ? sum / valid : Number.NaN;
     }
 
     const medMean = median(binMean);
     const scaleMean = Math.max(1.4826 * mad(binMean, medMean), 0.015);
 
     for (let b = 0; b < numBins; b++) {
+      if (!Number.isFinite(binMean[b])) continue;
       const z = Math.abs(binMean[b] - medMean) / scaleMean;
       if (z > maxSignalZs[b]) maxSignalZs[b] = z;
       if (z > signalDriftZThreshold) {
@@ -245,7 +337,7 @@ export function runTimeSeriesQc(dataset: FcsDataset, options: QcOptions = {}): Q
     if (flagged) {
       flaggedBinCount++;
       for (let e = binStarts[b]; e < binEnds[b]; e++) {
-        mask[e] = 0;
+        mask[order[e]] = 0;
       }
     }
 

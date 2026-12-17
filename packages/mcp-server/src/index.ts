@@ -35,7 +35,8 @@ export async function runMcpCli(argv: string[]): Promise<void> {
     wsUrl: getArg('--ws-url'),
   });
   const workspaceRoot = getArg('--workspace-root') ?? process.cwd();
-  const token = getArg('--token') ?? process.env.FLOWCYTO_MCP_TOKEN;
+  const hasEnvToken = Object.prototype.hasOwnProperty.call(process.env, 'FLOWCYTO_MCP_TOKEN');
+  const token = getArg('--token') ?? (hasEnvToken ? process.env.FLOWCYTO_MCP_TOKEN : undefined);
   const noWs = argv.includes('--no-ws');
   const noFixtures =
     argv.includes('--no-fixtures') ||

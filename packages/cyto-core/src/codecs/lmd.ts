@@ -22,19 +22,24 @@ export function parseLmd(input: Uint8Array | ArrayBuffer): LmdArchive {
 
   const datasets = [cleanFirst, ...extras];
 
-  // Prefer the last FCS 3.x float dataset (standard Beckman Coulter LMD convention), else largest eventCount
+  // Prefer FCS 3.x float dataset over FCS 2.0 integer (standard Beckman Coulter LMD convention);
+  // break ties by dataType (F > D > other), then largest eventCount, then latest dataset.
+  const rankDataset = (ds: FcsDataset): [number, number, number] => [
+    ds.version.startsWith('FCS3') ? 1 : 0,
+    ds.dataType === 'F' ? 2 : ds.dataType === 'D' ? 1 : 0,
+    ds.eventCount,
+  ];
   let primaryIndex = 0;
-  for (let i = 0; i < datasets.length; i++) {
-    const ds = datasets[i];
-    const cur = datasets[primaryIndex];
-    const dsIsFcs3 = ds.version.startsWith('FCS3');
-    const curIsFcs3 = cur.version.startsWith('FCS3');
-    if (dsIsFcs3 && !curIsFcs3) {
+  let bestRank = rankDataset(datasets[0]);
+  for (let i = 1; i < datasets.length; i++) {
+    const r = rankDataset(datasets[i]);
+    if (
+      r[0] > bestRank[0] ||
+      (r[0] === bestRank[0] && r[1] > bestRank[1]) ||
+      (r[0] === bestRank[0] && r[1] === bestRank[1] && r[2] >= bestRank[2])
+    ) {
       primaryIndex = i;
-    } else if (dsIsFcs3 === curIsFcs3 && ds.dataType === 'F' && cur.dataType !== 'F') {
-      primaryIndex = i;
-    } else if (ds.eventCount > cur.eventCount) {
-      primaryIndex = i;
+      bestRank = r;
     }
   }
 

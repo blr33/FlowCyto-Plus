@@ -50,18 +50,26 @@ const channel =
     : null;
 const native = globalThis.window?.__TAURI__;
 const listeners = new Set<() => void>();
+const conflictListeners = new Set<(message: string) => void>();
 let state: State;
 let latest: Snapshot;
 let dataset: string;
 let session: string;
 let loading: Promise<Study> | undefined;
 let loadingId: string | undefined;
+let unlistenNative: (() => void) | undefined;
 
 export const getState = () => state;
 export function subscribe(fn: () => void) {
   listeners.add(fn);
   return () => {
     listeners.delete(fn);
+  };
+}
+export function onSyncConflict(fn: (message: string) => void) {
+  conflictListeners.add(fn);
+  return () => {
+    conflictListeners.delete(fn);
   };
 }
 function render(next: State) {
@@ -72,7 +80,12 @@ function save(payload: Snapshot) {
   try {
     localStorage.setItem(key, JSON.stringify(payload));
   } catch {
-    // A live opener can still answer a request when storage is disabled or full.
+    // Evict stale snapshot so pop-outs request live state instead of reading an outdated rev.
+    try {
+      localStorage.removeItem(key);
+    } catch {
+      // ignore storage unavailability
+    }
   }
 }
 function broadcast(payload: WindowMessage) {
@@ -113,7 +126,14 @@ async function receive(payload: WindowMessage) {
       (payload.rev < latest.rev || (payload.rev === latest.rev && payload.senderId <= latest.senderId)))
   )
     return;
+  const supersededLocal =
+    !!latest && latest.senderId === senderId && payload.rev === latest.rev && payload.senderId > latest.senderId;
   latest = payload;
+  if (supersededLocal) {
+    conflictListeners.forEach((fn) =>
+      fn('Concurrent edit from another window superseded a simultaneous change.'),
+    );
+  }
   let base = state?.study;
   if (dataset !== payload.dataset) {
     if (!loading || loadingId !== payload.dataset) {
@@ -241,14 +261,29 @@ export async function start() {
         if (data.to === senderId) requests.get(data.provide)?.(data.study);
       } else onMessage(data);
     };
-  if (native?.event)
-    await native.event
+  if (native?.event) {
+    unlistenNative?.();
+    unlistenNative = await native.event
       .listen('flowcyto:window-sync', ({ payload }) => onMessage(payload))
-      .catch((error) => console.error('Native event listener unavailable', error));
+      .catch((error) => {
+        console.error('Native event listener unavailable', error);
+        return undefined;
+      });
+    if (typeof window !== 'undefined' && unlistenNative) {
+      window.addEventListener(
+        'pagehide',
+        () => {
+          unlistenNative?.();
+          unlistenNative = undefined;
+        },
+        { once: true },
+      );
+    }
+  }
   if (saved?.session === session) await receive(saved);
-  else if (popout && query.has('session')) {
+  if (popout && query.has('session')) {
     broadcast({ request: session, to: query.get('opener') });
-  } else {
+  } else if (saved?.session !== session) {
     update({
       dirty: false,
       study: await run('fixture', 'pbmc'),
@@ -275,6 +310,9 @@ export async function start() {
 
 const opened = new Map<string, Window>();
 export async function openWindow(mode: 'plot' | 'strategy', sample: number, gate?: string, view?: View) {
+  for (const [k, win] of opened) {
+    if (win.closed) opened.delete(k);
+  }
   save(latest);
   const identity = JSON.stringify([session, mode, sample, gate, view]);
   let hash = 0;
