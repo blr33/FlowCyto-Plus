@@ -1,5 +1,5 @@
 // Run from the repository root after building `@flowcyto/web`.
-// Produces `assets/flowcyto-launch-reel.webp` (1280x720, ~16.7fps, 240 frames, <= 4.8 MB).
+// Produces `assets/flowcyto-launch-reel.webp` (1280x720, 26.2s variable-paced, 240 frames, <= 4.8 MB).
 // Requires Playwright Chromium and Python 3 with Pillow (WebP animation support).
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -13,9 +13,31 @@ import { preview } from 'vite';
 const CAPTURE_VIEWPORT = { width: 1440, height: 900 };
 const REEL_VIEWPORT = { width: 1280, height: 720 };
 const TOTAL_FRAMES = 240;
-const FRAME_MS = 60;
+const FRAME_MS = 70;
 const MAX_WEBP_BYTES = 4_800_000;
 const REEL_PATH = 'assets/flowcyto-launch-reel.webp';
+const HOLD_BEATS = [
+  { vf: 11, extraMs: 650 },
+  { vf: 30, extraMs: 500 },
+  { vf: 85.5, extraMs: 800 },
+  { vf: 112, extraMs: 550 },
+  { vf: 146, extraMs: 950 },
+  { vf: 179, extraMs: 900 },
+  { vf: 204, extraMs: 600 },
+  { vf: 225, extraMs: 1100 },
+  { vf: 245, extraMs: 1050 },
+  { vf: 262, extraMs: 1000 },
+  { vf: 286, extraMs: 1300 },
+];
+
+function buildDurations() {
+  const durations = Array(TOTAL_FRAMES).fill(FRAME_MS);
+  for (const beat of HOLD_BEATS) {
+    const idx = Math.max(0, Math.min(TOTAL_FRAMES - 1, Math.round((beat.vf / 299) * (TOTAL_FRAMES - 1))));
+    durations[idx] += beat.extraMs;
+  }
+  return durations;
+}
 
 const temp = await mkdtemp(join(tmpdir(), 'flowcyto-reel-'));
 const captureDir = join(temp, 'captures');
@@ -965,7 +987,7 @@ window.__renderFrame = (f) => {
     introLockup.style.opacity = '0';
     winTitle.textContent = 'FlowCyto — Interactive Multi-Gate & Subset Drill-Down';
     const zoomIn = easeInOut(norm(f, 31, 41));
-    const zoomOut = easeInOut(norm(f, 111, 118));
+    const zoomOut = easeInOut(norm(f, 113, 118));
     const zWeight = zoomIn * (1 - zoomOut);
     camScale = lerp(1.0, 1.30, zWeight);
     // Focus squarely on primary plot + lower metrics strip while keeping bottom-left HUD clear of EVENTS
@@ -1030,7 +1052,7 @@ window.__renderFrame = (f) => {
         cursor.style.opacity = '1';
         cursor.style.transform = 'translate(' + cx.toFixed(1) + 'px, ' + cy.toFixed(1) + 'px)';
       } else {
-        const idx = Math.min(qd.length - 1, Math.round(norm(f, 93, 115) * (qd.length - 1)));
+        const idx = Math.min(qd.length - 1, Math.round(norm(f, 93, 111) * (qd.length - 1)));
         const pt = qd[idx];
         const wpt = toWin(pt);
         setImg(imgA, pt.file);
@@ -1259,7 +1281,7 @@ async function renderDirectorFrames(browser, directorHtml) {
   }
 }
 
-function encodeWebp() {
+function encodeWebp(durationsPath) {
   const outWebp = join(temp, 'reel.webp');
   execFileSync(
     'python3',
@@ -1267,13 +1289,18 @@ function encodeWebp() {
       '-c',
       String.raw`
 from PIL import Image
-import glob, os, sys
+import glob, json, os, sys
 
 frame_dir = sys.argv[1]
 out_path = sys.argv[2]
 max_bytes = int(sys.argv[3])
-frame_ms = int(sys.argv[4])
+durations_path = sys.argv[4]
 expected_frames = int(sys.argv[5])
+
+with open(durations_path) as fp:
+    durations = json.load(fp)
+assert len(durations) == expected_frames, f"Expected {expected_frames} durations, got {len(durations)}"
+expected_total_ms = sum(durations)
 
 paths = sorted(glob.glob(os.path.join(frame_dir, 'frame_*.png')))
 assert len(paths) == expected_frames, f"Expected {expected_frames} frames, got {len(paths)}"
@@ -1292,7 +1319,7 @@ for q in [82, 78, 75, 72, 68]:
         format='WEBP',
         save_all=True,
         append_images=frames[1:],
-        duration=frame_ms,
+        duration=durations,
         quality=q,
         method=5,
         minimize_size=True,
@@ -1326,13 +1353,13 @@ with Image.open(out_path) as reel:
         if reel.mode == 'RGBA':
             assert reel.getextrema()[3] == (255, 255), f"frame {i} has non-opaque alpha {reel.getextrema()[3]}"
         total_ms += reel.info['duration']
-    assert total_ms == expected_frames * frame_ms, f"Unexpected duration {total_ms}ms"
+    assert total_ms == expected_total_ms, f"Unexpected duration {total_ms}ms != {expected_total_ms}ms"
     print(f"[verified] {reel.size} {reel.mode} {reel.n_frames} frames {total_ms} ms q={q} {sz:,} bytes")
 `,
       renderDir,
       outWebp,
       String(MAX_WEBP_BYTES),
-      String(FRAME_MS),
+      durationsPath,
       String(TOTAL_FRAMES),
     ],
     { stdio: 'inherit' },
@@ -1355,7 +1382,9 @@ try {
     await browser.close();
     if (previewServer) await previewServer.close();
   }
-  const outWebp = encodeWebp();
+  const durationsPath = join(temp, 'durations.json');
+  await writeFile(durationsPath, JSON.stringify(buildDurations()));
+  const outWebp = encodeWebp(durationsPath);
   await copyFile(outWebp, REEL_PATH);
   console.log('[done] wrote', REEL_PATH);
 } finally {
