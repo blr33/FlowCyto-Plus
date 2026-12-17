@@ -117,7 +117,7 @@ jobs:
       matrix:
         include:
           - label: macOS Universal
-            platform: macos-14
+            platform: macos-latest
             rust_targets: 'aarch64-apple-darwin,x86_64-apple-darwin'
             artifact_name: 'desktop-macos-universal'
           - label: Windows x64

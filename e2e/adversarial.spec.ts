@@ -1,5 +1,22 @@
 import { writeFcs } from '@flowcyto/cyto-core';
-import { test as base, expect } from '@playwright/test';
+import { test as base, expect, type Locator, type Page } from '@playwright/test';
+
+async function settledText(page: Page, locator: Locator): Promise<string> {
+  let prev = await locator.innerText();
+  let stable = 0;
+  for (let i = 0; i < 20; i++) {
+    await page.waitForTimeout(60);
+    const cur = await locator.innerText();
+    if (cur === prev) {
+      stable++;
+      if (stable >= 2) return cur;
+    } else {
+      prev = cur;
+      stable = 0;
+    }
+  }
+  return prev;
+}
 
 const test = base.extend({
   page: async ({ page, baseURL }, use) => {
@@ -166,15 +183,16 @@ test('H-29 + M-31 + L-11: Escape cancels drag, mid-drag Undo preserves Redo, and
   await page.mouse.down();
   await page.mouse.move(box2.x + 65, box2.y + 35, { steps: 6 });
   await page.mouse.up();
-  const afterFirstDrag = await count.innerText();
-  expect(afterFirstDrag).not.toBe(initialCount);
+  await expect(page.getByRole('button', { name: 'Undo' })).toBeEnabled();
+  await expect(count).not.toHaveText(initialCount);
+  const afterFirstDrag = await settledText(page, count);
 
   const box3 = (await handle.boundingBox())!;
   await page.mouse.move(box3.x + 4, box3.y + 4);
   await page.mouse.down();
   await page.mouse.move(box3.x + 80, box3.y + 50, { steps: 5 });
-  const midDragCount = await count.innerText();
-  expect(midDragCount).not.toBe(afterFirstDrag);
+  await expect(count).not.toHaveText(afterFirstDrag);
+  const midDragCount = await settledText(page, count);
 
   await page.keyboard.press('Control+z');
   await expect(count).toHaveText(midDragCount);
