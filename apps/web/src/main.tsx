@@ -1,4 +1,4 @@
-import { Component, lazy, Suspense, useEffect, useState, type ReactNode } from 'react';
+import { Component, lazy, Suspense, useRef, useState, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import '@fontsource/ibm-plex-sans/400.css';
 import '@fontsource/ibm-plex-sans/500.css';
@@ -16,86 +16,14 @@ import '@fontsource/source-code-pro/400.css';
 import '@fontsource/source-code-pro/500.css';
 import '@fontsource/source-code-pro/600.css';
 import '@fontsource/source-code-pro/700.css';
-import { useWorkspace, Context, tabs, type Tab } from './store/workspaceStore';
-import { start, popout } from './store/windowManager';
+import { useStudio, useWorkspace, Context, tabs, type Tab } from './store/workspaceStore';
+import { start, popout, notionEmbed } from './store/windowManager';
 import { WorkspaceTree } from './components/WorkspaceTree';
 import { CanvasWorkspace } from './components/CanvasWorkspace';
+import { CytoPlot } from './components/plots/CytoPlot';
 import { Overlays, AiConsoleDrawer } from './components/Overlays';
-import { Icon } from './components/UI';
+import { Icon, num, pct } from './components/UI';
 import './style.css';
-
-type FontPreset = 'native' | 'plex' | 'source' | 'publication';
-const FONT_STORAGE_KEY = 'flowcyto:font-preset';
-const FONT_PRESETS: ReadonlyArray<{ id: FontPreset; label: string }> = [
-  { id: 'native', label: 'SF Pro' },
-  { id: 'plex', label: 'IBM Plex' },
-  { id: 'source', label: 'Source' },
-  { id: 'publication', label: 'Helvetica' },
-];
-
-function resolveFontPreset(raw?: string | null): FontPreset {
-  if (raw === 'plex' || raw === 'source' || raw === 'publication' || raw === 'native') {
-    return raw;
-  }
-  return 'native';
-}
-
-function useFontPreset(): [FontPreset, (preset: FontPreset) => void] {
-  const [preset, setPresetState] = useState<FontPreset>(() => {
-    try {
-      return resolveFontPreset(localStorage.getItem(FONT_STORAGE_KEY));
-    } catch {
-      return 'native';
-    }
-  });
-
-  useEffect(() => {
-    document.documentElement.dataset.fontPreset = preset;
-  }, [preset]);
-
-  useEffect(() => {
-    const onStorage = (e: StorageEvent) => {
-      if (e.key === FONT_STORAGE_KEY) {
-        setPresetState(resolveFontPreset(e.newValue));
-      }
-    };
-    window.addEventListener('storage', onStorage);
-    let channel: BroadcastChannel | null = null;
-    if (typeof BroadcastChannel !== 'undefined') {
-      try {
-        channel = new BroadcastChannel('flowcyto-font-preset');
-        channel.onmessage = (e) => {
-          if (typeof e.data === 'string') setPresetState(resolveFontPreset(e.data));
-        };
-      } catch {
-        channel = null;
-      }
-    }
-    return () => {
-      window.removeEventListener('storage', onStorage);
-      channel?.close();
-    };
-  }, []);
-
-  const setPreset = (next: FontPreset) => {
-    const resolved = resolveFontPreset(next);
-    setPresetState(resolved);
-    try {
-      localStorage.setItem(FONT_STORAGE_KEY, resolved);
-    } catch {
-      // ignore storage quota errors
-    }
-    try {
-      const ch = new BroadcastChannel('flowcyto-font-preset');
-      ch.postMessage(resolved);
-      ch.close();
-    } catch {
-      // ignore BroadcastChannel unavailability
-    }
-  };
-
-  return [preset, setPreset];
-}
 
 const CompensationEditor = lazy(() =>
   import('./components/CompensationEditor').then((m) => ({ default: m.CompensationEditor })),
@@ -110,9 +38,70 @@ const LayoutComposer = lazy(() =>
   import('./components/LayoutComposer').then((m) => ({ default: m.LayoutComposer })),
 );
 
+function BrandGlyph() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden>
+      <circle cx="12" cy="12" r="9" stroke="currentColor" strokeWidth="1.6" strokeOpacity="0.28" />
+      <path d="M5 14c3.2 0 4.8-5 8-5 2.3 0 3.7 1.6 3.7 3.6 0 2.6-2.4 4.8-5.2 5.4" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+      <circle cx="13.5" cy="11.5" r="2.1" fill="var(--gate)" />
+    </svg>
+  );
+}
+
+function NotionEmbedView() {
+  const s = useStudio();
+  const parentId = s.gate?.parentId ?? 'root';
+  const parentCount = s.count(parentId);
+  const activeCount = s.count(s.gateId);
+  const openHref = (() => {
+    const u = new URL(window.location.href);
+    u.searchParams.delete('embed');
+    return u.toString();
+  })();
+  return (
+    <div className="notionEmbed" data-testid="notion-embed-view">
+      <div className="notionEmbedBar row spread">
+        <div className="row" style={{ gap: 8 }}>
+          <BrandGlyph />
+          <strong>{s.sample.name}</strong>
+          <code className="muted" data-testid="gate-count">
+            {num(activeCount)} ({pct(activeCount, parentCount)})
+          </code>
+        </div>
+        <div className="row" style={{ gap: 6 }}>
+          <select aria-label="Population" value={s.gateId} onChange={(e) => s.select(e.target.value)}>
+            <option value="root">All Events</option>
+            {s.gates.map((g) => (
+              <option key={g.id} value={g.id}>
+                {g.name}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            className="flat iconOnly"
+            data-testid="theme-toggle"
+            aria-label={s.light ? 'Dark Mode' : 'Light Mode'}
+            onClick={() => s.setLight(!s.light)}
+          >
+            <Icon name={s.light ? 'moon' : 'sun'} size={14} />
+          </button>
+          <a className="notionOpenLink" href={openHref} target="_blank" rel="noreferrer">
+            Open in FlowCyto
+          </a>
+        </div>
+      </div>
+      <div className="notionEmbedBody">
+        <CytoPlot v={s.view} gate={s.gate} lut={s.lut} />
+      </div>
+    </div>
+  );
+}
+
 function Studio() {
   const s = useWorkspace();
-  const [fontPreset, setFontPreset] = useFontPreset();
+  const [draggingFiles, setDraggingFiles] = useState(false);
+  const dragDepth = useRef(0);
   if (s.syncError)
     return (
       <div className="loading" role="alert">
@@ -126,68 +115,100 @@ function Studio() {
     stats: StatsAndAssaysView,
     highdim: HighDimExplorer,
   }[s.tab];
+  const appClass = [
+    'app',
+    popout ? 'popout' : '',
+    notionEmbed ? 'embed' : '',
+    !popout && !notionEmbed && s.sidebarCollapsed ? 'sidebar-collapsed' : '',
+    !popout && !notionEmbed && s.zen ? 'zen' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
   return (
     <Context.Provider value={s}>
       <div
-        className={popout ? 'app popout' : 'app'}
+        className={appClass}
         data-theme={s.light ? 'light' : 'dark'}
-        onDragOver={(e) => e.preventDefault()}
+        onDragEnter={(e) => {
+          if (e.dataTransfer?.types?.includes('Files')) {
+            e.preventDefault();
+            dragDepth.current++;
+            setDraggingFiles(true);
+          }
+        }}
+        onDragOver={(e) => {
+          if (e.dataTransfer?.types?.includes('Files')) e.preventDefault();
+        }}
+        onDragLeave={() => {
+          dragDepth.current = Math.max(0, dragDepth.current - 1);
+          if (dragDepth.current === 0) setDraggingFiles(false);
+        }}
         onDrop={(e) => {
           e.preventDefault();
+          dragDepth.current = 0;
+          setDraggingFiles(false);
           if (e.dataTransfer.files.length) s.upload(e.dataTransfer.files);
         }}
       >
         {popout ? (
           <CanvasWorkspace key={s.study.fixture + s.index} />
+        ) : notionEmbed ? (
+          <NotionEmbedView />
         ) : (
           <>
-            <header className="row">
-              <div className="brand row">
-                <img width="31" src="./flowcyto-icon.svg" alt="" />
-                FlowCyto
-              </div>
-              <nav className="row">
-                {(Object.keys(tabs) as Tab[]).map((k) => (
+            {!s.zen && (
+              <header className="row">
+                <div className="brand row">
                   <button
-                    key={k}
-                    data-testid={'tab-' + k}
-                    className={s.tab === k ? 'current' : ''}
-                    onClick={() => s.setTab(k)}
+                    type="button"
+                    className="flat railToggle"
+                    title={s.sidebarCollapsed ? 'Show sidebar (⌘\\)' : 'Hide sidebar (⌘\\)'}
+                    aria-label="Toggle sidebar"
+                    onClick={() => s.setSidebarCollapsed(!s.sidebarCollapsed)}
                   >
-                    <Icon name={k} />
-                    {tabs[k]}
+                    <Icon name="sidebar" size={15} />
                   </button>
-                ))}
-              </nav>
-              <div className="row ml-auto">
-                <select
-                  aria-label="Font preset"
-                  data-testid="font-preset-select"
-                  value={fontPreset}
-                  onChange={(e) => setFontPreset(e.target.value as FontPreset)}
-                  title="Typography preset"
-                >
-                  {FONT_PRESETS.map((f) => (
-                    <option key={f.id} value={f.id}>
-                      {f.label}
-                    </option>
+                  <BrandGlyph />
+                  <span>FlowCyto</span>
+                </div>
+                <nav className="row">
+                  {(Object.keys(tabs) as Tab[]).map((k) => (
+                    <button
+                      key={k}
+                      data-testid={'tab-' + k}
+                      className={s.tab === k ? 'current' : ''}
+                      onClick={() => s.setTab(k)}
+                    >
+                      <Icon name={k} size={15} />
+                      {tabs[k]}
+                    </button>
                   ))}
-                </select>
-                <button aria-label="Command palette" onClick={() => s.setDialog('palette')}>
-                  <Icon name="search" />
-                  <code>⌘ K</code>
-                </button>
-                <button
-                  data-testid="theme-toggle"
-                  title={s.light ? 'Dark Mode' : 'Light Mode'}
-                  onClick={() => s.setLight(!s.light)}
-                >
-                  <Icon name={s.light ? 'moon' : 'sun'} />
-                  {s.light ? 'Dark Mode' : 'Light Mode'}
-                </button>
-              </div>
-            </header>
-            <WorkspaceTree />
+                </nav>
+                <div className="row ml-auto headerActions">
+                  <button
+                    type="button"
+                    className="cmdTrigger"
+                    aria-label="Command palette"
+                    onClick={() => s.setDialog('palette')}
+                  >
+                    <Icon name="search" size={14} />
+                    <span>Commands</span>
+                    <code>⌘K</code>
+                  </button>
+                  <button
+                    type="button"
+                    className="flat iconOnly"
+                    data-testid="theme-toggle"
+                    aria-label={s.light ? 'Dark Mode' : 'Light Mode'}
+                    title={s.light ? 'Switch to Dark Mode' : 'Switch to Light Mode'}
+                    onClick={() => s.setLight(!s.light)}
+                  >
+                    <Icon name={s.light ? 'moon' : 'sun'} size={15} />
+                  </button>
+                </div>
+              </header>
+            )}
+            {!s.sidebarCollapsed && !s.zen && <WorkspaceTree />}
             <main>
               <Suspense fallback={<p className="page">Loading view…</p>}>
                 <Page
@@ -200,10 +221,19 @@ function Studio() {
                 />
               </Suspense>
             </main>
-            <AiConsoleDrawer />
+            {!s.zen && <AiConsoleDrawer />}
           </>
         )}
         <Overlays />
+        {draggingFiles && (
+          <div className="dropVeil" aria-hidden>
+            <div className="card dropCard">
+              <Icon name="import" size={26} />
+              <strong>Drop files to open</strong>
+              <span className="muted">.fcs · .lmd · .acs · .wsp · .xml · .flowcyto</span>
+            </div>
+          </div>
+        )}
         {s.notice && (
           <button className="toast" role="status" onClick={() => s.notify('')}>
             {s.notice}

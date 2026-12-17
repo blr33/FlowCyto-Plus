@@ -36,6 +36,12 @@ export function CompensationEditor() {
       s.setStudy(next);
       s.notify('Recomputed from raw events');
     });
+  const [pair, setPair] = useState<string[]>(() => comp?.channels.slice(0, 2) ?? []);
+  useEffect(() => {
+    if (comp?.channels?.length && (!pair.length || !pair.every((ch) => comp.channels.includes(ch)))) {
+      setPair(comp.channels.slice(0, 2));
+    }
+  }, [comp?.channels.join('|')]);
   const rows = model?.detectors ?? comp?.channels ?? rawSpillover?.channels,
     cols = model?.endmembers ?? comp?.channels ?? rawSpillover?.channels;
   const values = model?.signatures ?? (spread ? ssm.value : (comp?.spillover ?? rawSpillover?.matrix));
@@ -142,7 +148,7 @@ export function CompensationEditor() {
             </p>
           )}
           {!model && comp && comp.channels.length > 1 && (
-            <Preview key={comp.channels.join('|')} comp={comp} />
+            <Preview key={comp.channels.join('|')} comp={comp} pair={pair} set={setPair} />
           )}
           <div className={'matrixLayout ' + (model ? 'spectral' : '')}>
             <section className="card blockPanel">
@@ -169,6 +175,11 @@ export function CompensationEditor() {
                           {row.map((val, j) => (
                             <td
                               key={j}
+                              onClick={() => {
+                                if (!model && comp && rows[i] !== cols[j] && comp.channels.includes(rows[i]) && comp.channels.includes(cols[j])) {
+                                  setPair([rows[i], cols[j]]);
+                                }
+                              }}
                               style={{
                                 background:
                                   'color-mix(in srgb, var(--ink) ' +
@@ -246,11 +257,19 @@ export function CompensationEditor() {
   );
 }
 const colors = ['#8b68ad', '#37836d', '#b57025', '#c5516a', '#5475ad'];
-function Preview({ comp }: { comp: CompensationMatrix }) {
+function Preview({
+  comp,
+  pair,
+  set,
+}: {
+  comp: CompensationMatrix;
+  pair: string[];
+  set: (pair: string[]) => void;
+}) {
   const s = useStudio(),
     ds = s.sample.raw;
-  const [pair, set] = useState(comp.channels.slice(0, 2));
-  const [x, y] = pair;
+  const activePair = pair.length === 2 ? pair : comp.channels.slice(0, 2);
+  const [x, y] = activePair;
   const transform = (n: string) =>
     defaultTransformForChannel(ds.channels[resolveChannelIndex(ds, n)] ?? ds.channels[0], ds.modality);
   const view = { x, y, tx: transform(x), ty: transform(y), type: 'density' as const };
@@ -278,9 +297,9 @@ function Preview({ comp }: { comp: CompensationMatrix }) {
             {axis}
             <select
               aria-label={'Preview ' + axis}
-              value={pair[i]}
+              value={activePair[i]}
               onChange={(e) =>
-                set(pair.map((v, j) => (j === i ? e.target.value : v === e.target.value ? pair[i] : v)))
+                set(activePair.map((v, j) => (j === i ? e.target.value : v === e.target.value ? activePair[i] : v)))
               }
             >
               {comp.channels.map((c) => (

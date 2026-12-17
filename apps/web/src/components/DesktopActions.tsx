@@ -77,7 +77,17 @@ export function DesktopActions() {
       </div>
       <div className="row">
         <select aria-label="Agent target" value={target} onChange={(e) => select(e.target.value)}>
-          {['codex', 'claude-code', 'claude-desktop', 'antigravity', 'chatgpt'].map((t) => (
+          {[
+            'codex',
+            'claude-code',
+            'claude-desktop',
+            'antigravity',
+            'chatgpt',
+            'cursor',
+            'windsurf',
+            'gemini-cli',
+            'vscode',
+          ].map((t) => (
             <option key={t}>{t}</option>
           ))}
         </select>

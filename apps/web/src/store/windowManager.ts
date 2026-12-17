@@ -1,6 +1,6 @@
 import type { ColormapName, GateNode } from '@flowcyto/cyto-core';
 import { run } from './compute';
-import type { Study, View } from './model';
+import type { Fixture, Study, View } from './model';
 
 interface Tauri {
   core: { invoke(command: string, args: Record<string, unknown>): Promise<unknown> };
@@ -44,6 +44,7 @@ const senderId = uniqueId();
 export const query = new URLSearchParams(globalThis.location?.search);
 export const popout =
   query.get('view') === 'popout' ? (query.get('mode') === 'strategy' ? 'strategy' : 'plot') : null;
+export const notionEmbed = query.get('embed') === 'notion';
 const channel =
   typeof window !== 'undefined' && typeof BroadcastChannel === 'function'
     ? new BroadcastChannel('flowcyto-sync-v1')
@@ -296,10 +297,15 @@ export async function start() {
       /* Ignore stale localStorage fetch failure. */
     }
   } else {
+    const reqFix = query.get('fixture');
+    const initialFixture =
+      notionEmbed && reqFix && ['pbmc', 'spectral', 'cytof', 'cycle', 'beads'].includes(reqFix)
+        ? (reqFix as Fixture)
+        : 'pbmc';
     update({
       dirty: false,
-      study: await run('fixture', 'pbmc'),
-      theme: 'light',
+      study: await run('fixture', initialFixture),
+      theme: notionEmbed && query.get('theme') === 'dark' ? 'dark' : 'light',
       exclude: false,
       lut: 'turbo',
       fmo: false,
@@ -321,12 +327,18 @@ export async function start() {
 }
 
 const opened = new Map<string, Window>();
-export async function openWindow(mode: 'plot' | 'strategy', sample: number, gate?: string, view?: View) {
+export async function openWindow(
+  mode: 'plot' | 'strategy',
+  sample: number,
+  gate?: string,
+  view?: View,
+  drill = false,
+) {
   for (const [k, win] of opened) {
     if (win.closed) opened.delete(k);
   }
   save(latest);
-  const identity = JSON.stringify([session, mode, sample, gate, view]);
+  const identity = JSON.stringify([session, mode, sample, gate, view, drill]);
   let hash = 0;
   for (const ch of identity) hash = (Math.imul(31, hash) + ch.charCodeAt(0)) >>> 0;
   const label = 'plot-' + hash.toString(36);
@@ -343,6 +355,7 @@ export async function openWindow(mode: 'plot' | 'strategy', sample: number, gate
     opener: senderId,
   });
   if (gate) params.set('gate', gate);
+  if (drill) params.set('drill', '1');
   if (view) {
     params.set('x', view.x);
     params.set('y', view.y);

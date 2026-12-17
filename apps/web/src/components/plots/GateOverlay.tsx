@@ -7,11 +7,21 @@ import {
 } from '@flowcyto/cyto-core';
 import type { View } from '../../store/model';
 import { getState } from '../../store/windowManager';
-import type { Studio } from '../../store/workspaceStore';
+import { viewFor, type Studio } from '../../store/workspaceStore';
+import { num, pct } from '../UI';
 
 type Pt = [number, number];
 type Shape = Exclude<GateNode, { type: 'boolean' }>;
 const point = ([x, y]: Pt) => [x * 1000, (1 - y) * 1000].join(',');
+const clampRange = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+
+function fmtCoord(v: number): string {
+  if (!Number.isFinite(v)) return '—';
+  const a = Math.abs(v);
+  if (a >= 1e5 || (a > 0 && a < 0.01)) return v.toExponential(1);
+  return Math.round(v).toLocaleString('en-US');
+}
+
 function handles(g: Shape): Pt[] {
   switch (g.type) {
     case 'polygon':
@@ -58,7 +68,6 @@ export function move(g: Shape, i: number, [x, y]: Pt): Shape {
     }
   }
 }
-const clampRange = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
 export function translateGate(g: Shape, fromSaved: Pt, toSaved: Pt): Shape {
   let dx = toSaved[0] - fromSaved[0];
   let dy = toSaved[1] - fromSaved[1];
@@ -197,28 +206,29 @@ function projection(g: Shape | undefined, saved: View, current: View) {
       g?.type === 'range' ? 0.5 : project(y, saved.ty, current.ty, reverse),
     ];
   }
-  function outline(g: Shape) {
-    if (!changed) return geometry(g);
-    if (g.type === 'quadrant') {
-      const [cx, cy] = map([g.cx, g.cy]);
-      return geometry({ ...g, cx, cy });
+  function outline(target: Shape) {
+    if (!changed) return geometry(target);
+    if (target.type === 'quadrant') {
+      const [cx, cy] = map([target.cx, target.cy]);
+      return geometry({ ...target, cx, cy });
     }
-    if (g.type === 'range') return geometry({ ...g, min: map([g.min, 0])[0], max: map([g.max, 0])[0] });
+    if (target.type === 'range')
+      return geometry({ ...target, min: map([target.min, 0])[0], max: map([target.max, 0])[0] });
     const path: Pt[] = [];
-    if (g.type === 'ellipse') {
-      const u = Math.cos(g.angleRad),
-        v = Math.sin(g.angleRad);
+    if (target.type === 'ellipse') {
+      const u = Math.cos(target.angleRad),
+        v = Math.sin(target.angleRad);
       for (let j = 0; j < 144; j++) {
         const a = (j * Math.PI) / 72,
-          x = g.rx * Math.cos(a),
-          y = g.ry * Math.sin(a);
-        path.push(map([g.cx + u * x - v * y, g.cy + v * x + u * y]));
+          x = target.rx * Math.cos(a),
+          y = target.ry * Math.sin(a);
+        path.push(map([target.cx + u * x - v * y, target.cy + v * x + u * y]));
       }
     } else {
-      const vertices = handles(g);
+      const vertices = handles(target);
       vertices.forEach(([x, y], i) => {
         const [u, v] = vertices[(i + 1) % vertices.length];
-        const steps = g.type === 'rectangle' ? 1 : 32;
+        const steps = target.type === 'rectangle' ? 1 : 32;
         for (let j = 0; j < steps; j++)
           path.push(map([x + ((u - x) * j) / steps, y + ((v - y) * j) / steps]));
       });
@@ -226,6 +236,48 @@ function projection(g: Shape | undefined, saved: View, current: View) {
     return <polygon points={path.map(point).join(' ')} />;
   }
   return { map, outline, changed };
+}
+function anchorFor(g: Shape, mapFn: (p: Pt, reverse?: boolean) => Pt): Pt | null {
+  switch (g.type) {
+    case 'quadrant':
+      return null;
+    case 'rectangle': {
+      const [x0, y0] = mapFn([g.xMin, g.yMin]);
+      const [x1, y1] = mapFn([g.xMax, g.yMax]);
+      return [clampRange(Math.min(x0, x1), 0.03, 0.85), clampRange(Math.max(y0, y1), 0.06, 0.96)];
+    }
+    case 'ellipse': {
+      const [cx, cy] = mapFn([g.cx, g.cy]);
+      const [, topY] = mapFn([g.cx, g.cy + g.ry]);
+      return [clampRange(cx, 0.06, 0.88), clampRange(Math.max(cy, topY), 0.06, 0.96)];
+    }
+    case 'polygon': {
+      const pts = g.vertices.map((v) => mapFn(v));
+      if (!pts.length) return null;
+      let best = pts[0];
+      for (const pt of pts) if (pt[1] > best[1]) best = pt;
+      return [clampRange(best[0], 0.06, 0.88), clampRange(best[1], 0.06, 0.96)];
+    }
+    case 'range': {
+      const [x0] = mapFn([g.min, 0.5]);
+      const [x1] = mapFn([g.max, 0.5]);
+      return [clampRange((x0 + x1) / 2, 0.08, 0.9), 0.94];
+    }
+  }
+}
+function handleCursor(g: Shape, i: number): string {
+  switch (g.type) {
+    case 'rectangle':
+      return i === 0 || i === 2 ? 'nesw-resize' : 'nwse-resize';
+    case 'range':
+      return 'ew-resize';
+    case 'ellipse':
+      return i === 3 ? 'crosshair' : i === 2 ? 'move' : 'ew-resize';
+    case 'quadrant':
+      return 'move';
+    case 'polygon':
+      return 'grab';
+  }
 }
 export function nudge(g: Shape, saved: View, current: View, key: string, step: number) {
   const { map } = projection(g, saved, current);
@@ -249,12 +301,14 @@ export function isGateDragging(): boolean {
 }
 export function GateOverlay({
   gate,
+  siblings = [],
   parentId,
   studio: s,
   saved,
   current,
 }: {
   gate?: Shape;
+  siblings?: Shape[];
   parentId?: string | null;
   studio?: Studio;
   saved: View;
@@ -265,7 +319,11 @@ export function GateOverlay({
   const [points, setPoints] = useState<Pt[]>([]),
     [preview, setPreview] = useState<Shape>(),
     [hoverBody, setHoverBody] = useState(false),
-    [draggingBody, setDraggingBody] = useState(false);
+    [hoverSiblingId, setHoverSiblingId] = useState<string | null>(null),
+    [draggingBody, setDraggingBody] = useState(false),
+    [hoverPt, setHoverPt] = useState<Pt | null>(null);
+  const pointsRef = useRef(points);
+  pointsRef.current = points;
   const drag = useRef<{
     from: Pt;
     fromSaved: Pt;
@@ -275,6 +333,7 @@ export function GateOverlay({
     originStudy: Studio['study'];
     originIndex: number;
     gate?: Shape;
+    liveGate?: Shape;
     pointerId: number;
     el: HTMLDivElement;
   }>(null);
@@ -286,7 +345,6 @@ export function GateOverlay({
     const d = drag.current;
     if (!d) return;
     drag.current = null;
-    lastDragGatesRef.current = null;
     activeGateDrags = Math.max(0, activeGateDrags - 1);
     setDraggingBody(false);
     setPreview(undefined);
@@ -296,18 +354,24 @@ export function GateOverlay({
       /* Element may already be detached. */
     }
     if (revert && d.gate && studioRef.current) {
-      studioRef.current.edit(d.gate, false, d.before);
+      lastDragGatesRef.current = studioRef.current.edit(d.gate, false, d.before);
+    } else {
+      lastDragGatesRef.current = null;
     }
   }
 
   useEffect(() => {
-    // External gate tree change (e.g. Undo/Redo or remote sync) cancels any in-flight drag without reverting.
-    if (drag.current && s?.gates !== lastDragGatesRef.current) cancelDrag(false);
+    // External gate tree change (e.g. Undo/Redo, remote sync, tie-break conflict)
+    // cancels any in-flight drag WITHOUT reverting, so deleted gates are never resurrected.
+    if (drag.current && s?.gates !== lastDragGatesRef.current) {
+      cancelDrag(false);
+    }
   }, [s?.gates]);
 
   useEffect(() => {
     setPoints([]);
     setHoverBody(false);
+    setHoverSiblingId(null);
     cancelDrag(true);
   }, [tool, s?.gateId]);
 
@@ -316,6 +380,12 @@ export function GateOverlay({
       if (e.key === 'Escape' && drag.current) {
         e.preventDefault();
         cancelDrag(true);
+        return;
+      }
+      if (e.key === 'Backspace' && studioRef.current?.tool === 'polygon' && pointsRef.current.length > 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        setPoints((prev) => prev.slice(0, -1));
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
@@ -323,23 +393,24 @@ export function GateOverlay({
       window.removeEventListener('keydown', onKeyDown, true);
       const d = drag.current;
       if (!d) return;
-      const cur = getState();
-      const canRevert =
-        !!d.gate &&
-        lastDragGatesRef.current !== null &&
-        cur?.study.fixture === d.originStudy.fixture &&
-        cur.study.comp === d.originStudy.comp &&
-        cur.study.model === d.originStudy.model &&
-        cur.study.workspace === d.originStudy.workspace &&
-        cur.study.samples.length === d.originStudy.samples.length &&
-        cur.study.samples.every((sample, i) =>
-          i === d.originIndex
-            ? sample.data === d.originStudy.samples[i]?.data && sample.gates === lastDragGatesRef.current
-            : sample.data === d.originStudy.samples[i]?.data && sample.gates === d.originStudy.samples[i]?.gates,
+      const liveState = getState();
+      const liveSample = liveState?.study?.samples?.[d.originIndex];
+      const sameContext =
+        liveState?.study?.fixture === d.originStudy.fixture &&
+        liveState?.study?.comp === d.originStudy.comp &&
+        liveState?.study?.model === d.originStudy.model &&
+        liveState?.study?.workspace === d.originStudy.workspace &&
+        liveState?.study?.samples.length === d.originStudy.samples.length &&
+        liveState?.study?.samples.every((sample, i) => sample.data === d.originStudy.samples[i]?.data) &&
+        liveState?.study?.samples.every(
+          (sample, i) => i === d.originIndex || sample.gates === d.originStudy.samples[i]?.gates,
         );
-      cancelDrag(canRevert);
+      const stillOwnsActiveDrag =
+        sameContext && lastDragGatesRef.current !== null && liveSample?.gates === lastDragGatesRef.current;
+      cancelDrag(stillOwnsActiveDrag);
     };
   }, []);
+
   function position(e: MouseEvent): Pt {
     const r = e.currentTarget.getBoundingClientRect(),
       clip = (v: number) => Math.max(0, Math.min(1, v));
@@ -394,6 +465,14 @@ export function GateOverlay({
         };
     }
   }
+  function findHitSibling(p: Pt): Shape | undefined {
+    if (!s || !siblings.length) return undefined;
+    for (const sib of siblings) {
+      const sibProj = projection(sib, viewFor(s.data, sib), current);
+      if (hitGateBody(sib, p, sibProj.map)) return sib;
+    }
+    return undefined;
+  }
   function down(e: PointerEvent<HTMLDivElement>) {
     if (!s) return;
     const handle = Number((e.target as HTMLElement).dataset.index ?? -1);
@@ -405,6 +484,12 @@ export function GateOverlay({
     if (e.button !== 0) return;
     const from = position(e);
     if (tool === 'polygon') {
+      if (points.length >= 3 && Math.hypot(points[0][0] - from[0], points[0][1] - from[1]) <= 0.025) {
+        s.add(shape(points[0], points[1]));
+        setPoints([]);
+        setHoverPt(null);
+        return;
+      }
       if (!points.length || Math.hypot(points.at(-1)![0] - from[0], points.at(-1)![1] - from[1]) > 0.005)
         setPoints([...points, from]);
       return;
@@ -422,10 +507,14 @@ export function GateOverlay({
     }
     const index = handle;
     const moveBody = tool === 'select' && index < 0 && !!gate && hitGateBody(gate, from, map);
-    if (tool === 'select' && index < 0 && !moveBody) return;
+    if (tool === 'select' && index < 0 && !moveBody) {
+      const sib = findHitSibling(from);
+      if (sib) s.select(sib.id, s.gates, current);
+      return;
+    }
     if (moveBody) setDraggingBody(true);
-    if (!drag.current) activeGateDrags++;
     lastDragGatesRef.current = null;
+    if (!drag.current) activeGateDrags++;
     drag.current = {
       from,
       fromSaved: map(from, true),
@@ -444,12 +533,16 @@ export function GateOverlay({
     const d = drag.current;
     if (!s) return;
     const p = position(e);
+    setHoverPt(p);
     if (!d) {
-      if (tool === 'select' && gate) {
+      if (tool === 'select') {
         const onHandle = Number((e.target as HTMLElement).dataset.index ?? -1) >= 0;
-        setHoverBody(!onHandle && hitGateBody(gate, p, map));
-      } else if (hoverBody) {
-        setHoverBody(false);
+        const onActive = !onHandle && !!gate && hitGateBody(gate, p, map);
+        setHoverBody(onActive);
+        setHoverSiblingId(!onHandle && !onActive ? (findHitSibling(p)?.id ?? null) : null);
+      } else {
+        if (hoverBody) setHoverBody(false);
+        if (hoverSiblingId) setHoverSiblingId(null);
       }
       return;
     }
@@ -458,9 +551,13 @@ export function GateOverlay({
       return;
     }
     if (d.moveBody && d.gate) {
-      lastDragGatesRef.current = s.edit(translateGate(d.gate, d.fromSaved, map(p, true)), end, d.before);
+      const nextShape = translateGate(d.gate, d.fromSaved, map(p, true));
+      d.liveGate = nextShape;
+      lastDragGatesRef.current = s.edit(nextShape, end, d.before);
     } else if (d.index >= 0 && d.gate) {
-      lastDragGatesRef.current = s.edit(move(d.gate, d.index, map(p, true)), end, d.before);
+      const nextShape = move(d.gate, d.index, map(p, true));
+      d.liveGate = nextShape;
+      lastDragGatesRef.current = s.edit(nextShape, end, d.before);
     } else {
       const g = shape(d.from, p);
       if (!end) setPreview(g);
@@ -472,13 +569,50 @@ export function GateOverlay({
     }
     if (end) cancelDrag(false);
   }
+
+  const snapPolyClose =
+    tool === 'polygon' &&
+    points.length >= 3 &&
+    hoverPt !== null &&
+    Math.hypot(points[0][0] - hoverPt[0], points[0][1] - hoverPt[1]) <= 0.025;
+
+  const pillItems = s
+    ? [
+        ...(gate
+          ? [{ g: gate, active: true, anchor: anchorFor(gate, map) }]
+          : []),
+        ...siblings.map((sib) => ({
+          g: sib,
+          active: false,
+          anchor: anchorFor(sib, projection(sib, viewFor(s.data, sib), current).map),
+        })),
+      ]
+        .filter((item): item is { g: Shape; active: boolean; anchor: Pt } => item.anchor !== null)
+        .sort((a, b) => s.gates.findIndex((x) => x.id === a.g.id) - s.gates.findIndex((x) => x.id === b.g.id))
+    : [];
+
+  const isDragActive = !!drag.current?.gate && !!hoverPt;
+  const dragGate = drag.current?.liveGate ?? gate;
+
   return (
     <div
-      className={hoverBody || draggingBody ? 'gateOverlay hover-body' : 'gateOverlay'}
+      className={
+        'gateOverlay' +
+        (hoverBody || draggingBody ? ' hover-body' : '') +
+        (s?.peeking ? ' peeking' : '')
+      }
       style={{
         ...(gate?.color && { '--gate': gate.color }),
-        clipPath: changed ? 'inset(-6px)' : undefined,
-        cursor: tool !== 'select' ? 'crosshair' : draggingBody ? 'grabbing' : hoverBody ? 'grab' : 'default',
+        cursor:
+          tool !== 'select'
+            ? 'crosshair'
+            : draggingBody
+              ? 'grabbing'
+              : hoverBody
+                ? 'grab'
+                : hoverSiblingId
+                  ? 'pointer'
+                  : 'default',
       }}
       onContextMenu={(e) => {
         if (gate?.type === 'polygon') e.preventDefault();
@@ -487,15 +621,19 @@ export function GateOverlay({
       onPointerMove={(e) => update(e)}
       onPointerUp={(e) => update(e, true)}
       onPointerLeave={() => {
-        if (!drag.current) setHoverBody(false);
+        setHoverPt(null);
+        if (!drag.current) {
+          setHoverBody(false);
+          setHoverSiblingId(null);
+        }
       }}
       onPointerCancel={() => {
         cancelDrag(true);
       }}
       onDoubleClick={(e) => {
-        if (s && tool === 'select' && gate) {
+        if (s && tool === 'select') {
           const p = position(e);
-          if (gate.type === 'quadrant') {
+          if (gate?.type === 'quadrant') {
             const [x, y] = map(p, true);
             const region = y >= gate.cy ? (x < gate.cx ? 'Q1' : 'Q2') : x < gate.cx ? 'Q4' : 'Q3';
             const target = s.gates.find(
@@ -506,17 +644,95 @@ export function GateOverlay({
                 g.yChannel === gate.yChannel &&
                 g.region === region,
             );
-            if (target) s.openPlot(target.id, current);
-          } else if (hitGateBody(gate, p, map)) s.openPlot(gate.id, current);
+            if (target) s.drillGate(target.id);
+            return;
+          }
+          if (gate && hitGateBody(gate, p, map)) {
+            s.drillGate(gate.id);
+            return;
+          }
+          const sib = findHitSibling(p);
+          if (sib) s.drillGate(sib.id);
         }
-        if (tool === 'polygon' && points.length >= 3) s?.add(shape(points[0], points[1]));
+        if (tool === 'polygon' && points.length >= 3) {
+          s?.add(shape(points[0], points[1]));
+          setPoints([]);
+          setHoverPt(null);
+        }
       }}
     >
-      <svg viewBox="0 0 1000 1000" preserveAspectRatio="none" className="absolute inset-0 w-full h-full">
+      <svg
+        viewBox="0 0 1000 1000"
+        preserveAspectRatio="none"
+        className="absolute inset-0 w-full h-full"
+        style={changed || siblings.length ? { clipPath: 'inset(-2px)' } : undefined}
+      >
+        {hoverPt && s && !drag.current && (
+          <g className="crosshair">
+            <line x1={hoverPt[0] * 1000} x2={hoverPt[0] * 1000} y1={0} y2={1000} />
+            <line x1={0} x2={1000} y1={(1 - hoverPt[1]) * 1000} y2={(1 - hoverPt[1]) * 1000} />
+          </g>
+        )}
+        {siblings.map((sib) => {
+          const sibProj = projection(sib, s ? viewFor(s.data, sib) : saved, current);
+          return (
+            <g
+              key={sib.id}
+              data-sibling-id={sib.id}
+              className={'siblingGate' + (hoverSiblingId === sib.id ? ' hovered' : '')}
+              style={sib.color ? ({ '--sib': sib.color } as React.CSSProperties) : undefined}
+            >
+              {sibProj.outline(sib)}
+            </g>
+          );
+        })}
         {gate && outline(gate)}
         {preview && geometry(preview)}
         {points.length > 0 && <polyline points={points.map(point).join(' ')} />}
+        {tool === 'polygon' && points.length > 0 && hoverPt && (
+          <line
+            className="rubberBand"
+            x1={points.at(-1)![0] * 1000}
+            y1={(1 - points.at(-1)![1]) * 1000}
+            x2={hoverPt[0] * 1000}
+            y2={(1 - hoverPt[1]) * 1000}
+          />
+        )}
       </svg>
+      {s &&
+        !isDragActive &&
+        pillItems.map(({ g, active, anchor }) => {
+          const inside = anchor[1] > 0.86;
+          const alignRight = anchor[0] > 0.72;
+          return (
+            <button
+              type="button"
+              key={g.id}
+              data-testid={'pill-' + g.id}
+              className={
+                'gatePill' + (active ? ' active' : '') + (inside ? ' inside' : '') + (alignRight ? ' align-right' : '')
+              }
+              style={{
+                left: anchor[0] * 100 + '%',
+                ...(inside ? { top: (1 - anchor[1]) * 100 + '%' } : { bottom: anchor[1] * 100 + '%' }),
+                pointerEvents: tool === 'select' && !draggingBody ? 'auto' : 'none',
+              }}
+              title={active ? 'Double-click to open subset' : 'Click to select · Double-click to open subset'}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (!active) s.select(g.id, s.gates, current);
+              }}
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                s.drillGate(g.id);
+              }}
+            >
+              <span>{g.name}</span>
+              <code>{pct(s.count(g.id), s.count(parentId))}</code>
+            </button>
+          );
+        })}
       {s &&
         gate &&
         tool === 'select' &&
@@ -535,12 +751,39 @@ export function GateOverlay({
               data-testid="gate-handle"
               key={i}
               data-index={i}
-              style={{ left: x * 100 + '%', bottom: y * 100 + '%' }}
+              style={{ left: x * 100 + '%', bottom: y * 100 + '%', cursor: handleCursor(gate, i) }}
             />
           ))}
       {points.map(([x, y], i) => (
-        <span className="handle" key={i} style={{ left: x * 100 + '%', bottom: y * 100 + '%' }} />
+        <span
+          className={'handle' + (i === 0 && snapPolyClose ? ' snapClose' : '')}
+          key={i}
+          style={{ left: x * 100 + '%', bottom: y * 100 + '%' }}
+        />
       ))}
+      {isDragActive && dragGate && s && (
+        <div
+          className="dragHud"
+          style={{
+            left: clampRange(hoverPt[0], 0.08, 0.72) * 100 + '%',
+            bottom: clampRange(hoverPt[1] + 0.06, 0.1, 0.9) * 100 + '%',
+          }}
+        >
+          <strong>{dragGate.name}</strong>
+          <code>
+            {pct(s.count(dragGate.id), s.count(parentId))} · {num(s.count(dragGate.id))}
+            {dragGate.type === 'ellipse' && drag.current?.index === 3
+              ? ' · ' + Math.round((-180 * dragGate.angleRad) / Math.PI) + '°'
+              : ''}
+          </code>
+        </div>
+      )}
+      {!drag.current && hoverPt && s && (
+        <code className="cursorCoords">
+          {fmtCoord(inverseTransformValue(hoverPt[0], current.tx))} ×{' '}
+          {fmtCoord(inverseTransformValue(hoverPt[1], current.ty))}
+        </code>
+      )}
     </div>
   );
 }

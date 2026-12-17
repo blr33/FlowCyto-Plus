@@ -102,6 +102,10 @@ export function LayoutComposer() {
             <Icon name="export" />
             Export PDF
           </button>
+          <button onClick={() => s.setDialog('notion')}>
+            <Icon name="export" />
+            Share to Notion
+          </button>
         </div>
       </div>
       <div className="row spread wrap">

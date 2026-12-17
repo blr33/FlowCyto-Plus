@@ -2,8 +2,10 @@ import { useState } from 'react';
 import { BUILTIN_GATING_TEMPLATES } from '@flowcyto/cyto-data';
 import type { MigrationSourceType } from '@flowcyto/cyto-core';
 import { DesktopActions } from './DesktopActions';
+import { NotionModal } from './NotionModal';
+import { AgentHubModal } from './AgentHubModal';
 import { popout } from '../store/windowManager';
-import { tabs, useStudio, type Tab } from '../store/workspaceStore';
+import { FONT_PRESETS, tabs, useStudio, type Tab } from '../store/workspaceStore';
 import { mergeGates } from '../store/gates';
 import { run } from '../store/compute';
 import { Icon, Modal, num } from './UI';
@@ -18,37 +20,80 @@ export function Overlays() {
     set('');
     pick(0);
   };
-  const actions: [string, () => void][] = [
-    ...Object.entries(tabs).map(([k, v]): [string, () => void] => ['Go to ' + v, () => s.setTab(k as Tab)]),
-    ['Auto-Gate', s.propose],
-    ['Import / Migrate', () => s.setDialog('migration')],
-    ['Toggle theme', () => s.setLight(!s.light)],
-    ['Apply gates to group', s.batch],
-    ['Open Bio/Cyto console', () => s.setConsole(true)],
-    ...s.gates.map((g): [string, () => void] => [
-      'Gate · ' + g.name,
-      () => {
+  const actions: Array<{ section: string; label: string; hint?: string; run: () => void }> = [
+    ...Object.entries(tabs).map(([k, v]) => ({
+      section: 'Navigate',
+      label: 'Go to ' + v,
+      run: () => s.setTab(k as Tab),
+    })),
+    { section: 'Actions', label: 'Auto-Gate', run: s.propose },
+    { section: 'Actions', label: 'Import / Migrate', run: () => s.setDialog('migration') },
+    { section: 'Actions', label: 'Swap X and Y axes', hint: 'X', run: s.swapAxes },
+    ...(s.gate
+      ? [
+          {
+            section: 'Actions',
+            label: s.drilled ? 'Exit subset view' : 'Enter subset · ' + s.gate.name,
+            run: () =>
+              s.drilled
+                ? s.select(s.gate!.id, s.gates, s.view, false)
+                : s.drillGate(s.gate!.id, true),
+          },
+        ]
+      : []),
+    {
+      section: 'Actions',
+      label: s.light ? 'Switch to Dark Mode' : 'Switch to Light Mode',
+      run: () => s.setLight(!s.light),
+    },
+    { section: 'Actions', label: 'Toggle Zen Focus Mode', hint: 'Z', run: () => s.setZen(!s.zen) },
+    {
+      section: 'Actions',
+      label: s.sidebarCollapsed ? 'Show Sidebar' : 'Hide Sidebar',
+      hint: '⌘\\',
+      run: () => s.setSidebarCollapsed(!s.sidebarCollapsed),
+    },
+    { section: 'Actions', label: 'Apply gates to group', run: s.batch },
+    { section: 'Actions', label: 'Export / Publish to Notion', run: () => s.setDialog('notion') },
+    { section: 'Actions', label: 'Open AI Agent Hub & Diagnostics', run: () => s.setDialog('agent') },
+    { section: 'Actions', label: 'Open Bio/Cyto console', run: () => s.setConsole(true) },
+    ...FONT_PRESETS.map((f) => ({
+      section: 'Typography',
+      label: 'Font · ' + f.label + (s.fontPreset === f.id ? ' ✓' : ''),
+      run: () => s.setFontPreset(f.id),
+    })),
+    ...s.gates.map((g) => ({
+      section: 'Populations',
+      label: 'Gate · ' + g.name,
+      run: () => {
         s.select(g.id);
         s.setTab('canvas');
       },
-    ]),
-    ...s.study.samples.map((a, i): [string, () => void] => [
-      'Sample · ' + a.name,
-      () => s.change(s.study, i),
-    ]),
-    ...BUILTIN_GATING_TEMPLATES.map((t): [string, () => void] => [
-      'Template · ' + t.name,
-      () => s.useTemplate(t.id),
-    ]),
+    })),
+    ...s.study.samples.map((a, i) => ({
+      section: 'Samples',
+      label: 'Sample · ' + a.name,
+      run: () => s.change(s.study, i),
+    })),
+    ...BUILTIN_GATING_TEMPLATES.map((t) => ({
+      section: 'Templates',
+      label: 'Template · ' + t.name,
+      run: () => s.useTemplate(t.id),
+    })),
   ];
   const filtered = actions.filter(
-    ([v]) =>
-      (!popout || (!v.startsWith('Go to ') && v !== 'Open Bio/Cyto console' && v !== 'Import / Migrate')) &&
-      v.toLowerCase().includes(query.toLowerCase()),
+    (item) =>
+      (!popout ||
+        (!item.label.startsWith('Go to ') &&
+          item.label !== 'Open Bio/Cyto console' &&
+          item.label !== 'Import / Migrate' &&
+          item.label !== 'Toggle Zen Focus Mode' &&
+          !item.label.endsWith('Sidebar'))) &&
+      (item.label + ' ' + item.section).toLowerCase().includes(query.toLowerCase()),
   );
   const choose = (i: number) => {
     close();
-    filtered[i]?.[1]();
+    filtered[i]?.run();
   };
   if (s.dialog === 'palette')
     return (
@@ -56,7 +101,7 @@ export function Overlays() {
         <input
           autoFocus
           type="search"
-          placeholder="Search actions, samples, gates, templates…"
+          placeholder="Search actions, fonts, samples, gates, templates…"
           value={query}
           onChange={(e) => {
             set(e.target.value);
@@ -79,16 +124,32 @@ export function Overlays() {
           }}
         />
         <div className="list">
-          {filtered.map(([name], i) => (
-            <button
-              className={'flat ' + (position === i ? 'active' : '')}
-              id={'cmd' + i}
-              key={i}
-              onClick={() => choose(i)}
-            >
-              {name}
-            </button>
-          ))}
+          {filtered.map((item, i) => {
+            const showSection = i === 0 || filtered[i - 1].section !== item.section;
+            return (
+              <div key={item.section + ':' + item.label + ':' + i}>
+                {showSection && <div className="cmdSection">{item.section}</div>}
+                <button
+                  className={'flat ' + (position === i ? 'active' : '')}
+                  id={'cmd' + i}
+                  onClick={() => choose(i)}
+                >
+                  <span className="truncate">{item.label}</span>
+                  {item.hint && <kbd className="ml-auto">{item.hint}</kbd>}
+                </button>
+              </div>
+            );
+          })}
+        </div>
+        <div className="cmdShortcuts muted">
+          <span>V Select</span>
+          <span>P Poly</span>
+          <span>R Rect</span>
+          <span>E Ellipse</span>
+          <span>Q Quad</span>
+          <span>G Range</span>
+          <span>Space Peek</span>
+          <span>[ ] Flip sample</span>
         </div>
       </Modal>
     );
@@ -124,7 +185,7 @@ export function Overlays() {
         >
           <Icon name="import" size={30} />
           <strong>Drop files or click to browse</strong>
-          <span>FCS · LMD · ACS · WSP · XML · CSV · TSV · MTX · flowcyto · flowcyto.json</span>
+          <span>FCS · LMD · ACS · WSP · XML · CSV · TSV · MTX · .flowcyto · .flowcyto.json</span>
           <input
             className="sr-only"
             data-testid="file-input"
@@ -189,6 +250,8 @@ export function Overlays() {
       </Modal>
     );
   }
+  if (s.dialog === 'notion') return <NotionModal close={close} />;
+  if (s.dialog === 'agent') return <AgentHubModal close={close} />;
   return null;
 }
 function ResultTable({ rows }: { rows: Record<string, unknown>[] }) {
@@ -254,8 +317,8 @@ export function AiConsoleDrawer() {
           aria-expanded={s.consoleOpen}
           onClick={() => s.setConsole(!s.consoleOpen)}
         >
-          <Icon name="console" />
-          Bio/Cyto Console <Icon name={s.consoleOpen ? 'down' : 'right'} size={13} />
+          <Icon name="console" size={14} />
+          Bio/Cyto Console <Icon name={s.consoleOpen ? 'down' : 'right'} size={12} />
         </button>
         <div className="row muted">
           <span>
@@ -269,16 +332,22 @@ export function AiConsoleDrawer() {
           </span>
           <span>·</span>
           <span>{s.data.channels.length} channels</span>
-          <span className="bridge" title="ws://127.0.0.1:47831">
+          <button
+            type="button"
+            className="bridge flat"
+            data-testid="agent-hub-btn"
+            title="Open AI Agent Hub & Diagnostics · ws://127.0.0.1:47831"
+            onClick={() => s.setDialog('agent')}
+          >
             <i className={s.connected ? 'online' : ''} />
-            Bridge {s.connected ? 'connected' : 'offline'} <code>:47831</code>
-          </span>
+            Bridge {s.connected ? 'connected' : 'offline'}
+          </button>
         </div>
       </div>
       {s.consoleOpen && (
         <div className="drawer">
-          <div className="row">
-            {['inspect', 'qc', 'propose-gates', 'compensate', 'unmix', 'stats', 'dimred', 'help'].map((v) => (
+          <div className="row wrap">
+            {['inspect', 'qc', 'analyze_study', 'diagnose_panel', 'compare_samples', 'notion_export', 'propose-gates', 'stats', 'dimred', 'help'].map((v) => (
               <button key={v} onClick={() => execute(v)}>
                 {v}
               </button>

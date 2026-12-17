@@ -1,7 +1,16 @@
 import { createContext, useContext, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import * as c from '@flowcyto/cyto-core';
 import type { Fixture, Study, View, jobs } from '../workers/engine';
-import { getState, subscribe, update, query, openWindow, popout, onSyncConflict } from './windowManager';
+import {
+  getState,
+  subscribe,
+  update,
+  query,
+  openWindow,
+  popout,
+  notionEmbed,
+  onSyncConflict,
+} from './windowManager';
 import { watchFiles, openedFile, type OpenedFile } from './desktop';
 import { linked, mergeGates, partition, replaceGate } from './gates';
 import { snapshot, studioKey, viewKey, type Layout } from './model';
@@ -17,6 +26,68 @@ export const tabs = {
 };
 export type Tab = keyof typeof tabs;
 export type Drawing = 'select' | Exclude<c.GateNode['type'], 'boolean'>;
+export type FontPreset = 'native' | 'plex' | 'source' | 'publication';
+export const FONT_PRESETS: ReadonlyArray<{ id: FontPreset; label: string }> = [
+  { id: 'native', label: 'SF Pro' },
+  { id: 'plex', label: 'IBM Plex' },
+  { id: 'source', label: 'Source Sans' },
+  { id: 'publication', label: 'Helvetica' },
+];
+const FONT_STORAGE_KEY = 'flowcyto:font-preset';
+function resolveFontPreset(raw?: string | null): FontPreset {
+  if (raw === 'plex' || raw === 'source' || raw === 'publication' || raw === 'native') return raw;
+  return 'native';
+}
+function useFontPreset(): [FontPreset, (preset: FontPreset) => void] {
+  const [preset, setPresetState] = useState<FontPreset>(() => {
+    try {
+      return resolveFontPreset(localStorage.getItem(FONT_STORAGE_KEY));
+    } catch {
+      return 'native';
+    }
+  });
+  useEffect(() => {
+    document.documentElement.dataset.fontPreset = preset;
+  }, [preset]);
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === FONT_STORAGE_KEY) setPresetState(resolveFontPreset(e.newValue));
+    };
+    window.addEventListener('storage', onStorage);
+    let channel: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        channel = new BroadcastChannel('flowcyto-font-preset');
+        channel.onmessage = (e) => {
+          if (typeof e.data === 'string') setPresetState(resolveFontPreset(e.data));
+        };
+      } catch {
+        channel = null;
+      }
+    }
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      channel?.close();
+    };
+  }, []);
+  const setPreset = (next: FontPreset) => {
+    const resolved = resolveFontPreset(next);
+    setPresetState(resolved);
+    try {
+      localStorage.setItem(FONT_STORAGE_KEY, resolved);
+    } catch {
+      /* ignore storage quota errors */
+    }
+    try {
+      const ch = new BroadcastChannel('flowcyto-font-preset');
+      ch.postMessage(resolved);
+      ch.close();
+    } catch {
+      /* ignore BroadcastChannel unavailability */
+    }
+  };
+  return [preset, setPreset];
+}
 export function viewFor(ds: c.FcsDataset, g?: c.GateNode): View {
   const a = ds.channels;
   const axis = (q?: string) => (q ? a[c.resolveChannelIndex(ds, q)] : undefined);
@@ -69,7 +140,7 @@ export function initial(study: Study, index = 0) {
       v,
       viewFor(data, { type: 'rectangle', xChannel: pair[0], yChannel: pair[1] } as c.RectangleGateNode),
     );
-  return { index, gateId: g?.id ?? 'root', view: v };
+  return { index, gateId: g?.id ?? 'root', view: v, drilled: false };
 }
 function savedView(study: Study, index: number, id: string) {
   const v = study.views?.[viewKey(index, id)];
@@ -78,11 +149,14 @@ function savedView(study: Study, index: number, id: string) {
 }
 type Trees = c.GateNode[][];
 type Proposal = ReturnType<typeof jobs.propose>;
-type Dialog = 'palette' | 'migration' | 'ai' | null;
-function windowFocus(study: Study) {
+type Dialog = 'palette' | 'migration' | 'ai' | 'notion' | 'agent' | null;
+type Focus = { index: number; gateId: string; view: View; drilled?: boolean };
+function windowFocus(study: Study): Focus {
   const requested = Number(query.get('sample'));
-  const index = popout && study.samples[requested] ? requested : 0;
-  if (popout !== 'plot' || !query.has('gate')) return initial(study, index);
+  const index = (popout || notionEmbed) && study.samples[requested] ? requested : 0;
+  if ((popout !== 'plot' && !notionEmbed) || (!query.has('gate') && !query.has('x'))) {
+    return initial(study, index);
+  }
   const { gates, data } = study.samples[index];
   const gate = gates.find((g) => g.id === query.get('gate'));
   const view = viewFor(data, gate);
@@ -102,7 +176,7 @@ function windowFocus(study: Study) {
   const type = query.get('type');
   if (type && ['density', 'dot', 'contour', 'zebra', 'histogram', 'ridge'].includes(type))
     view.type = type as View['type'];
-  return { index, gateId: gate?.id ?? 'root', view };
+  return { index, gateId: gate?.id ?? 'root', view, drilled: !!gate && query.get('drill') === '1' };
 }
 
 export function useWorkspace() {
@@ -113,8 +187,9 @@ export function useWorkspace() {
   const setExclude = (exclude: boolean) => update({ exclude, dirty: true });
   const setStudy = (study: Study) => update({ study, dirty: true });
   const setLayout = (layout: Layout) => setStudy({ ...study, layout });
-  const [focus, setFocus] = useState(() => windowFocus(study));
-  const { index, gateId, view } = focus;
+  const [fontPreset, setFontPreset] = useFontPreset();
+  const [focus, setFocus] = useState<Focus>(() => windowFocus(study));
+  const { index, gateId, view, drilled } = focus;
   const sample = study.samples[index] ?? study.samples[0],
     { gates, data, qc } = sample;
   const [tab, setTab] = useState<Tab>('canvas');
@@ -123,11 +198,16 @@ export function useWorkspace() {
     [busyCount, setBusyCount] = useState(0);
   const busy = busyCount > 0;
   const loadSeq = useRef(0);
+  const nudgeSession = useRef<{ gateId: string; at: number } | null>(null);
   const [tool, setTool] = useState<Drawing>('select');
   const [proposal, setProposal] = useState<Proposal>(),
     [connected, setConnected] = useState(false);
   const [highlight, setHighlight] = useState<number>(),
-    [consoleOpen, setConsole] = useState(false);
+    [consoleOpen, setConsole] = useState(false),
+    [hoveredGateId, setHoveredGateId] = useState<string | null>(null),
+    [zen, setZen] = useState(false),
+    [sidebarCollapsed, setSidebarCollapsed] = useState(false),
+    [peeking, setPeeking] = useState(false);
   const [history, setHistory] = useState<{ past: Trees[]; future: Trees[] }>({
     past: [],
     future: [],
@@ -231,16 +311,28 @@ export function useWorkspace() {
     });
     setTool('select');
   };
-  function select(id: string, list = gates, custom?: View) {
+  const swapAxes = () => {
+    if (view.type === 'histogram' || view.type === 'ridge' || view.x === view.y) return;
+    setView({ ...view, x: view.y, y: view.x, tx: view.ty, ty: view.tx });
+  };
+  const pickTool = (t: Drawing) => {
+    if (t !== 'range' && t !== 'select' && ['ridge', 'histogram'].includes(view.type)) {
+      notify('Choose a 2D plot to draw a ' + t + ' gate. Range gates work on this plot.');
+      return;
+    }
+    setTool(t);
+  };
+  function select(id: string, list = gates, custom?: View, nextDrilled = false) {
     const node = list.find((g) => g.id === id);
     setFocus({
       index,
       gateId: node?.id ?? 'root',
       view: custom ?? savedView(study, index, node?.id ?? 'root') ?? viewFor(data, node),
+      drilled: !!node && nextDrilled,
     });
     setTool('select');
   }
-  function change(next: Study, i = 0) {
+  function change(next: Study, i = 0, preserveView = false) {
     notify('');
     const switching = next === study;
     const restored = next.restored;
@@ -267,7 +359,10 @@ export function useWorkspace() {
     setFocus({
       index: i,
       gateId: selected,
-      view: savedView(next, i, selected) ?? (pinned ? view : id ? viewFor(target.data, node) : fallback.view),
+      view: preserveView && pinned
+        ? view
+        : savedView(next, i, selected) ?? (pinned ? view : id ? viewFor(target.data, node) : fallback.view),
+      drilled: switching && preserveView ? drilled : false,
     });
     setTool('select');
     setHighlight(undefined);
@@ -312,6 +407,7 @@ export function useWorkspace() {
     setHistory((h) => ({ past: [...h.past.slice(-39), before], future: [] }));
   }
   function commit(list: c.GateNode[], before = gates, base = study) {
+    nudgeSession.current = null;
     const prior = trees();
     prior[index] = before;
     remember(prior);
@@ -320,6 +416,7 @@ export function useWorkspace() {
     write(next, false, base);
   }
   function travel(redo = false) {
+    nudgeSession.current = null;
     const { past, future } = history;
     const lists = redo ? future[0] : past.at(-1);
     if (!lists) return;
@@ -379,20 +476,15 @@ export function useWorkspace() {
         )
           removed.add(g.id);
     } while (removed.size !== size);
-    if (
-      size > family &&
-      !confirm(
-        'Delete ' +
-          (family > 1 ? 'linked quadrants' : gate.name) +
-          ' and ' +
-          (size - family) +
-          ' dependent gates?',
-      )
-    )
-      return;
     const list = gates.filter((g) => !removed.has(g.id));
     commit(list);
     select(gate.parentId ?? 'root', list);
+    notify(
+      'Removed ' +
+        (family > 1 ? 'linked quadrants' : gate.name) +
+        (size > family ? ' (+' + (size - family) + ' child' + (size - family > 1 ? 'ren' : '') + ')' : '') +
+        ' · ⌘Z to undo',
+    );
   }
   const toggleComp = () =>
     task(async () => {
@@ -402,7 +494,7 @@ export function useWorkspace() {
       if (getState().study !== origin) return;
       update({ study: next, disabledComp: origin.comp, dirty: true });
     });
-  function openPlot(id = gateId, plot?: View, sampleIndex = index) {
+  function openPlot(id = gateId, plot?: View, sampleIndex = index, drill = false) {
     const sample = study.samples[sampleIndex];
     const node = sample.gates.find((g) => g.id === id);
     void openWindow(
@@ -410,7 +502,22 @@ export function useWorkspace() {
       sampleIndex,
       id,
       plot ?? savedView(study, sampleIndex, id) ?? viewFor(sample.data, node),
+      drill,
     ).catch((e) => notify(String(e)));
+  }
+  function drillGate(targetId: string, inPlace = false) {
+    const target = gates.find((g) => g.id === targetId);
+    if (!target) return;
+    const children = gates.filter((g) => g.parentId === target.id && g.type !== 'boolean');
+    if (children.length > 0) {
+      const childView = viewFor(data, children[0]);
+      if (inPlace) select(children[0].id, gates, childView, false);
+      else openPlot(children[0].id, childView, index, false);
+      return;
+    }
+    const subsetView = viewFor(data, target);
+    if (inPlace) select(target.id, gates, subsetView, true);
+    else openPlot(target.id, subsetView, index, true);
   }
   function openStrategy() {
     void openWindow('strategy', index).catch((e) => notify(String(e)));
@@ -671,18 +778,23 @@ export function useWorkspace() {
     };
   }, []);
   useEffect(() => {
+    const clearPeek = () => setPeeking(false);
     function key(e: KeyboardEvent) {
       if (shared.syncing || shared.syncError) return;
       if (e.key === 'Escape') {
         setDialog(null);
         setTool('select');
         setConsole(false);
+        setPeeking(false);
+        if (zen) setZen(false);
         return;
       }
       const dragging = isGateDragging();
       const inInput =
         e.target instanceof HTMLElement &&
         (e.target.isContentEditable || !!e.target.closest('input,textarea,select'));
+      const onWidget =
+        e.target instanceof HTMLElement && !!e.target.closest('button,a,input,textarea,select,summary,[role="button"]');
       if (busy || dragging) {
         const lower = e.key.toLowerCase();
         if (
@@ -700,14 +812,53 @@ export function useWorkspace() {
         setDialog('palette');
         return;
       }
-      if (
-        dialog ||
-        busy ||
-        e.defaultPrevented ||
-        (e.target instanceof HTMLElement &&
-          (e.target.isContentEditable || e.target.closest('input,textarea,select')))
-      )
+      if (!popout && (e.metaKey || e.ctrlKey) && e.key === '\\') {
+        e.preventDefault();
+        setSidebarCollapsed((v) => !v);
         return;
+      }
+      if (dialog || busy || e.defaultPrevented || inInput) return;
+      if (e.key === ' ' && !onWidget && tab === 'canvas' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        setPeeking(true);
+        return;
+      }
+      if (!e.metaKey && !e.ctrlKey && !e.altKey) {
+        if (tab === 'canvas') {
+          const toolKeys: Record<string, Drawing> = {
+            v: 'select',
+            p: 'polygon',
+            r: 'rectangle',
+            e: 'ellipse',
+            q: 'quadrant',
+            g: 'range',
+          };
+          const mapped = toolKeys[e.key.toLowerCase()];
+          if (mapped) {
+            e.preventDefault();
+            pickTool(mapped);
+            return;
+          }
+          if (e.key.toLowerCase() === 'x') {
+            e.preventDefault();
+            swapAxes();
+            return;
+          }
+          if (!popout && e.key.toLowerCase() === 'z') {
+            e.preventDefault();
+            setZen((v) => !v);
+            return;
+          }
+        }
+        if ((e.key === '[' || e.key === ']') && study.samples.length > 1) {
+          e.preventDefault();
+          const delta = e.key === ']' ? 1 : -1;
+          const nextIdx = (index + delta + study.samples.length) % study.samples.length;
+          change(study, nextIdx, true);
+          notify(study.samples[nextIdx].name + ' (' + (nextIdx + 1) + '/' + study.samples.length + ')');
+          return;
+        }
+      }
       if (tab === 'canvas' && gate && tool === 'select') {
         if (e.key === 'Delete' || e.key === 'Backspace') {
           e.preventDefault();
@@ -716,7 +867,20 @@ export function useWorkspace() {
         }
         if (gate.type !== 'boolean' && e.key.startsWith('Arrow') && !e.metaKey && !e.ctrlKey) {
           e.preventDefault();
-          edit(nudge(gate, viewFor(data, gate), view, e.key, e.shiftKey ? 0.02 : 0.002), true, gates);
+          const nextGate = nudge(gate, viewFor(data, gate), view, e.key, e.shiftKey ? 0.02 : 0.002);
+          const now = Date.now();
+          const sess = nudgeSession.current;
+          if (sess && sess.gateId === gate.id && now - sess.at <= 350) {
+            nudgeSession.current = { gateId: gate.id, at: now };
+            const nextList = replaceGate(gates, nextGate);
+            const all = trees();
+            all[index] = nextList;
+            write(all, false);
+          } else {
+            edit(nextGate, true, gates);
+            nudgeSession.current = { gateId: gate.id, at: now };
+          }
+          return;
         }
       }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
@@ -724,8 +888,17 @@ export function useWorkspace() {
         travel(e.shiftKey);
       }
     }
+    function keyup(e: KeyboardEvent) {
+      if (e.key === ' ') setPeeking(false);
+    }
     window.addEventListener('keydown', key);
-    return () => window.removeEventListener('keydown', key);
+    window.addEventListener('keyup', keyup);
+    window.addEventListener('blur', clearPeek);
+    return () => {
+      window.removeEventListener('keydown', key);
+      window.removeEventListener('keyup', keyup);
+      window.removeEventListener('blur', clearPeek);
+    };
   });
   return {
     study,
@@ -741,6 +914,8 @@ export function useWorkspace() {
     toggleComp,
     remove,
     openPlot,
+    drillGate,
+    drilled: !!drilled && !!gate,
     openStrategy,
     setStudy,
     index,
@@ -760,13 +935,23 @@ export function useWorkspace() {
     mask,
     count,
     tool,
-    setTool,
+    setTool: pickTool,
     view,
     setView,
+    swapAxes,
     tab,
     setTab,
     light,
     setLight,
+    fontPreset,
+    setFontPreset,
+    zen,
+    setZen,
+    sidebarCollapsed,
+    setSidebarCollapsed,
+    peeking,
+    hoveredGateId,
+    setHoveredGateId,
     dialog,
     setDialog,
     notice,

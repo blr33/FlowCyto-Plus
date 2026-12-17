@@ -136,8 +136,8 @@ describe('Specialized assays, high-dimensional analysis, and 16-tool registry', 
     expect(leiden.clusterSizes.reduce((a, b) => a + b, 0)).toBe(250);
   });
 
-  it('registers and validates all 16 unified FlowCyto tools via Zod schemas', () => {
-    expect(CYTO_TOOL_NAMES).toHaveLength(16);
+  it('registers and validates all 20 unified FlowCyto tools via Zod schemas', () => {
+    expect(CYTO_TOOL_NAMES).toHaveLength(20);
 
     const pbmc = generatePbmcStarterBundle(600);
     const spec = generateSpectralAuroraBundle(400);

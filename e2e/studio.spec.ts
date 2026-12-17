@@ -754,8 +754,24 @@ test('edits polygon vertices, rotates and nudges an ellipse, then drills down', 
   await expect(graph.getByLabel('Population', { exact: true }).locator('option:checked')).toContainText(
     'Ellipse',
   );
+  await expect(graph).toHaveURL(/drill=1/);
+  await expect
+    .poll(async () => {
+      const plotted = await graph.locator('canvas').getAttribute('data-events');
+      const popCount = (await graph.getByTestId('gate-count').innerText()).replace(/,/g, '');
+      const mainCount = (await id('gate-count').innerText()).replace(/,/g, '');
+      return (
+        !!plotted &&
+        Number(plotted) > 0 &&
+        Number(plotted) < 5000 &&
+        plotted === popCount &&
+        plotted === mainCount
+      );
+    })
+    .toBe(true);
   await id('popout-primary').click();
-  expect(page.context().pages()).toHaveLength(2);
+  await id('popout-primary').click();
+  expect(page.context().pages()).toHaveLength(3);
 });
 
 test('traps modal focus, restores the trigger and recalls QC-filtered console stats', async ({ page }) => {

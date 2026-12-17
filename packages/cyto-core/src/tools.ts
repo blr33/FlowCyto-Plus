@@ -1,5 +1,6 @@
 import { BUILTIN_GATING_TEMPLATES } from '@flowcyto/cyto-data';
 import { z } from 'zod';
+import { analyzeStudy, compareSamples, diagnosePanel } from './agentic.js';
 import {
   analyzeCellCycle,
   analyzeMultiplexBeads,
@@ -19,6 +20,12 @@ import {
 import { writeFcs } from './codecs/fcs.js';
 import { writeGatingMl } from './codecs/gatingml.js';
 import { migrateWorkspace } from './codecs/matrices.js';
+import {
+  buildNotionBlockTree,
+  buildNotionPagePayload,
+  exportNotionMarkdown,
+  type NotionReportInput,
+} from './codecs/notion.js';
 import {
   diffFcsHeaders,
   diffWorkspaces,
@@ -71,7 +78,11 @@ export type CytoToolName =
   | 'plot'
   | 'convert'
   | 'migrate'
-  | 'diff';
+  | 'diff'
+  | 'analyze_study'
+  | 'compare_samples'
+  | 'diagnose_panel'
+  | 'notion_export';
 
 export interface CytoToolContext {
   /** Active datasets keyed by sample name or sample id */
@@ -246,6 +257,38 @@ export const TOOL_SCHEMAS = {
     rightId: z.string().min(1),
     leftWorkspace: z.unknown().optional(),
     rightWorkspace: z.unknown().optional(),
+  }),
+  analyze_study: z.object({
+    sampleIds: z.array(z.string()).optional(),
+    templateId: z.string().optional(),
+    minGoodFraction: z.number().min(0).max(1).optional(),
+    applyToWorkspace: z.boolean().optional(),
+    runComparison: z.boolean().optional(),
+    channels: z.array(z.string()).optional(),
+  }),
+  compare_samples: z.object({
+    baselineIds: z.array(z.string()).min(1),
+    treatmentIds: z.array(z.string()).min(1),
+    channels: z.array(z.string()).optional(),
+    minAbsDeltaPct: z.number().min(0).optional(),
+  }),
+  diagnose_panel: z.object({
+    sampleId: z.string().optional(),
+    fmoChannels: z.array(z.string()).optional(),
+    marginWarnFraction: z.number().min(0).max(1).optional(),
+    ssmWarnThreshold: z.number().positive().optional(),
+  }),
+  notion_export: z.object({
+    sampleId: z.string().optional(),
+    title: z.string().optional(),
+    format: z.enum(['markdown', 'notion_json', 'both']).optional(),
+    parentPageId: z.string().optional(),
+    databaseId: z.string().optional(),
+    embedUrl: z.string().optional(),
+    includeDiagnostics: z.boolean().optional(),
+    includeComparison: z.boolean().optional(),
+    channels: z.array(z.string()).optional(),
+    notes: z.string().optional(),
   }),
 } as const;
 
@@ -853,6 +896,170 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
         throw new Error('Workspace diff requires leftWorkspace and rightWorkspace objects');
       }
       return diffWorkspaces(leftWs, rightWs);
+    },
+  },
+
+  analyze_study: {
+    name: 'analyze_study',
+    description:
+      'Run end-to-end automated cytometry study analysis: modality detection, PeacoQC, compensation, auto-gating/template, FMO audit, cohort comparison, and panel diagnostics.',
+    inputSchema: TOOL_SCHEMAS.analyze_study,
+    execute(input, ctx) {
+      const result = analyzeStudy({
+        datasets: ctx.datasets,
+        workspace: ctx.workspace,
+        sampleIds: input.sampleIds,
+        templateId: input.templateId,
+        minGoodFraction: input.minGoodFraction,
+        applyToWorkspace: input.applyToWorkspace,
+        runComparison: input.runComparison,
+        channels: input.channels,
+      });
+      if (input.applyToWorkspace !== false) {
+        recordProvenance(
+          ctx,
+          'analyze_study',
+          `Analyzed ${result.samples.length} sample(s): ${result.gateCount} gates, QC ${result.qc?.passed ? 'PASS' : 'WARN'}`,
+          { templateId: input.templateId, minGoodFraction: input.minGoodFraction },
+        );
+      }
+      return result;
+    },
+  },
+
+  compare_samples: {
+    name: 'compare_samples',
+    description:
+      'Compare population frequencies, log2 fold-changes, MFI ratios, and Welch t-test p-values across baseline vs treatment sample cohorts.',
+    inputSchema: TOOL_SCHEMAS.compare_samples,
+    execute(input, ctx) {
+      return compareSamples({
+        baseline: input.baselineIds.map((id: string) => ({ id, dataset: getDataset(ctx, id) })),
+        treatment: input.treatmentIds.map((id: string) => ({ id, dataset: getDataset(ctx, id) })),
+        gates: ctx.workspace.gates,
+        transforms: ctx.workspace.transforms,
+        channels: input.channels,
+        minAbsDeltaPct: input.minAbsDeltaPct,
+      });
+    },
+  },
+
+  diagnose_panel: {
+    name: 'diagnose_panel',
+    description:
+      'Audit fluorescence/spectral/CyTOF panel health: detector margin saturation, unapplied spillover, condition numbers, SSM hotspots, axis transforms, and missing FMO controls.',
+    inputSchema: TOOL_SCHEMAS.diagnose_panel,
+    execute(input, ctx) {
+      const ds = getDataset(ctx, input.sampleId);
+      return diagnosePanel(ds, {
+        comp: ctx.workspace.compensationMatrices.at(-1),
+        model: ctx.workspace.unmixingModels.at(-1),
+        transforms: ctx.workspace.transforms,
+        fmoChannels: input.fmoChannels,
+        marginWarnFraction: input.marginWarnFraction,
+        ssmWarnThreshold: input.ssmWarnThreshold,
+      });
+    },
+  },
+
+  notion_export: {
+    name: 'notion_export',
+    description:
+      'Generate a structured Notion ELN report as clean Markdown and/or validated Notion API block/page payloads.',
+    inputSchema: TOOL_SCHEMAS.notion_export,
+    execute(input, ctx) {
+      const ds = getDataset(ctx, input.sampleId);
+      const qc = runTimeSeriesQc(ds);
+      const gates = ctx.workspace.gates;
+      const ev = evaluateGateDag(ds, gates, {
+        transforms: ctx.workspace.transforms,
+        rootMask: qc.mask,
+      });
+      const stats = computePopulationStats(ds, gates, {
+        evaluation: ev,
+        channels: input.channels,
+        transforms: ctx.workspace.transforms,
+        rootMask: qc.mask,
+      });
+      const comp = ctx.workspace.compensationMatrices.at(-1);
+      const model = ctx.workspace.unmixingModels.at(-1);
+      const diagnostics =
+        input.includeDiagnostics !== false
+          ? diagnosePanel(ds, { comp, model, transforms: ctx.workspace.transforms })
+          : undefined;
+      const allKeys = Array.from(ctx.datasets.keys());
+      let comparison: NotionReportInput['comparison'];
+      if (input.includeComparison !== false && allKeys.length >= 2 && gates.length > 0) {
+        const bio = allKeys
+          .map((id) => ({ id, dataset: ctx.datasets.get(id)! }))
+          .filter((x) => !/(unstained|comp_|spectral_ref_|^fmo)/i.test(x.dataset.sampleName));
+        if (bio.length >= 2) {
+          const mid = Math.ceil(bio.length / 2);
+          const cmp = compareSamples({
+            baseline: bio.slice(0, mid),
+            treatment: bio.slice(mid),
+            gates,
+            transforms: ctx.workspace.transforms,
+            channels: input.channels,
+          });
+          comparison = {
+            baselineNames: bio.slice(0, mid).map((b) => b.dataset.sampleName),
+            treatmentNames: bio.slice(mid).map((t) => t.dataset.sampleName),
+            topShifts: cmp.topShifts.slice(0, 10),
+            findings: cmp.findings,
+          };
+        }
+      }
+
+      const title = input.title?.trim() || `${ctx.workspace.name || ds.sampleName} · FlowCyto Report`;
+      const correctionSummary = model
+        ? `${model.method.toUpperCase()} spectral unmixing`
+        : comp
+          ? `Compensated (${comp.channels.length} channels)`
+          : ds.modality === 'cytof'
+            ? 'Arcsinh (cofactor 5)'
+            : 'Raw events';
+
+      const reportInput: NotionReportInput = {
+        title,
+        sampleName: ds.sampleName,
+        modality: ds.modality,
+        instrument: ds.keywords.$CYT,
+        eventCount: ds.eventCount,
+        correctionSummary,
+        qc,
+        gates,
+        stats,
+        diagnostics: diagnostics
+          ? { status: diagnostics.status, score: diagnostics.score, issues: diagnostics.issues }
+          : undefined,
+        comparison,
+        workspace: ctx.workspace,
+        embedUrl: input.embedUrl,
+        cliCommand: `flowcyto analyze "${ds.sampleName}" --workspace study.flowcyto.json --json`,
+        notes: input.notes,
+      };
+
+      const fmt = input.format ?? 'both';
+      const markdown = fmt !== 'notion_json' ? exportNotionMarkdown(reportInput) : undefined;
+      const blocks = fmt !== 'markdown' ? buildNotionBlockTree(reportInput) : undefined;
+      const page =
+        fmt !== 'markdown' && (input.parentPageId || input.databaseId)
+          ? buildNotionPagePayload(reportInput, {
+              parentPageId: input.parentPageId,
+              databaseId: input.databaseId,
+            })
+          : undefined;
+
+      return {
+        format: fmt,
+        title,
+        markdown,
+        blocks,
+        pagePayload: page?.payload,
+        remainingChunks: page?.remainingChunks,
+        diagnostics,
+      };
     },
   },
 };

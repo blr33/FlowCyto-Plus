@@ -9,9 +9,9 @@ const paths = {
   sun: 'M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0',
   moon: 'M20 14a9 9 0 0 1-10-11A9 9 0 1 0 20 14Z',
   search: 'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0m-2 5 6 6',
-  import: 'M3 15v5h18v-5M12 16V3m-5 5 5-5 5 5',
-  export: 'M3 15v5h18v-5M12 3v13m-5-5 5 5 5-5',
-  ai: 'M4 8l9-5 8 7-4 10H7zM8 11h1m3 4h1m1-6h1m-5 4h1',
+  import: 'M3 15v4h18v-4M12 15V3m-4.5 4.5L12 3l4.5 4.5',
+  export: 'M3 15v4h18v-4M12 3v12m-4.5-4.5L12 15l4.5-4.5',
+  ai: 'M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2z',
   popout: 'M13 4h7v7M20 4 10 14M10 5H4v15h15v-6',
   trash: 'M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7',
   tree: 'M4 3h5v5H4zm2 5v10h8m0-3h6v6h-6zM6 11h8m0-3h6v6h-6z',
@@ -19,8 +19,8 @@ const paths = {
   folder: 'M2 6V4h8l2 3h10v13H2z',
   console: 'm4 6 6 6-6 6m8 0h8',
   pulse: 'M2 12h5l3-9 4 18 3-9h5',
-  select: 'M5 3l15 9-8 1-4 7Z',
-  polygon: 'm4 9 8-6 9 6-3 11H6zM3 8h2v2H3zm8-6h2v2h-2zm9 6h2v2h-2zM5 19h2v2H5zm12 0h2v2h-2z',
+  select: 'M5 3l14 8.5-7.5 1.2-3.5 6.8Z',
+  polygon: 'm4 9 8-6 8 6-3 11H7z',
   rectangle: 'M3 5h18v14H3z',
   ellipse: 'M21 12a9 7 0 1 1-18 0 9 7 0 1 1 18 0',
   quadrant: 'M4 4h16v16H4zM12 3v18M3 12h18',
@@ -34,6 +34,10 @@ const paths = {
   focus: 'M2 4h20v16H2zM13 4v16M13 12h9',
   check: 'm4 12 5 5L20 6',
   layers: 'm2 8 10-5 10 5-10 5zM2 12l10 5 10-5M2 16l10 5 10-5',
+  swap: 'M7 16V4m0 0-3 3m3-3 3 3M17 8v12m0 0 3-3m-3 3-3-3',
+  sidebar: 'M3 4h18v16H3zM9 4v16',
+  expand: 'M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7',
+  back: 'M19 12H5m0 0 6-6m-6 6 6 6',
 };
 export type IconName = keyof typeof paths;
 export function Icon({ name, size = 16 }: { name: IconName; size?: number }) {
@@ -45,7 +49,7 @@ export function Icon({ name, size = 16 }: { name: IconName; size?: number }) {
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
-      strokeWidth="1.7"
+      strokeWidth={size <= 14 ? '1.4' : '1.5'}
       strokeLinecap="round"
       strokeLinejoin="round"
     >

@@ -39,9 +39,44 @@ export function AxisScale({ axis }: { axis: 'x' | 'y' }) {
       </label>
     );
   }
+  function rangeField(name: string, value: number, min: number, max?: number) {
+    return (
+      <label className="scaleRow">
+        <span>{name}</span>
+        <div className="row" style={{ gap: 6 }}>
+          <input
+            aria-label={label + ' ' + name + ' slider'}
+            type="range"
+            min={min}
+            max={max ?? Math.max(min * 2, value * 3 || 1000)}
+            step={name === 'W' ? 0.05 : Math.max(0.5, (value || 5) / 40)}
+            value={value}
+            onChange={(e) => apply({ ...spec, [name]: e.target.valueAsNumber })}
+          />
+          <input
+            key={name + value}
+            aria-label={label + ' ' + name}
+            type="number"
+            step="any"
+            min={min}
+            max={max}
+            defaultValue={value}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') e.currentTarget.blur();
+            }}
+            onBlur={(e) => {
+              if (e.target.value && e.target.validity.valid) apply({ ...spec, [name]: e.target.valueAsNumber });
+              else e.target.value = String(value);
+            }}
+          />
+        </div>
+      </label>
+    );
+  }
+  const shortLabel = { linear: 'Lin', log10: 'Log', logicle: 'Logicle', arcsinh: 'Asinh' }[spec.type];
   return (
     <details
-      className="flyout"
+      className="flyout scaleFlyout"
       name="studio-popover"
       onKeyDown={(e) => {
         if (e.key === 'Escape') e.currentTarget.open = false;
@@ -52,7 +87,7 @@ export function AxisScale({ axis }: { axis: 'x' | 'y' }) {
         data-testid={'scale-' + axis}
         title={label + ' transform · ' + spec.type}
       >
-        T
+        {shortLabel}
       </summary>
       <div className="card">
         <label>
@@ -71,11 +106,11 @@ export function AxisScale({ axis }: { axis: 'x' | 'y' }) {
         </label>
         {spec.type === 'logicle' && (
           <>
-            {field('W', spec.W, Math.max(0, -spec.A), Math.min(spec.M / 2, (spec.M - spec.A) / 2))}
+            {rangeField('W', spec.W, Math.max(0, -spec.A), Math.min(spec.M / 2, (spec.M - spec.A) / 2))}
             {field('T', spec.T, 1e-8)}
           </>
         )}
-        {spec.type === 'arcsinh' && field('cofactor', spec.cofactor, 1e-8)}
+        {spec.type === 'arcsinh' && rangeField('cofactor', spec.cofactor, 1e-8, 500)}
       </div>
     </details>
   );

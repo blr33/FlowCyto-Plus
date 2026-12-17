@@ -4,17 +4,24 @@ import {
   analyzeCellCycle,
   analyzeMultiplexBeads,
   analyzeProliferation,
+  analyzeStudy,
   applyCompensation,
   applyGateTemplate,
   buildCompensationMatrix,
+  buildNotionPagePayload,
   checkFmoBoundary,
+  compareSamples,
   computePopulationStats,
   computeSpilloverFromControls,
   createEmptyWorkspace,
+  CYTO_TOOL_NAMES,
+  CYTO_TOOLS,
+  diagnosePanel,
   diffFcsHeaders,
   diffWorkspaces,
   evaluateGateDag,
   exportEventsCsv,
+  exportNotionMarkdown,
   exportPlotPdf,
   exportPlotSvg,
   exportPrismPzfx,
@@ -30,6 +37,7 @@ import {
   parseLmd,
   parseWorkspaceJson,
   proposeGatingStrategy,
+  publishReportToNotion,
   renderAsciiPlot,
   resolveChannelIndex,
   runFlowSom,
@@ -44,9 +52,12 @@ import {
   writeGatingMl,
   writeWsp,
   type ColormapName,
+  type CytoToolName,
   type FcsDataset,
   type FlowCytoWorkspace,
   type GateNode,
+  type NotionPlotAttachment,
+  type NotionReportInput,
 } from '@flowcyto/cyto-core';
 import {
   BUILTIN_GATING_TEMPLATES,
@@ -132,6 +143,16 @@ const VALUE_FLAGS = new Set([
   'pe-channel',
   'analyte-count',
   'analyte-names',
+  'baseline',
+  'treatment',
+  'min-delta-pct',
+  'parent-page',
+  'database',
+  'append-page',
+  'title',
+  'token-env',
+  'embed-url',
+  'notes',
 ]);
 
 function resolveCliWsEndpoint(flags: Record<string, string | boolean>): {
@@ -491,6 +512,11 @@ Commands:
   compensate <sample>           Compute/apply compensation (--controls <dir> | --matrix <file>)
   unmix <sample>                Full-spectrum OLS/WLS/NNLS unmixing (--controls <dir> --method nnls)
   gate <sample>                 Propose, add, evaluate gates, or audit FMO (--propose [--fmo <f>] [--unstained <f>])
+  analyze <files...>            One-shot study pipeline (QC, comp, gates, FMO audit, comparison, diagnostics)
+  compare <files...>            Compare baseline vs treatment population frequencies & MFIs (--baseline <pat>)
+  diagnose <sample>             Audit margins, spillover condition number, SSM hotspots, transforms & controls
+  notion <export|publish>       Export Markdown/API blocks or publish report with PNG plots to Notion
+  schema [tool]                 Inspect machine-readable tool schemas and flags for AI agents
   apply-template <files...>     Headless batch template pipeline (--template <id|json> --out <dir> [--raw])
   stats <files...>              Population stats (--format table|csv|tsv|prism|json [--raw])
   dimred <sample>               PCA, UMAP, FlowSOM, or Leiden (--method pca|umap|flowsom|leiden)
@@ -504,7 +530,7 @@ Commands:
   mcp                           Launch FlowCyto MCP server (STDIO or --http --port 47832)
   git-init [dir]                Configure .gitattributes & .git/config diff drivers
   init-agent [dir]              Generate SKILL.md and AGENTS.md for cytometry AI agents
-  install-agent                 Install MCP config for Claude Code/Desktop, Codex, Antigravity, ChatGPT
+  install-agent                 Install MCP config for 9 agent targets (Claude, Codex, Cursor, Windsurf, VS Code, ...)
 
 Global Options:
   --json                        Strict JSON output on stdout (diagnostics on stderr)
@@ -518,7 +544,7 @@ export async function runCli(argv: string[]): Promise<number> {
   const { command, positionals, flags } = parsed;
 
   if (flags.version || command === 'version') {
-    emitOutput(parsed, { name: '@flowcyto/cli', version: '0.1.2' }, 'flowcyto 0.1.2');
+    emitOutput(parsed, { name: '@flowcyto/cli', version: '0.1.3' }, 'flowcyto 0.1.3');
     return EXIT_OK;
   }
   if (flags.help || command === 'help') {
@@ -526,7 +552,7 @@ export async function runCli(argv: string[]): Promise<number> {
       parsed,
       {
         name: '@flowcyto/cli',
-        version: '0.1.2',
+        version: '0.1.3',
         usage: CLI_HELP_TEXT.trim(),
       },
       CLI_HELP_TEXT.trim(),
@@ -1620,6 +1646,285 @@ export async function runCli(argv: string[]): Promise<number> {
         res,
         `Generated ${res.skillPath} and ${res.agentsPath}`,
       );
+      return EXIT_OK;
+    }
+
+    case 'analyze': {
+      if (positionals.length === 0) {
+        throw new CliError('Usage: flowcyto analyze <files...> [--template <id>] [--min-good 0.85]', EXIT_USAGE);
+      }
+      const files = positionals.flatMap(listFcsFiles);
+      if (files.length === 0) {
+        throw new CliError('No FCS/LMD files found for analyze', EXIT_USAGE);
+      }
+      const datasets = new Map<string, FcsDataset>();
+      for (const fp of files) {
+        datasets.set(path.basename(fp), loadDatasetFile(fp));
+      }
+      const ws = loadWorkspaceOrNew(parsed.workspacePath);
+      const minGood = numFlag(flags, 'min-good', 0.85) ?? 0.85;
+      const templateId = strFlag(flags, 'template');
+      const chArg = strFlag(flags, 'channels');
+      const channels = chArg ? chArg.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
+      const res = analyzeStudy({
+        datasets,
+        workspace: ws,
+        templateId,
+        minGoodFraction: minGood,
+        applyToWorkspace: true,
+        channels,
+      });
+      saveWorkspaceIfRequested(parsed.workspacePath, ws);
+      if (parsed.sync) {
+        await maybeSync(parsed, 'workspace:update', {
+          tool: 'analyze_study',
+          gates: ws.gates,
+          workspace: ws,
+          gateCount: ws.gates.length,
+        });
+      }
+      emitOutput(
+        parsed,
+        res,
+        [
+          `Study Analysis (${res.modality}) · ${res.samples.length} files · ${res.gateCount} gates`,
+          ...res.keyFindings.map((f) => `  • ${f}`),
+          `Diagnostics: ${res.diagnostics.status.toUpperCase()} (${res.diagnostics.score}/100)`,
+        ].join('\n'),
+      );
+      return EXIT_OK;
+    }
+
+    case 'compare': {
+      if (positionals.length < 2) {
+        throw new CliError(
+          'Usage: flowcyto compare <files...> --workspace <ws.flowcyto.json> [--baseline <name>] [--treatment <name>]',
+          EXIT_USAGE,
+        );
+      }
+      const files = positionals.flatMap(listFcsFiles);
+      if (files.length < 2) {
+        throw new CliError('compare requires at least 2 FCS/LMD files', EXIT_USAGE);
+      }
+      const ws = loadWorkspaceOrNew(parsed.workspacePath);
+      const loaded = files.map((fp) => {
+        let ds = loadDatasetFile(fp);
+        const comp = ws.compensationMatrices.at(-1);
+        if (comp && ds.modality === 'conventional') {
+          ds = applyCompensation(ds, comp);
+        } else if (!comp && ds.spillover && ds.modality === 'conventional') {
+          ds = applyCompensation(ds, buildCompensationMatrix(ds.spillover));
+        }
+        return { id: path.basename(fp), dataset: ds };
+      });
+      if (ws.gates.length === 0) {
+        ws.gates = proposeGatingStrategy(loaded[0].dataset, { transforms: ws.transforms }).map((p) => p.gate);
+      }
+      const basePat = strFlag(flags, 'baseline')?.toLowerCase().split(',').map((s) => s.trim()).filter(Boolean);
+      const treatPat = strFlag(flags, 'treatment')?.toLowerCase().split(',').map((s) => s.trim()).filter(Boolean);
+      let baseline = loaded.slice(0, Math.ceil(loaded.length / 2));
+      let treatment = loaded.slice(Math.ceil(loaded.length / 2));
+      if (basePat?.length || treatPat?.length) {
+        const matchedBase = basePat?.length
+          ? loaded.filter((s) => basePat.some((p) => s.id.toLowerCase().includes(p) || s.dataset.sampleName.toLowerCase().includes(p)))
+          : loaded.filter((s) => !treatPat!.some((p) => s.id.toLowerCase().includes(p) || s.dataset.sampleName.toLowerCase().includes(p)));
+        const matchedTreat = treatPat?.length
+          ? loaded.filter((s) => treatPat.some((p) => s.id.toLowerCase().includes(p) || s.dataset.sampleName.toLowerCase().includes(p)))
+          : loaded.filter((s) => !matchedBase.includes(s));
+        if (matchedBase.length > 0 && matchedTreat.length > 0) {
+          baseline = matchedBase;
+          treatment = matchedTreat;
+        }
+      }
+      const chArg = strFlag(flags, 'channels');
+      const cmp = compareSamples({
+        baseline,
+        treatment,
+        gates: ws.gates,
+        transforms: ws.transforms,
+        channels: chArg ? chArg.split(',').map((s) => s.trim()).filter(Boolean) : undefined,
+        minAbsDeltaPct: numFlag(flags, 'min-delta-pct', 0),
+      });
+      emitOutput(
+        parsed,
+        cmp,
+        [
+          `Cohort Comparison (${baseline.length} baseline vs ${treatment.length} treatment):`,
+          ...cmp.topShifts.slice(0, 8).map((r) => `  ${r.gateName}: ${r.baselineMeanPct}% -> ${r.treatmentMeanPct}% (${r.deltaPctParent >= 0 ? '+' : ''}${r.deltaPctParent}%)`),
+        ].join('\n'),
+      );
+      return EXIT_OK;
+    }
+
+    case 'diagnose': {
+      if (positionals.length === 0) {
+        throw new CliError('Usage: flowcyto diagnose <sample.fcs> [--controls <dir>] [--json]', EXIT_USAGE);
+      }
+      const ds = loadDatasetFile(positionals[0]);
+      const ws = loadWorkspaceOrNew(parsed.workspacePath);
+      const diag = diagnosePanel(ds, {
+        comp: ws.compensationMatrices.at(-1),
+        model: ws.unmixingModels.at(-1),
+        transforms: ws.transforms,
+      });
+      emitOutput(
+        parsed,
+        diag,
+        [
+          `Panel Diagnostics: ${diag.sampleName} (${diag.modality}) · ${diag.status.toUpperCase()} (${diag.score}/100)`,
+          ...diag.issues.map((i) => `  [${i.severity.toUpperCase()}] ${i.channel ? i.channel + ': ' : ''}${i.message}`),
+        ].join('\n'),
+      );
+      return EXIT_OK;
+    }
+
+    case 'notion': {
+      const action = positionals[0];
+      if (!action || (action !== 'export' && action !== 'publish')) {
+        throw new CliError(
+          'Usage: flowcyto notion <export|publish> <sample.fcs...> [--workspace <ws.flowcyto.json>] [--format md|json] [--out <file>] [--parent-page <id> | --database <id> | --append-page <id>]',
+          EXIT_USAGE,
+        );
+      }
+      const fileArgs = positionals.slice(1).flatMap(listFcsFiles);
+      if (fileArgs.length === 0) {
+        throw new CliError('notion command requires at least one FCS/LMD input file', EXIT_USAGE);
+      }
+      const datasets = new Map<string, FcsDataset>();
+      for (const fp of fileArgs) datasets.set(path.basename(fp), loadDatasetFile(fp));
+      const ws = loadWorkspaceOrNew(parsed.workspacePath);
+      const analysis = analyzeStudy({ datasets, workspace: ws, applyToWorkspace: true });
+      const primaryDs = datasets.get(analysis.primarySampleId)!;
+      const comp = ws.compensationMatrices.at(-1);
+      const evalDs = comp && primaryDs.modality === 'conventional' ? applyCompensation(primaryDs, comp) : primaryDs;
+      const title = strFlag(flags, 'title') ?? `${ws.name || primaryDs.sampleName} · FlowCyto Report`;
+      const report: NotionReportInput = {
+        title,
+        sampleName: primaryDs.sampleName,
+        modality: analysis.modality,
+        instrument: primaryDs.keywords.$CYT,
+        eventCount: primaryDs.eventCount,
+        correctionSummary: analysis.compensationApplied ? 'Compensated' : 'Raw acquisition',
+        qc: analysis.qc,
+        gates: ws.gates,
+        stats: analysis.populationStats,
+        fmoChecks: analysis.fmoChecks,
+        diagnostics: {
+          status: analysis.diagnostics.status,
+          score: analysis.diagnostics.score,
+          issues: analysis.diagnostics.issues,
+        },
+        comparison: analysis.comparison
+          ? {
+              baselineNames: analysis.comparison.baselineIds,
+              treatmentNames: analysis.comparison.treatmentIds,
+              topShifts: analysis.comparison.topShifts.slice(0, 10),
+              findings: analysis.comparison.findings,
+            }
+          : undefined,
+        workspace: ws,
+        embedUrl: strFlag(flags, 'embed-url'),
+        cliCommand: `flowcyto analyze "${primaryDs.sampleName}" --workspace study.flowcyto.json --json`,
+        notes: strFlag(flags, 'notes'),
+      };
+
+      if (action === 'export') {
+        const fmt = (strFlag(flags, 'format') ?? 'md').toLowerCase();
+        const outPath = strFlag(flags, 'out');
+        if (fmt === 'json') {
+          const parentPageId = strFlag(flags, 'parent-page');
+          const databaseId = strFlag(flags, 'database');
+          const jsonObj =
+            parentPageId || databaseId
+              ? buildNotionPagePayload(report, { parentPageId, databaseId })
+              : { title, report };
+          const text = JSON.stringify(jsonObj, null, 2);
+          if (outPath) {
+            fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
+            fs.writeFileSync(path.resolve(outPath), text, 'utf8');
+            emitOutput(parsed, { outPath, format: 'json', bytes: Buffer.byteLength(text) }, `Wrote Notion JSON to ${outPath}`);
+          } else {
+            emitOutput(parsed, jsonObj, text);
+          }
+        } else {
+          const md = exportNotionMarkdown(report);
+          if (outPath) {
+            fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
+            fs.writeFileSync(path.resolve(outPath), md, 'utf8');
+            emitOutput(parsed, { outPath, format: 'md', bytes: Buffer.byteLength(md) }, `Wrote Notion Markdown to ${outPath}`);
+          } else {
+            emitOutput(parsed, { title, markdown: md }, md);
+          }
+        }
+        return EXIT_OK;
+      }
+
+      const tokenEnv = strFlag(flags, 'token-env') ?? 'NOTION_TOKEN';
+      const token = (process.env[tokenEnv] || process.env.NOTION_TOKEN || process.env.FLOWCYTO_NOTION_TOKEN || '').trim();
+      if (!token) {
+        throw new CliError(`Missing Notion integration token in $${tokenEnv} / $NOTION_TOKEN`, EXIT_USAGE);
+      }
+      const plots: NotionPlotAttachment[] = [];
+      if (flags.plots) {
+        const seen = new Set<string>();
+        const ev = evaluateGateDag(evalDs, ws.gates, { transforms: ws.transforms });
+        for (const g of ws.gates) {
+          if (g.type === 'boolean') continue;
+          const xCh = g.xChannel;
+          const yCh = 'yChannel' in g ? g.yChannel : undefined;
+          const k = `${xCh}|${yCh ?? ''}`;
+          if (seen.has(k)) continue;
+          seen.add(k);
+          plots.push({
+            filename: `${g.name.replace(/[^a-zA-Z0-9_-]/g, '_') || 'gate'}.png`,
+            caption: `${g.name}: ${xCh}${yCh ? ' × ' + yCh : ''}`,
+            pngBytes: exportPlotPng(evalDs, {
+              xChannel: xCh,
+              yChannel: yCh,
+              xTransform: ws.transforms[xCh],
+              yTransform: yCh ? ws.transforms[yCh] : undefined,
+              mask: g.parentId ? ev.masks.get(g.parentId) ?? null : null,
+            }),
+          });
+          if (plots.length >= 4) break;
+        }
+      }
+      const pubRes = await publishReportToNotion(report, {
+        token,
+        parentPageId: strFlag(flags, 'parent-page'),
+        databaseId: strFlag(flags, 'database'),
+        appendToPageId: strFlag(flags, 'append-page'),
+        plots,
+      });
+      emitOutput(
+        parsed,
+        pubRes,
+        `Published Notion page ${pubRes.pageId}${pubRes.url ? ' (' + pubRes.url + ')' : ''} (${pubRes.blocksSent} blocks, ${pubRes.uploadedImages} PNG plots)`,
+      );
+      return EXIT_OK;
+    }
+
+    case 'schema': {
+      const targetTool = positionals[0];
+      const allSchemas = Object.fromEntries(
+        CYTO_TOOL_NAMES.map((name: CytoToolName) => [
+          name,
+          {
+            description: CYTO_TOOLS[name].description,
+            inputKeys: Object.keys((CYTO_TOOLS[name].inputSchema as { shape?: Record<string, unknown> }).shape ?? {}),
+          },
+        ]),
+      );
+      if (targetTool) {
+        if (!Object.prototype.hasOwnProperty.call(allSchemas, targetTool)) {
+          throw new CliError(`Unknown tool "${targetTool}". Available: ${CYTO_TOOL_NAMES.join(', ')}`, EXIT_USAGE);
+        }
+        const entry = { name: targetTool, ...allSchemas[targetTool] };
+        emitOutput(parsed, entry, JSON.stringify(entry, null, 2));
+        return EXIT_OK;
+      }
+      const payload = { version: '0.1.3', coreTools: allSchemas, cliCommands: ['inspect', 'qc', 'compensate', 'unmix', 'gate', 'analyze', 'compare', 'diagnose', 'notion', 'schema', 'apply-template', 'stats', 'dimred', 'cell-cycle', 'proliferation', 'bead-assay', 'plot', 'convert', 'migrate', 'diff', 'mcp', 'git-init', 'init-agent', 'install-agent'] };
+      emitOutput(parsed, payload, JSON.stringify(payload, null, 2));
       return EXIT_OK;
     }
 

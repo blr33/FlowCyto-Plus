@@ -50,8 +50,14 @@
 | **Mass Cytometry (CyTOF)** | Standard BioTools Helios; `Arcsinh(cofactor = 5)`, DNA `Ir191/Ir193` + `Event_length` + `Pt195` Cisplatin cleanup templates |
 | **Specialized Assays** | Watson/Dean-Jett-Fox DNA cell cycle (`%G0/G1`, `%S`, `%G2/M`, `G2/G1`), CFSE/CTV halving proliferation (`Division Index`, `Proliferation Index`, `% Divided`), LEGENDplex/CBA multiplex beads + 4PL curves |
 | **High-Dim Analysis** | Deterministic seeded stratified subsampling, exact Jacobi **PCA**, pure-TS deterministic **UMAP**, **FlowSOM**, **Leiden** clustering, and cluster &times; marker expression heatmaps |
-| **Quality Control &amp; Gating** | PeacoQC/FlowAI time-series flow-rate, signal-drift &amp; margin QC; 6-type hierarchical DAG (`Polygon`, `Rectangle`, `Rotated Ellipse`, `Quadrant`, `Range`, `Boolean`); AI Gating Proposer + FMO leakage validator (`<= 1%`) |
-| **File Formats &amp; Handoff** | Lossless **FCS 2.0 / 3.0 / 3.1 / 3.2** (`F`/`D`/`I`/`A`, LE/BE, `$PnE` log-decade, `$NEXTDATA`), Beckman **.lmd**, ISAC **.acs**, **FlowJo `.wsp`**, **Gating-ML 2.0**, Cytobank/OMIQ/`.mtx` matrices, **GraphPad Prism `.pzfx`**, **Python `AnnData`/`FlowKit`**, **R `flowCore`/`flowWorkspace`**, Vector **SVG** &amp; **PDF 1.4** |
+| **Quality Control &amp; Gating** | PeacoQC/FlowAI time-series flow-rate, signal-drift &amp; margin QC; 6-type hierarchical DAG (`Polygon`, `Rectangle`, `Rotated Ellipse`, `Quadrant`, `Range`, `Boolean`); multi-gate plots + subset drill-down; AI Gating Proposer + FMO leakage validator (`<= 1%`); automated panel diagnostics |
+| **File Formats, Notion &amp; Handoff** | Lossless **FCS 2.0 / 3.0 / 3.1 / 3.2** (`F`/`D`/`I`/`A`, LE/BE, `$PnE`, `$NEXTDATA`), **.lmd**, **.acs**, **FlowJo `.wsp`**, **Gating-ML 2.0**, **GraphPad Prism `.pzfx`**, **Python `AnnData`/`FlowKit`**, **R `flowCore`**, Vector **SVG** &amp; **PDF 1.4**, **Notion ELN** (Markdown, REST API + PNG upload, live `?embed=notion`) |
+
+## Desktop Apps (macOS, Windows, Linux)
+
+- **macOS Universal**: Native `.dmg` / `FlowCyto.app` (`arm64` + `x86_64`)
+- **Windows x64**: `.msi` and NSIS `.exe` installers
+- **Linux x64 &amp; ARM64**: Native `.deb`, `.rpm`, and `.AppImage` (`libwebkit2gtk-4.1-0`, X11 + Wayland support with automatic NVIDIA DMA-BUF safety guard)
 
 ---
 
@@ -77,6 +83,18 @@ flowcyto unmix aurora.fcs --controls ./spectral_refs --method nnls --autofluores
 flowcyto gate sample_comp.fcs --propose --workspace study.flowcyto.json --sync
 flowcyto gate sample_comp.fcs --fmo FMO_CCR7_BV605.fcs --workspace study.flowcyto.json --json
 
+# End-to-end study analysis (QC, comp, gating, FMO audit, cohort diff, diagnostics)
+flowcyto analyze *.fcs --workspace study.flowcyto.json --sync --json
+flowcyto compare *.fcs --workspace study.flowcyto.json --baseline Healthy --treatment Stimulated --json
+flowcyto diagnose PBMC_Healthy_Donor1.fcs --controls ./comp_controls --json
+
+# Export Markdown/JSON or publish report + PNG plots directly to Notion ELN
+flowcyto notion export *.fcs --workspace study.flowcyto.json --out report.md
+NOTION_TOKEN="secret_..." flowcyto notion publish *.fcs --workspace study.flowcyto.json --parent-page <id> --plots
+
+# Machine-readable JSON schemas for AI agents
+flowcyto schema analyze_study
+
 # Headless batch templating, GraphPad Prism export, and FlowJo .wsp migration
 flowcyto apply-template *.fcs --template pbmc-10color-standard --out ./batch_results
 flowcyto stats *.fcs --workspace study.flowcyto.json --format prism > summary.pzfx
@@ -86,16 +104,16 @@ flowcyto migrate legacy.wsp --out study.flowcyto.json
 flowcyto git-init .
 ```
 
-### Connect AI Agents (Claude Code, Claude Desktop, Codex, Antigravity, ChatGPT)
+### Connect AI Agents (Claude Code/Desktop, Codex, Antigravity, ChatGPT, Cursor, Windsurf, Gemini CLI, VS Code)
 
 ```bash
 # Generate cytometry SKILL.md and AGENTS.md in your study repository
 flowcyto init-agent .
 
-# Non-destructively install FlowCyto MCP config (with automatic timestamped .bak backups)
+# Non-destructively install FlowCyto MCP config across all 9 targets (with timestamped .bak backups)
 flowcyto install-agent --target all
 
-# Run MCP server directly over STDIO or origin-hardened Streamable HTTP (127.0.0.1:47832)
+# Run MCP server (25 tools with annotations, vision PNG plots, 7 resources, 5 prompts)
 flowcyto-mcp
 export FLOWCYTO_MCP_TOKEN="replace-with-a-random-secret"
 flowcyto-mcp --http --port 47832 --token "$FLOWCYTO_MCP_TOKEN"
@@ -111,9 +129,9 @@ When the Desktop or Web Studio is open, CLI (`--sync`) and MCP mutations stream 
 FlowCyto/
 ├── packages/
 │   ├── cyto-data/        # Fluorophore spectra, instrument presets, marker ontologies, template packs, synthetic FCS fixtures
-│   ├── cyto-core/        # Zero-DOM pure-TS columnar Float32Array engine, codecs, Logicle/Arcsinh, comp/unmix, QC, gating, assays, PCA/UMAP/FlowSOM, 16-tool Zod registry
-│   ├── mcp-server/       # STDIO + Streamable HTTP MCP server (20 tools: 16 core + 4 workspace tools, 4 resources, 3 prompts) & :47831 WS bridge
-│   └── cli/              # Full-parity headless `flowcyto` CLI (--json, --sync, exit codes 0/1/2/3, git-init, init-agent, install-agent)
+│   ├── cyto-core/        # Zero-DOM pure-TS columnar Float32Array engine, codecs (inc. Notion ELN), agentic diagnostics/cohort analysis, 20-tool Zod registry
+│   ├── mcp-server/       # STDIO + Streamable HTTP MCP server (25 tools w/ annotations & vision PNGs, 7 resources, 5 prompts) & :47831 WS bridge
+│   └── cli/              # Full-parity headless `flowcyto` CLI (analyze, compare, diagnose, notion, schema, 9-target install-agent)
 ├── apps/
 │   ├── web/              # React 19 + Tailwind v4 60fps Cytometry Studio (Web Workers, Canvas/WebGL2, Dark/Light themes, REPL, Cmd+K)
 │   └── desktop/          # Thin Tauri v2 native desktop shell (`org.flowcyto.desktop`, Rust vault, WS bridge, Rayon FCS/binning accel)

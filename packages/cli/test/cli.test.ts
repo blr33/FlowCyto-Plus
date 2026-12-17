@@ -274,7 +274,7 @@ describe('@flowcyto/cli E2E', () => {
     expect(fs.readFileSync(path.join(repoDir, 'SKILL.md'), 'utf8')).toContain('flowcyto-cytometry');
     expect(fs.readFileSync(path.join(repoDir, 'AGENTS.md'), 'utf8')).toContain('.flowcyto.json');
 
-    // Pre-populate existing configs for all 5 platforms to prove non-destructive merge + .bak creation
+    // Pre-populate existing configs for all 9 platforms to prove non-destructive merge + .bak creation
     const cfgDir = makeTmp('flowcyto-cli-agents-');
     const preFiles: Array<[string, string]> = [
       [path.join(cfgDir, 'claude-code', 'mcp.json'), JSON.stringify({ theme: 'dark', mcpServers: { existing: { command: 'foo' } } }, null, 2)],
@@ -282,6 +282,10 @@ describe('@flowcyto/cli E2E', () => {
       [path.join(cfgDir, 'codex', 'config.toml'), '# User comment\nmodel = "gpt-5"\n\n[mcp_servers.other]\ncommand = "other-mcp"\n'],
       [path.join(cfgDir, 'antigravity', 'mcp_config.json'), JSON.stringify({ mcpServers: { keepme: { command: 'baz' } } }, null, 2)],
       [path.join(cfgDir, 'chatgpt', 'flowcyto_connector.md'), '# My Existing ChatGPT Notes\nKeep this note.\n'],
+      [path.join(cfgDir, 'cursor', 'mcp.json'), JSON.stringify({ mcpServers: { c1: { command: 'cur' } } }, null, 2)],
+      [path.join(cfgDir, 'windsurf', 'mcp_config.json'), JSON.stringify({ mcpServers: { w1: { command: 'ws' } } }, null, 2)],
+      [path.join(cfgDir, 'gemini-cli', 'settings.json'), JSON.stringify({ mcpServers: { g1: { command: 'gem' } } }, null, 2)],
+      [path.join(cfgDir, 'vscode', 'mcp.json'), JSON.stringify({ servers: { existing: { type: 'stdio', command: 'vsc' } } }, null, 2)],
     ];
     for (const [fp, content] of preFiles) {
       fs.mkdirSync(path.dirname(fp), { recursive: true });
@@ -297,7 +301,7 @@ describe('@flowcyto/cli E2E', () => {
     const instRes = runFlowCyto(['install-agent', '--target', 'all', '--config-dir', cfgDir, '--json']);
     expect(instRes.status).toBe(0);
     const instJson = JSON.parse(instRes.stdout);
-    expect(instJson.results).toHaveLength(5);
+    expect(instJson.results).toHaveLength(9);
 
     for (const r of instJson.results) {
       expect(r.action).toBe('updated');
@@ -331,6 +335,11 @@ describe('@flowcyto/cli E2E', () => {
     const gpt = fs.readFileSync(preFiles[4][0], 'utf8');
     expect(gpt).toContain('Keep this note.');
     expect(gpt).toContain('http://127.0.0.1:47832/mcp');
+
+    const vsc = JSON.parse(fs.readFileSync(preFiles[8][0], 'utf8'));
+    expect(vsc.servers.existing.command).toBe('vsc');
+    expect(vsc.servers.flowcyto.type).toBe('stdio');
+    expect(vsc.servers.flowcyto.command).toBe('flowcyto-mcp');
   });
 
   it('returns deterministic exit code 2 on invalid commands or schema errors and works via symlinked bin', () => {
@@ -351,7 +360,7 @@ describe('@flowcyto/cli E2E', () => {
       timeout: 10_000,
     });
     expect(verRes.status).toBe(0);
-    expect(JSON.parse(verRes.stdout).version).toBe('0.1.2');
+    expect(JSON.parse(verRes.stdout).version).toBe('0.1.3');
   });
 
   it('supports cell-cycle, proliferation, bead-assay, compensation-aware stats/apply-template, gate --propose --fmo/--unstained, and 7-arg Git diff driver', () => {
@@ -477,5 +486,81 @@ describe('@flowcyto/cli E2E', () => {
     const gitDiffJson = JSON.parse(gitDiffRes.stdout);
     expect(gitDiffJson.equal).toBe(false);
     expect(gitDiffJson.addedGates).toContain('git_added_gate');
+  });
+
+  it('executes analyze, compare, diagnose, notion export, and schema commands cleanly', () => {
+    const tmp = makeTmp('flowcyto-cli-agentic-');
+    const pbmc = generatePbmcStarterBundle(400);
+    const healthyPath = path.join(tmp, 'PBMC_Healthy_Donor1.fcs');
+    const stimPath = path.join(tmp, 'PBMC_Stimulated_Donor1.fcs');
+    const wsPath = path.join(tmp, 'study.flowcyto.json');
+    fs.writeFileSync(healthyPath, pbmc.files['PBMC_Healthy_Donor1.fcs']);
+    fs.writeFileSync(stimPath, pbmc.files['PBMC_Stimulated_Donor1.fcs']);
+
+    const analyzeRes = runFlowCyto(['analyze', healthyPath, stimPath, '--workspace', wsPath, '--json']);
+    expect(analyzeRes.status).toBe(0);
+    const analyzeJson = JSON.parse(analyzeRes.stdout);
+    expect(analyzeJson.gateCount).toBeGreaterThanOrEqual(6);
+    expect(fs.existsSync(wsPath)).toBe(true);
+
+    const compareRes = runFlowCyto([
+      'compare',
+      healthyPath,
+      stimPath,
+      '--workspace',
+      wsPath,
+      '--baseline',
+      'Healthy',
+      '--treatment',
+      'Stimulated',
+      '--json',
+    ]);
+    expect(compareRes.status).toBe(0);
+    expect(JSON.parse(compareRes.stdout).topShifts.length).toBeGreaterThan(0);
+
+    const diagRes = runFlowCyto(['diagnose', healthyPath, '--json']);
+    expect(diagRes.status).toBe(0);
+    expect(JSON.parse(diagRes.stdout).score).toBeGreaterThan(0);
+
+    const mdOut = path.join(tmp, 'report.md');
+    const notionMdRes = runFlowCyto([
+      'notion',
+      'export',
+      healthyPath,
+      stimPath,
+      '--workspace',
+      wsPath,
+      '--title',
+      'CLI Notion Report',
+      '--out',
+      mdOut,
+      '--json',
+    ]);
+    expect(notionMdRes.status).toBe(0);
+    expect(fs.readFileSync(mdOut, 'utf8')).toContain('# CLI Notion Report');
+
+    const jsonOut = path.join(tmp, 'report.notion.json');
+    const notionJsonRes = runFlowCyto([
+      'notion',
+      'export',
+      healthyPath,
+      '--workspace',
+      wsPath,
+      '--format',
+      'json',
+      '--parent-page',
+      '1234567890abcdef1234567890abcdef',
+      '--out',
+      jsonOut,
+      '--json',
+    ]);
+    expect(notionJsonRes.status).toBe(0);
+    expect(JSON.parse(fs.readFileSync(jsonOut, 'utf8')).payload.parent.page_id).toBe(
+      '12345678-90ab-cdef-1234-567890abcdef',
+    );
+
+    const schemaRes = runFlowCyto(['schema', 'analyze_study', '--json']);
+    expect(schemaRes.status).toBe(0);
+    expect(JSON.parse(schemaRes.stdout).name).toBe('analyze_study');
   });
 });

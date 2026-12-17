@@ -1,0 +1,166 @@
+import { useState } from 'react';
+import type * as c from '@flowcyto/cyto-core';
+import { DesktopActions } from './DesktopActions';
+import { popout } from '../store/windowManager';
+import { useStudio } from '../store/workspaceStore';
+import { run } from '../store/compute';
+import { Icon, Modal, num } from './UI';
+
+export function AgentHubModal({ close }: { close: () => void }) {
+  const s = useStudio();
+  const [diag, setDiag] = useState<c.PanelDiagnosticsResult | null>(null);
+  const [cmp, setCmp] = useState<c.CohortComparisonResult | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const bioIndices = s.study.samples
+    .map((sample, i) => ({ sample, i }))
+    .filter((x) => x.sample.role === 'sample')
+    .map((x) => x.i);
+
+  async function runDiagnostics() {
+    setBusy(true);
+    try {
+      setDiag(await run('diagnose', s.study, s.index));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runCompare() {
+    if (bioIndices.length < 2) {
+      s.notify('Need at least 2 biological samples to compare');
+      return;
+    }
+    setBusy(true);
+    try {
+      const mid = Math.ceil(bioIndices.length / 2);
+      setCmp(await run('compare', s.study, s.index, bioIndices.slice(0, mid), bioIndices.slice(mid)));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function copyContextSnapshot() {
+    const payload = {
+      workspace: s.study.workspace.name,
+      activeSample: s.sample.name,
+      modality: s.data.modality,
+      events: s.data.eventCount,
+      activeGate: s.gate ? { id: s.gate.id, name: s.gate.name, type: s.gate.type, count: s.count(s.gate.id) } : null,
+      gateCount: s.gates.length,
+      channels: s.data.channels.map((ch) => ({ name: ch.name, stain: ch.stain })),
+      wsBridge: 'ws://127.0.0.1:47831',
+      mcpEndpoint: 'http://127.0.0.1:47832/mcp',
+    };
+    try {
+      await navigator.clipboard?.writeText(JSON.stringify(payload, null, 2));
+      s.notify('Copied AI agent context JSON');
+    } catch {
+      s.notify('AI context snapshot prepared');
+    }
+  }
+
+  return (
+    <Modal id="agent-hub-modal" title="AI Agent Hub & Diagnostics" close={close}>
+      <div className="row spread wrap">
+        <span className="bridge" style={{ marginLeft: 0 }}>
+          <i className={s.connected ? 'online' : ''} />
+          WS Bridge {s.connected ? 'connected' : 'offline'} · ws://127.0.0.1:47831
+        </span>
+        <span className="badge">25 MCP tools · Vision PNG · 9 agents</span>
+      </div>
+      <div className="agentCards">
+        <div className="agentCard">
+          <strong>Quick CLI / MCP Setup</strong>
+          <code>flowcyto install-agent --target all</code>
+          <code>flowcyto analyze *.fcs --workspace study.flowcyto.json --sync</code>
+          <code>flowcyto-mcp --http --port 47832</code>
+        </div>
+        <div className="row wrap">
+          <button type="button" className="primary" data-testid="run-panel-diagnostics" disabled={busy} onClick={() => void runDiagnostics()}>
+            <Icon name="ai" size={14} />
+            Run Panel Diagnostics
+          </button>
+          <button
+            type="button"
+            data-testid="run-cohort-compare"
+            disabled={busy || bioIndices.length < 2}
+            onClick={() => void runCompare()}
+          >
+            <Icon name="stats" size={14} />
+            Compare Cohort Samples
+          </button>
+          <button type="button" data-testid="copy-agent-context" onClick={() => void copyContextSnapshot()}>
+            <Icon name="console" size={14} />
+            Copy AI Context Snapshot
+          </button>
+        </div>
+      </div>
+
+      {diag && (
+        <section className="diagBox" data-testid="panel-diagnostics-result">
+          <div className="row spread">
+            <strong>
+              Panel Health · {diag.sampleName} ({diag.modality})
+            </strong>
+            <span className={'diagBadge ' + diag.status}>
+              {diag.status.toUpperCase()} · {diag.score}/100
+            </span>
+          </div>
+          {diag.issues.length === 0 ? (
+            <p className="good">All margin, spillover, transform, and control audits passed cleanly.</p>
+          ) : (
+            <div className="list">
+              {diag.issues.map((iss, i) => (
+                <div className="proposal" key={i}>
+                  <div className="row spread">
+                    <strong>{iss.channel ?? iss.category}</strong>
+                    <code>{iss.severity.toUpperCase()}</code>
+                  </div>
+                  <p>
+                    {iss.message} — {iss.recommendation}
+                  </p>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {cmp && (
+        <section className="diagBox" data-testid="cohort-compare-result">
+          <strong>Cohort Population Shifts</strong>
+          <div className="tableScroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Population</th>
+                  <th>Baseline %</th>
+                  <th>Treatment %</th>
+                  <th>Δ</th>
+                  <th>log2 FC</th>
+                </tr>
+              </thead>
+              <tbody>
+                {cmp.topShifts.slice(0, 8).map((sh) => (
+                  <tr key={sh.gateId}>
+                    <td>{sh.gateName}</td>
+                    <td>{num(sh.baselineMeanPct, 2)}%</td>
+                    <td>{num(sh.treatmentMeanPct, 2)}%</td>
+                    <td>
+                      {sh.deltaPctParent >= 0 ? '+' : ''}
+                      {num(sh.deltaPctParent, 2)}%
+                    </td>
+                    <td>{sh.log2FoldChange === null ? '—' : num(sh.log2FoldChange, 2)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {window.__TAURI__ && !popout && <DesktopActions />}
+    </Modal>
+  );
+}

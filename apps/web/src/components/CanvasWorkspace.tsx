@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect } from 'react';
+import { useState, useMemo, useEffect, useRef } from 'react';
 import {
   defaultTransformForChannel,
   resolveChannelIndex,
@@ -11,6 +11,7 @@ import { useStudio, viewFor, type Drawing } from '../store/workspaceStore';
 import { useResult, run } from '../store/compute';
 import { AxisScale, GateInspector } from './GateInspector';
 import { CytoPlot, isGateCompatible } from './plots/CytoPlot';
+import { isGateDragging } from './plots/GateOverlay';
 import { Channel, Icon, num, pct } from './UI';
 import type { View } from '../workers/engine';
 
@@ -23,22 +24,39 @@ const modes = {
   ridge: 'Ridge / Joyplot',
 };
 const tools: Drawing[] = ['select', 'polygon', 'rectangle', 'ellipse', 'quadrant', 'range'];
+const toolLabels: Record<Drawing, string> = {
+  select: 'Select / Drag (V)',
+  polygon: 'Polygon (P)',
+  rectangle: 'Rectangle (R)',
+  ellipse: 'Ellipse (E)',
+  quadrant: 'Quadrant (Q)',
+  range: '1D Range (G)',
+};
+
 function Ribbon() {
   const s = useStudio(),
     { qc, highlight, setHighlight } = s;
   const [hover, setHover] = useState<number>();
+  const [collapsed, setCollapsed] = useState(false);
   const bin = qc.bins[hover ?? highlight ?? -1];
   const max = Math.max(...qc.bins.map((b) => b.flowRate), 0.0001);
   return (
     <section
-      className="ribbon card"
+      className={'ribbon card' + (collapsed ? ' collapsed' : '')}
       title="PeacoQC-style equal-event bins · acquisition time in instrument units"
     >
       <div className="row spread">
         <div className="row">
-          <Icon name="pulse" />
-          <strong>Flow-rate QC</strong>
-          <span className="smallText">PeacoQC-style</span>
+          <button
+            type="button"
+            className="flat"
+            aria-label={collapsed ? 'Expand QC timeline' : 'Collapse QC timeline'}
+            onClick={() => setCollapsed(!collapsed)}
+          >
+            <Icon name={collapsed ? 'right' : 'down'} size={13} />
+            <Icon name="pulse" size={14} />
+            <strong>Flow-rate QC</strong>
+          </button>
           <span className={qc.flaggedBinCount ? 'warn' : 'good'}>
             {qc.flaggedBinCount} / {qc.totalBins} bins flagged
           </span>
@@ -64,27 +82,31 @@ function Ribbon() {
           Exclude flagged events
         </label>
       </div>
-      <div className="bars" onMouseLeave={() => setHover(undefined)}>
-        {qc.bins.map((b, i) => (
-          <button
-            key={i}
-            title={'Bin ' + (i + 1) + ' · ' + num(b.startTime) + '–' + num(b.endTime)}
-            aria-label={'QC bin ' + (i + 1)}
-            className={(b.flagged ? 'flagged ' : '') + (highlight === i ? 'pin' : '')}
-            onMouseEnter={() => setHover(i)}
-            onClick={() => setHighlight(highlight === i ? undefined : i)}
-          >
-            <i style={{ height: Math.max(5, (b.flowRate / max) * 100) + '%' }} />
-          </button>
-        ))}
-      </div>
-      <div className="row spread">
-        {[0, 0.25, 0.5, 0.75, 1].map((f) => (
-          <code key={f}>
-            {num(qc.bins[Math.round((qc.totalBins - 1) * f)]?.[f === 1 ? 'endTime' : 'startTime'])}
-          </code>
-        ))}
-      </div>
+      {!collapsed && (
+        <>
+          <div className="bars" onMouseLeave={() => setHover(undefined)}>
+            {qc.bins.map((b, i) => (
+              <button
+                key={i}
+                title={'Bin ' + (i + 1) + ' · ' + num(b.startTime) + '–' + num(b.endTime)}
+                aria-label={'QC bin ' + (i + 1)}
+                className={(b.flagged ? 'flagged ' : '') + (highlight === i ? 'pin' : '')}
+                onMouseEnter={() => setHover(i)}
+                onClick={() => setHighlight(highlight === i ? undefined : i)}
+              >
+                <i style={{ height: Math.max(5, (b.flowRate / max) * 100) + '%' }} />
+              </button>
+            ))}
+          </div>
+          <div className="row spread">
+            {[0, 0.25, 0.5, 0.75, 1].map((f) => (
+              <code key={f}>
+                {num(qc.bins[Math.round((qc.totalBins - 1) * f)]?.[f === 1 ? 'endTime' : 'startTime'])}
+              </code>
+            ))}
+          </div>
+        </>
+      )}
     </section>
   );
 }
@@ -92,19 +114,26 @@ function Ribbon() {
 function History() {
   const s = useStudio();
   return (
-    <>
-      <button title="Undo" aria-label="Undo" disabled={!s.history.past.length} onClick={() => s.travel()}>
-        <Icon name="undo" />
+    <div className="row" style={{ gap: 2 }}>
+      <button
+        className="flat iconOnly"
+        title="Undo (⌘Z)"
+        aria-label="Undo"
+        disabled={!s.history.past.length}
+        onClick={() => s.travel()}
+      >
+        <Icon name="undo" size={15} />
       </button>
       <button
-        title="Redo"
+        className="flat iconOnly"
+        title="Redo (⇧⌘Z)"
         aria-label="Redo"
         disabled={!s.history.future.length}
         onClick={() => s.travel(true)}
       >
-        <Icon name="redo" />
+        <Icon name="redo" size={15} />
       </button>
-    </>
+    </div>
   );
 }
 
@@ -112,7 +141,7 @@ function AutoGate() {
   const s = useStudio();
   return (
     <button className="primary" data-testid="ai-propose-gates" onClick={s.propose}>
-      <Icon name="ai" /> Auto-Gate
+      <Icon name="ai" size={14} /> Auto-Gate
     </button>
   );
 }
@@ -148,11 +177,13 @@ function WindowHeader() {
       <History />
       <AutoGate />
       <button
+        className="flat iconOnly"
         data-testid="theme-toggle"
+        aria-label={s.light ? 'Dark Mode' : 'Light Mode'}
         title={s.light ? 'Dark Mode' : 'Light Mode'}
         onClick={() => s.setLight(!s.light)}
       >
-        <Icon name={s.light ? 'moon' : 'sun'} />
+        <Icon name={s.light ? 'moon' : 'sun'} size={15} />
       </button>
     </div>
   );
@@ -168,7 +199,7 @@ function Breadcrumbs() {
       {path.map((g) => (
         <span className="row" key={g.id}>
           <Icon name="right" size={11} />
-          <button onDoubleClick={() => s.openPlot(g.id)} onClick={() => s.select(g.id)}>
+          <button onDoubleClick={() => s.drillGate(g.id)} onClick={() => s.select(g.id)}>
             {g.name}
           </button>
         </span>
@@ -202,14 +233,22 @@ function WorkspaceHeader({ grid, toggle }: { grid: boolean; toggle: () => void }
         <h1 className="truncate">{s.sample.name}</h1>
         <Breadcrumbs />
       </div>
-      <div className="row">
+      <div className="row" style={{ gap: 6 }}>
         <History />
-        <button title="Toggle progression grid" data-testid="grid-toggle" onClick={toggle}>
-          <Icon name={grid ? 'grid' : 'focus'} />
+        <button
+          className="flat"
+          title="Zen focus mode (Z)"
+          aria-label="Zen focus mode"
+          onClick={() => s.setZen(!s.zen)}
+        >
+          <Icon name="expand" size={14} />
+        </button>
+        <button className="flat" title="Toggle progression grid" data-testid="grid-toggle" onClick={toggle}>
+          <Icon name={grid ? 'grid' : 'focus'} size={15} />
           {grid ? '2 × 3' : '2 × 2'}
         </button>
-        <button data-testid="popout-strategy" onClick={s.openStrategy}>
-          Pop Out Strategy <Icon name="popout" />
+        <button className="flat" data-testid="popout-strategy" onClick={s.openStrategy}>
+          Strategy <Icon name="popout" size={14} />
         </button>
         <AutoGate />
       </div>
@@ -225,11 +264,24 @@ function Options({ ctrl }: { ctrl: boolean }) {
     setView({ ...v, [k]: ch, ['t' + k]: t });
   }
   return (
-    <div className="row options card">
-      <Channel axis="X" ds={data} value={v.x} onChange={(a) => axis('x', a)} />
-      <AxisScale axis="x" />
-      <Channel axis="Y" ds={data} value={v.y} onChange={(a) => axis('y', a)} />
-      <AxisScale axis="y" />
+    <div className="row options">
+      <div className="axisPair">
+        <Channel axis="X" ds={data} value={v.x} onChange={(a) => axis('x', a)} />
+        <AxisScale axis="x" />
+      </div>
+      <button
+        type="button"
+        className="flat iconOnly swapBtn"
+        title="Swap X and Y axes (X)"
+        aria-label="Swap axes"
+        onClick={s.swapAxes}
+      >
+        <Icon name="swap" size={14} />
+      </button>
+      <div className="axisPair">
+        <Channel axis="Y" ds={data} value={v.y} onChange={(a) => axis('y', a)} />
+        <AxisScale axis="y" />
+      </div>
       <select
         aria-label="Plot type"
         data-testid="plot-type"
@@ -339,9 +391,13 @@ function Progression({ grid = false }: { grid?: boolean }) {
               }
             }}
             onClick={focus}
+            onDoubleClick={(e) => {
+              e.stopPropagation();
+              open();
+            }}
           >
             <div className="row plotHeader">
-              <strong className="truncate" title={title} onDoubleClick={strategy ? open : undefined}>
+              <strong className="truncate" title={title}>
                 {title}
               </strong>
               <code className="ml-auto">
@@ -356,7 +412,7 @@ function Progression({ grid = false }: { grid?: boolean }) {
                   open();
                 }}
               >
-                <Icon name="popout" size={15} />
+                <Icon name="popout" size={14} />
               </button>
             </div>
             <CytoPlot v={view} gate={g} lut={lut} small />
@@ -374,8 +430,10 @@ function Metrics() {
   const y = data.columns[resolveChannelIndex(data, v.y)];
   const selected = s.mask(gate?.id);
   const ready = !!s.ev && (!gate || !!selected);
+  const cachedMfi = useRef<[number, number]>([NaN, NaN]);
   const [mx, my] = useMemo(() => {
     if (!ready) return [NaN, NaN];
+    if (isGateDragging()) return cachedMfi.current;
     let sumX = 0,
       sumY = 0,
       n = 0;
@@ -385,7 +443,9 @@ function Metrics() {
         sumY += y[i];
         n++;
       }
-    return [sumX / n, sumY / n];
+    const next: [number, number] = [sumX / n, sumY / n];
+    cachedMfi.current = next;
+    return next;
   }, [x, y, selected, ready]);
   const count = s.count(gate?.id);
   return (
@@ -433,13 +493,44 @@ function PlotHeader() {
 
   return (
     <div className="row plotHeader">
+      {s.zen && !popout && (
+        <button
+          type="button"
+          className="flat"
+          title="Exit Zen mode (Esc / Z)"
+          onClick={() => s.setZen(false)}
+        >
+          <Icon name="back" size={14} /> Exit Zen
+        </button>
+      )}
       <strong
         title="Double-click to open this population"
         className="truncate"
-        onDoubleClick={() => s.openPlot(s.gateId, v)}
+        onDoubleClick={() => s.openPlot(s.gateId, v, s.index, s.drilled)}
       >
         {gate?.name ?? 'All Events'}
       </strong>
+      {s.drilled && gate ? (
+        <button
+          type="button"
+          className="flat drillBadge"
+          title="Currently viewing this subset · click to step back to parent"
+          onClick={() => s.select(gate.id, gates, v, false)}
+        >
+          Subset · ← Parent
+        </button>
+      ) : (
+        gate && (
+          <button
+            type="button"
+            className="flat drillAction"
+            title="Inspect events inside this gate (or double-click gate on plot)"
+            onClick={() => s.drillGate(gate.id, true)}
+          >
+            Enter Subset
+          </button>
+        )
+      )}
       {customView && (
         <button className="flat" onClick={() => setView(native)}>
           Reset axes
@@ -464,52 +555,48 @@ function PlotHeader() {
       )}
       <div className="ml-auto" />
       <GateInspector key={s.gateId} />
-      <div className="row tools">
+      <div className="row tools" role="toolbar" aria-label="Gate tools">
         {tools.map((t) => (
           <button
             key={t}
             data-testid={'tool-' + t}
             className={s.tool === t ? 'active' : ''}
-            title={t === 'range' ? '1D range' : t === 'select' ? 'Select / Drag' : t}
+            title={toolLabels[t]}
             aria-label={t}
-            onClick={() => {
-              if (t !== 'range' && t !== 'select' && ['ridge', 'histogram'].includes(v.type)) {
-                s.notify('Choose a 2D plot to draw a ' + t + ' gate. Range gates work on this plot.');
-                return;
-              }
-              s.setTool(t);
-            }}
+            onClick={() => s.setTool(t)}
           >
-            <Icon name={t} size={17} />
+            <Icon name={t} size={15} />
           </button>
         ))}
-        <button
-          data-testid="delete-gate"
-          title={gate?.type === 'quadrant' ? 'Delete linked quadrants' : 'Delete gate'}
-          disabled={!gate}
-          onClick={s.remove}
-        >
-          <Icon name="trash" />
-        </button>
       </div>
+      <span className="toolSep" aria-hidden />
+      <button
+        className="flat deleteBtn"
+        data-testid="delete-gate"
+        title={gate?.type === 'quadrant' ? 'Delete linked quadrants (Del)' : 'Delete gate (Del)'}
+        disabled={!gate}
+        onClick={s.remove}
+      >
+        <Icon name="trash" size={15} />
+      </button>
 
       {popout ? (
         <button
           data-testid="popout-child"
           aria-label="Open Child Window"
           title={'Open Child Window · ' + (child?.name ?? gate?.name ?? 'All Events')}
-          onClick={() => (child ? s.openPlot(child.id) : s.openPlot(s.gateId, v))}
+          onClick={() => (child ? s.openPlot(child.id) : s.openPlot(s.gateId, v, s.index, true))}
         >
-          Pop Out Child <Icon name="popout" />
+          Pop Out Child <Icon name="popout" size={14} />
         </button>
       ) : (
         <button
           className="flat popButton"
           data-testid="popout-primary"
           title="Pop out graph"
-          onClick={() => s.openPlot(s.gateId, v)}
+          onClick={() => s.openPlot(s.gateId, v, s.index, s.drilled)}
         >
-          <Icon name="popout" />
+          <Icon name="popout" size={15} />
         </button>
       )}
     </div>
@@ -536,8 +623,8 @@ export function CanvasWorkspace() {
           <code className="ml-auto" data-testid="gate-count">
             {num(s.count(s.gateId))} events
           </code>
-          <button onClick={() => s.openPlot(s.gateId, s.view)}>
-            Open Graph <Icon name="popout" />
+          <button onClick={() => s.openPlot(s.gateId, s.view, s.index, s.drilled)}>
+            Open Graph <Icon name="popout" size={14} />
           </button>
         </div>
         <Progression grid />
@@ -548,9 +635,9 @@ export function CanvasWorkspace() {
       className={popout ? 'graphWindow' : 'workspace'}
       data-testid={popout ? 'popout-graph-window' : undefined}
     >
-      <WorkspaceHeader grid={grid} toggle={() => setGrid(!grid)} />
-      <Options ctrl={!!ctrl} />
-      <div className={'plots ' + (grid ? 'six' : '')}>
+      {!s.zen && <WorkspaceHeader grid={grid} toggle={() => setGrid(!grid)} />}
+      {!s.zen && <Options ctrl={!!ctrl} />}
+      <div className={'plots ' + (grid && !s.zen ? 'six' : '')}>
         <section className="card primaryPlot">
           <PlotHeader />
           <CytoPlot
@@ -566,13 +653,18 @@ export function CanvasWorkspace() {
           {s.tool !== 'select' ? (
             <div className="drawHint">
               {s.tool === 'polygon'
-                ? 'Click vertices, double-click to close'
+                ? 'Click vertices · Backspace undoes · Click start vertex to close'
                 : s.tool === 'quadrant'
                   ? 'Click to split into Q1–Q4'
                   : 'Drag to draw'}{' '}
               · Child of{' '}
               {(() => {
-                const parentId = isGateCompatible(data, gate, v) ? (gate?.parentId ?? null) : (gate?.id ?? null);
+                const parentId =
+                  s.drilled && gate
+                    ? gate.id
+                    : isGateCompatible(data, gate, v)
+                      ? (gate?.parentId ?? null)
+                      : (gate?.id ?? null);
                 return parentId ? (s.gates.find((g) => g.id === parentId)?.name ?? 'All Events') : 'All Events';
               })()}{' '}
               · Esc cancels
@@ -581,9 +673,9 @@ export function CanvasWorkspace() {
             <Metrics />
           )}
         </section>
-        {!popout && <Progression grid={grid} />}
+        {!popout && !s.zen && <Progression grid={grid} />}
       </div>
-      {!popout && <Ribbon />}
+      {!popout && !s.zen && <Ribbon />}
     </div>
   );
 }

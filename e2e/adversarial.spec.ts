@@ -373,3 +373,131 @@ test('pop-out child button cascades windows, hides Import/Migrate in pop-out pal
     }),
   ]);
 });
+
+test('multi-gate rendering stays visible across tools and supports click-to-select & subset drill-down', async ({
+  page,
+}) => {
+  await page.getByTestId('gate-ai_t_cells').click();
+  const overlay = page.getByTestId('primary-plot').locator('.gateOverlay');
+  await expect(overlay.locator('[data-sibling-id="ai_b_cells"]')).toHaveCount(1);
+  await expect(page.getByTestId('pill-ai_b_cells')).toBeVisible();
+
+  // Sibling gates remain visible while a drawing tool is selected
+  await page.keyboard.press('r');
+  await expect(page.getByTestId('tool-rectangle')).toHaveClass(/active/);
+  await expect(overlay.locator('[data-sibling-id="ai_b_cells"]')).toHaveCount(1);
+  await page.keyboard.press('Escape');
+
+  // Single-click sibling gate pill switches selection directly on the plot
+  await page.getByTestId('pill-ai_b_cells').click();
+  await expect(page.getByTestId('gate-ai_b_cells')).toHaveClass(/active/);
+
+  // Double-clicking a branching gate (T Cells) drills into its subset on child axes (CD4 x CD8)
+  const [branchPop] = await Promise.all([
+    page.waitForEvent('popup'),
+    page.getByTestId('pill-ai_t_cells').dblclick(),
+  ]);
+  await expect(branchPop.getByTestId('popout-graph-window')).toBeVisible();
+  await expect(branchPop.getByLabel('Population', { exact: true })).toHaveValue('ai_cd4_t');
+  await expect(branchPop.locator('[data-sibling-id="ai_cd8_t"]')).toHaveCount(1);
+
+  // Double-clicking leaf gate (CD8+) drills strictly into CD8+ subset events
+  const cd8Count = (await branchPop.getByTestId('pill-ai_cd8_t').innerText()).trim();
+  expect(cd8Count).toContain('%');
+  const [leafPop] = await Promise.all([
+    branchPop.waitForEvent('popup'),
+    branchPop.getByTestId('pill-ai_cd8_t').dblclick(),
+  ]);
+  await expect(leafPop).toHaveURL(/drill=1/);
+  await expect(leafPop.getByLabel('Population', { exact: true })).toHaveValue('ai_cd8_t');
+  await expect(leafPop.getByTestId('gate-count')).not.toHaveText('0');
+  const leafCount = (await leafPop.getByTestId('gate-count').innerText()).replace(/,/g, '');
+  await expect(leafPop.locator('canvas')).toHaveAttribute('data-events', leafCount);
+  await leafPop.close();
+  await branchPop.close();
+});
+
+test('supports single-key shortcuts, Space peek, sample flipbook, clickable quadrants, and Cmd+K font preset', async ({
+  page,
+}) => {
+  // Clickable .quad corner badge switches active quadrant immediately
+  await page.locator('.primaryPlot .quad.Q2').click();
+  await expect(page.getByTestId('gate-ai_cd4_naive')).toHaveClass(/active/);
+
+  // Space peek temporarily hides .gateOverlay
+  const overlay = page.getByTestId('primary-plot').locator('.gateOverlay');
+  await page.locator('h1').click();
+  await page.keyboard.down(' ');
+  await expect(overlay).toHaveClass(/peeking/);
+  await page.keyboard.up(' ');
+  await expect(overlay).not.toHaveClass(/peeking/);
+
+  // Axis swap hotkey X
+  const xBefore = await page.getByLabel('X channel').inputValue();
+  const yBefore = await page.getByLabel('Y channel').inputValue();
+  await page.keyboard.press('x');
+  await expect(page.getByLabel('X channel')).toHaveValue(yBefore);
+  await expect(page.getByLabel('Y channel')).toHaveValue(xBefore);
+
+  // Sample flipbook ]
+  await page.keyboard.press(']');
+  await expect(page.getByTestId('sample-1')).toHaveClass(/active/);
+
+  // Zen mode Z and Esc exit
+  await page.keyboard.press('z');
+  await expect(page.locator('.app')).toHaveClass(/zen/);
+  await page.keyboard.press('Escape');
+  await expect(page.locator('.app')).not.toHaveClass(/zen/);
+
+  // Cmd+K typography preset switch
+  await page.keyboard.press('Meta+k');
+  const search = page.getByTestId('command-palette').getByRole('searchbox');
+  await search.fill('IBM Plex');
+  await search.press('Enter');
+  await expect(page.locator('html')).toHaveAttribute('data-font-preset', 'plex');
+});
+
+test('supports Notion ELN export modal, live ?embed=notion view, and AI Agent Hub diagnostics & compare', async ({
+  page,
+}) => {
+  // 1. Open Notion modal from Stats & Assays
+  await page.getByTestId('tab-stats').click();
+  await page.getByTestId('export-notion').click();
+  const notionModal = page.getByTestId('notion-modal');
+  await expect(notionModal).toBeVisible();
+  await expect(notionModal.locator('.notionPreview')).toContainText('# ');
+  await expect(notionModal.locator('.notionPreview')).toContainText('## Gating Hierarchy');
+  await notionModal.getByTestId('notion-copy-embed').click();
+  await notionModal.getByRole('button', { name: 'Close' }).click();
+  await expect(notionModal).toHaveCount(0);
+
+  // 2. Open AI Agent Hub from footer bridge button and run diagnostics + cohort comparison
+  await page.getByTestId('agent-hub-btn').click();
+  const hub = page.getByTestId('agent-hub-modal');
+  await expect(hub).toBeVisible();
+  await hub.getByTestId('run-panel-diagnostics').click();
+  await expect(hub.getByTestId('panel-diagnostics-result')).toContainText('/100');
+  await hub.getByTestId('run-cohort-compare').click();
+  await expect(hub.getByTestId('cohort-compare-result')).toContainText('Cohort Population Shifts');
+  await hub.getByTestId('copy-agent-context').click();
+  await hub.getByRole('button', { name: 'Close' }).click();
+
+  // 3. Bio/Cyto Console quick agentic commands
+  await page.getByTestId('repl-toggle').click();
+  await page.getByTestId('repl-drawer').getByRole('button', { name: 'diagnose_panel' }).click();
+  await expect(page.getByTestId('repl-drawer').locator('.answer')).toContainText('diagnose_panel');
+  await page.getByTestId('repl-drawer').getByRole('button', { name: 'compare_samples' }).click();
+  await expect(page.getByTestId('repl-drawer').locator('.answer')).toContainText('compare_samples');
+  await page.getByTestId('repl-toggle').click();
+
+  // 4. Chromeless live ?embed=notion mode
+  await page.goto('/?embed=notion&fixture=pbmc&sample=0&gate=ai_t_cells');
+  const embed = page.getByTestId('notion-embed-view');
+  await expect(embed).toBeVisible();
+  await expect(embed.getByTestId('gate-count')).toContainText('%');
+  const embedCanvas = embed.locator('canvas');
+  await expect(embedCanvas).toHaveCount(1);
+  await expect(embedCanvas).toHaveAttribute('data-events', /\d+/);
+  await embed.getByLabel('Population', { exact: true }).selectOption('ai_b_cells');
+  await expect(embed.getByTestId('gate-count')).toContainText('16.0%');
+});

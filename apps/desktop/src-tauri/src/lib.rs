@@ -20,7 +20,7 @@ pub const MAX_OPEN_PLOT_WINDOWS: usize = 12;
 pub const MAX_PLOT_QUERY_LEN: usize = 2048;
 
 const ALLOWED_PLOT_QUERY_KEYS: &[&str] = &[
-    "view", "mode", "sample", "session", "opener", "gate", "x", "y", "type", "tx", "ty",
+    "view", "mode", "sample", "session", "opener", "gate", "drill", "x", "y", "type", "tx", "ty",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -165,6 +165,9 @@ fn is_forbidden_vault_root_str(raw: &str) -> bool {
         "/boot",
         "/dev",
         "/proc",
+        "/run",
+        "/srv",
+        "/snap",
         "/sys",
         "/root",
         "/library",
@@ -658,6 +661,52 @@ pub mod commands {
         }
     }
 
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    #[serde(rename_all = "camelCase")]
+    pub struct PlatformInfo {
+        pub os: String,
+        pub arch: String,
+        pub version: String,
+        pub display_server: String,
+    }
+
+    pub fn detect_display_server() -> String {
+        if let Ok(session) = std::env::var("XDG_SESSION_TYPE") {
+            let trimmed = session.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            return "wayland".to_string();
+        }
+        if std::env::var_os("DISPLAY").is_some() {
+            return "x11".to_string();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            return "cocoa".to_string();
+        }
+        #[cfg(target_os = "windows")]
+        {
+            return "win32".to_string();
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            "headless".to_string()
+        }
+    }
+
+    #[tauri::command]
+    pub fn get_platform_info() -> PlatformInfo {
+        PlatformInfo {
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            display_server: detect_display_server(),
+        }
+    }
+
     #[tauri::command]
     pub fn get_opened_files(
         window: tauri::WebviewWindow,
@@ -885,6 +934,7 @@ pub fn run() {
                 commands::read_opened_file,
                 commands::open_plot_window,
                 commands::sync_window_state,
+                commands::get_platform_info,
             ])
             .build(tauri::generate_context!())
             .expect("error while building FlowCyto desktop application");
@@ -968,11 +1018,16 @@ mod tests {
             "icons/32x32.png",
             "icons/128x128.png",
             "icons/128x128@2x.png",
+            "icons/icon.png",
             "icons/icon.icns",
             "icons/icon.ico",
         ] {
             assert!(icons.contains(&required), "missing icon {required}");
         }
+        assert_eq!(conf["bundle"]["category"].as_str(), Some("Medical"));
+        assert!(conf["bundle"]["linux"]["deb"]["depends"].is_array());
+        assert!(conf["bundle"]["linux"]["rpm"].is_object());
+        assert!(conf["bundle"]["linux"]["appimage"].is_object());
 
         let exts: Vec<&str> = conf["bundle"]["fileAssociations"]
             .as_array()
@@ -1044,6 +1099,9 @@ mod tests {
             "/etc",
             "/usr",
             "/usr/local",
+            "/run",
+            "/srv",
+            "/snap",
             "/Users",
             "/tmp",
             "/private/tmp",
@@ -1327,7 +1385,7 @@ mod tests {
             path,
             PathBuf::from("index.html?view=popout&sample=0&gate=cd4")
         );
-        let full_query = "view=popout&mode=plot&sample=0&session=abc-123&opener=def-456&gate=g1&x=FSC-A&y=CD3%2FFITC&type=density&tx=%7B%22kind%22%3A%22linear%22%7D&ty=%7B%22kind%22%3A%22asinh%22%7D";
+        let full_query = "view=popout&mode=plot&sample=0&session=abc-123&opener=def-456&gate=g1&drill=1&x=FSC-A&y=CD3%2FFITC&type=density&tx=%7B%22kind%22%3A%22linear%22%7D&ty=%7B%22kind%22%3A%22asinh%22%7D";
         assert!(commands::build_plot_window_path(full_query).is_ok());
         assert_eq!(
             commands::build_plot_window_path("").unwrap(),

@@ -4,7 +4,7 @@ import * as c from '@flowcyto/cyto-core';
 import { useStudio } from '../store/workspaceStore';
 import { run, useResult } from '../store/compute';
 
-import { Channel, num, save } from './UI';
+import { Channel, Icon, num, save } from './UI';
 
 const headers = [
   'Population',
@@ -55,13 +55,18 @@ function Assays({ cycle: a, proliferation: b, beads }: Result) {
             Division index {num(b.divisionIndex, 2)} · Proliferation index {num(b.proliferationIndex, 2)} ·{' '}
             {num(b.percentDivided, 1)}% divided
           </p>
-          {b.generations.map((g) => (
-            <div className="barRow" key={g.generation}>
-              G{g.generation}
-              <meter value={g.fraction} max={Math.max(...b.generations.map((q) => q.fraction))} />
-              <code>{num(100 * g.fraction, 1)}%</code>
-            </div>
-          ))}
+          {b.generations.map((g) => {
+            const maxFrac = Math.max(...b.generations.map((q) => q.fraction), 1e-6);
+            return (
+              <div className="barRow" key={g.generation}>
+                G{g.generation}
+                <div className="microBar" role="progressbar" aria-valuenow={g.fraction} aria-valuemax={maxFrac}>
+                  <i style={{ width: Math.min(100, (g.fraction / maxFrac) * 100) + '%' }} />
+                </div>
+                <code>{num(100 * g.fraction, 1)}%</code>
+              </div>
+            );
+          })}
         </section>
       </div>
     );
@@ -89,7 +94,14 @@ function Assays({ cycle: a, proliferation: b, beads }: Result) {
                 <td>{num(a.peMedian)}</td>
                 <td>{num(a.peGMFI)}</td>
                 <td>
-                  <meter value={a.peMedian} max={Math.max(...beads.analytes.map((x) => x.peMedian))} />
+                  {(() => {
+                    const maxPe = Math.max(...beads.analytes.map((x) => x.peMedian), 1);
+                    return (
+                      <div className="microBar" role="progressbar" aria-valuenow={a.peMedian} aria-valuemax={maxPe}>
+                        <i style={{ width: Math.min(100, (a.peMedian / maxPe) * 100) + '%' }} />
+                      </div>
+                    );
+                  })()}
                 </td>
               </tr>
             ))}
@@ -240,6 +252,10 @@ export function StatsAndAssaysView() {
                 {k}
               </button>
             ))}
+            <button data-testid="export-notion" onClick={() => s.setDialog('notion')}>
+              <Icon name="export" size={14} />
+              Notion Report
+            </button>
           </div>
           {value ? (
             <>

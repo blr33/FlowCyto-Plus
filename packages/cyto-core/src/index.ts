@@ -7,6 +7,7 @@ export * from './gating.js';
 export * from './stats.js';
 export * from './assays.js';
 export * from './dimred.js';
+export * from './agentic.js';
 export * from './tools.js';
 
 export * from './codecs/xml.js';
@@ -18,3 +19,4 @@ export * from './codecs/wsp.js';
 export * from './codecs/matrices.js';
 export * from './codecs/workspace.js';
 export * from './codecs/export.js';
+export * from './codecs/notion.js';

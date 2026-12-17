@@ -4,21 +4,29 @@ import http from 'node:http';
 import path from 'node:path';
 import readline from 'node:readline';
 import {
+  analyzeStudy,
+  compareSamples,
+  computePopulationStats,
   createEmptyWorkspace,
   CYTO_TOOL_NAMES,
   CYTO_TOOLS,
+  diagnosePanel,
   evaluateGateDag,
   executeCytoTool,
   parseFcs,
   parseLmd,
   parseWorkspaceJson,
+  publishReportToNotion,
   resolveChannelIndex,
+  runTimeSeriesQc,
   serializeWorkspaceJson,
   TOOL_SCHEMAS,
   type ColormapName,
   type CytoToolContext,
   type CytoToolName,
   type FcsDataset,
+  type NotionPlotAttachment,
+  type NotionReportInput,
 } from '@flowcyto/cyto-core';
 import {
   BUILTIN_FLUOROPHORES,
@@ -62,13 +70,15 @@ export interface McpServerOptions {
   workspaceRoot?: string;
   wsBridge?: WsBridgeBroadcaster;
   preloadStarterFixture?: boolean;
+  notionFetch?: typeof fetch;
 }
 
 export type WorkspaceMcpToolName =
   | 'list_files'
   | 'load_folder'
   | 'load_workspace'
-  | 'save_workspace';
+  | 'save_workspace'
+  | 'notion_publish';
 
 export type AllMcpToolName = CytoToolName | WorkspaceMcpToolName;
 
@@ -77,6 +87,7 @@ export const WORKSPACE_TOOL_NAMES: readonly WorkspaceMcpToolName[] = [
   'load_folder',
   'load_workspace',
   'save_workspace',
+  'notion_publish',
 ] as const;
 
 export const ALL_MCP_TOOL_NAMES: readonly AllMcpToolName[] = [
@@ -93,6 +104,8 @@ const WORKSPACE_TOOL_DESCRIPTIONS: Record<WorkspaceMcpToolName, string> = {
     'Load a .flowcyto.json workspace file from inside the workspace root into the active MCP session.',
   save_workspace:
     'Atomically persist the active MCP session workspace to a .flowcyto.json or .flowcyto file inside the workspace root.',
+  notion_publish:
+    'Publish or append a rich Notion ELN cytometry report (callout, stats tables, optional PNG figures) using NOTION_TOKEN or FLOWCYTO_NOTION_TOKEN env vars.',
 };
 
 const WORKSPACE_TOOL_SCHEMAS: Record<WorkspaceMcpToolName, Record<string, unknown>> = {
@@ -123,6 +136,26 @@ const WORKSPACE_TOOL_SCHEMAS: Record<WorkspaceMcpToolName, Record<string, unknow
       filePath: { type: 'string', description: 'Workspace-contained destination path ending in .flowcyto.json or .flowcyto' },
     },
     required: ['filePath'],
+  },
+  notion_publish: {
+    type: 'object',
+    properties: {
+      sampleId: { type: 'string', description: 'Loaded sample ID (defaults to active sample)' },
+      title: { type: 'string', description: 'Notion report page/section title' },
+      parentPageId: { type: 'string', description: 'Target Notion Parent Page UUID (mutually exclusive with databaseId/appendToPageId)' },
+      databaseId: { type: 'string', description: 'Target Notion Database UUID (creates typed ELN row + report body)' },
+      appendToPageId: { type: 'string', description: 'Existing Notion Page UUID to append this report to' },
+      includePlots: { type: 'boolean', description: 'Render and upload key 512x512 gating PNG plots to Notion (default true)' },
+      includeDiagnostics: { type: 'boolean', description: 'Include panel diagnostic health section (default true)' },
+      includeComparison: { type: 'boolean', description: 'Include multi-sample cohort comparison table (default true)' },
+      embedUrl: { type: 'string', description: 'Optional FlowCyto live ?embed=notion URL to attach as a bookmark block' },
+      notes: { type: 'string', description: 'Optional scientist summary notes' },
+      tokenEnvVar: {
+        type: 'string',
+        enum: ['NOTION_TOKEN', 'FLOWCYTO_NOTION_TOKEN'],
+        description: 'Environment variable holding the Notion integration secret (never pass raw secret tokens in tool arguments)',
+      },
+    },
   },
 };
 
@@ -317,6 +350,89 @@ const TOOL_JSON_SCHEMAS: Record<CytoToolName, Record<string, unknown>> = {
     },
     required: ['kind', 'leftId', 'rightId'],
   },
+  analyze_study: {
+    type: 'object',
+    properties: {
+      sampleIds: { type: 'array', items: { type: 'string' } },
+      templateId: { type: 'string' },
+      minGoodFraction: { type: 'number', minimum: 0, maximum: 1 },
+      applyToWorkspace: { type: 'boolean' },
+      runComparison: { type: 'boolean' },
+      channels: { type: 'array', items: { type: 'string' } },
+    },
+  },
+  compare_samples: {
+    type: 'object',
+    properties: {
+      baselineIds: { type: 'array', items: { type: 'string' } },
+      treatmentIds: { type: 'array', items: { type: 'string' } },
+      channels: { type: 'array', items: { type: 'string' } },
+      minAbsDeltaPct: { type: 'number', minimum: 0 },
+    },
+    required: ['baselineIds', 'treatmentIds'],
+  },
+  diagnose_panel: {
+    type: 'object',
+    properties: {
+      sampleId: { type: 'string' },
+      filePath: { type: 'string' },
+      fmoChannels: { type: 'array', items: { type: 'string' } },
+      marginWarnFraction: { type: 'number', minimum: 0, maximum: 1 },
+      ssmWarnThreshold: { type: 'number' },
+    },
+  },
+  notion_export: {
+    type: 'object',
+    properties: {
+      sampleId: { type: 'string' },
+      title: { type: 'string' },
+      format: { type: 'string', enum: ['markdown', 'notion_json', 'both'] },
+      parentPageId: { type: 'string' },
+      databaseId: { type: 'string' },
+      embedUrl: { type: 'string' },
+      includeDiagnostics: { type: 'boolean' },
+      includeComparison: { type: 'boolean' },
+      channels: { type: 'array', items: { type: 'string' } },
+      notes: { type: 'string' },
+    },
+  },
+};
+
+const TOOL_ANNOTATIONS: Record<
+  AllMcpToolName,
+  {
+    title: string;
+    readOnlyHint: boolean;
+    destructiveHint: boolean;
+    idempotentHint: boolean;
+    openWorldHint: boolean;
+  }
+> = {
+  inspect: { title: 'Inspect Cytometry File', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  qc: { title: 'PeacoQC Quality Control', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  compensate: { title: 'Compute / Apply Compensation', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  unmix: { title: 'Full-Spectrum Unmixing', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  gate: { title: 'Manage Gating Hierarchy', readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+  propose_gates: { title: 'AI Gate Proposal', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  apply_template: { title: 'Apply Gating Template', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  stats: { title: 'Population Statistics', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  dimred: { title: 'PCA / UMAP / FlowSOM / Leiden', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  cell_cycle: { title: 'Cell Cycle DNA Fit', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  proliferation: { title: 'CFSE Proliferation Fit', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  bead_assay: { title: 'Multiplex Bead Assay', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  plot: { title: 'Render Cytometry Plot', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  convert: { title: 'Export Interop Format', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  migrate: { title: 'Migrate Legacy Workspace', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  diff: { title: 'Semantic FCS / Workspace Diff', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  analyze_study: { title: 'End-to-End Study Analysis', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  compare_samples: { title: 'Compare Cohort Samples', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  diagnose_panel: { title: 'Audit Panel Health', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  notion_export: { title: 'Export Notion Report Payload', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  list_files: { title: 'List Workspace Files', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  load_folder: { title: 'Load FCS Folder', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  load_workspace: { title: 'Load Workspace JSON', readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+  save_workspace: { title: 'Save Workspace JSON', readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+  notion_publish: { title: 'Publish Report to Notion', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
 };
 
 export const MCP_RESOURCES = [
@@ -344,6 +460,24 @@ export const MCP_RESOURCES = [
     description: 'Built-in hierarchical immunophenotyping, spectral, CyTOF, cell cycle, CFSE, and bead templates',
     mimeType: 'application/json',
   },
+  {
+    uri: 'flowcyto://workspace/summary',
+    name: 'Active Session Summary',
+    description: 'Compact AI-friendly summary of loaded samples, gates, compensation, and active transforms',
+    mimeType: 'application/json',
+  },
+  {
+    uri: 'flowcyto://workspace/stats',
+    name: 'Active Population Statistics',
+    description: 'Live hierarchical counts, % parent, % total, and channel MFIs for the active dataset',
+    mimeType: 'application/json',
+  },
+  {
+    uri: 'flowcyto://workspace/provenance',
+    name: 'Workspace Audit Trail',
+    description: 'Chronological provenance log of user, CLI, and AI transformations applied to the workspace',
+    mimeType: 'application/json',
+  },
 ] as const;
 
 export const MCP_PROMPTS = [
@@ -361,6 +495,16 @@ export const MCP_PROMPTS = [
     name: 'fmo-gating-audit',
     description: 'Validate fluorescence gate boundaries against FMO controls (<= 1% leakage threshold)',
     arguments: [{ name: 'channel', description: 'Target channel to audit', required: false }],
+  },
+  {
+    name: 'study-to-notion-report',
+    description: 'Analyze a multi-sample study end-to-end and publish a structured ELN report with figures to Notion',
+    arguments: [{ name: 'target', description: 'Target Notion database or page ID', required: false }],
+  },
+  {
+    name: 'panel-qc-diagnostics',
+    description: 'Inspect detector margins, spillover spreading, transforms, and control coverage on a cytometry sample',
+    arguments: [{ name: 'sampleId', description: 'Target sample ID to audit', required: false }],
   },
 ] as const;
 
@@ -524,11 +668,13 @@ export class FlowCytoMcpEngine {
   readonly workspaceRoot: string;
   readonly context: CytoToolContext;
   readonly wsBridge?: WsBridgeBroadcaster;
+  readonly notionFetch?: typeof fetch;
   private readonly samplePaths = new Map<string, string>();
 
   constructor(options: McpServerOptions = {}) {
     this.workspaceRoot = path.resolve(options.workspaceRoot ?? process.cwd());
     this.wsBridge = options.wsBridge;
+    this.notionFetch = options.notionFetch;
     this.context = {
       datasets: new Map<string, FcsDataset>(),
       workspace: createEmptyWorkspace('FlowCyto MCP Session'),
@@ -916,6 +1062,210 @@ export class FlowCytoMcpEngine {
     };
   }
 
+  private async executeNotionPublish(args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (Object.prototype.hasOwnProperty.call(args, 'token')) {
+      throw new SecurityError(
+        'Passing raw Notion tokens in tool arguments is disallowed; set NOTION_TOKEN or FLOWCYTO_NOTION_TOKEN env var',
+        400,
+      );
+    }
+    const requestedEnv =
+      args.tokenEnvVar === 'FLOWCYTO_NOTION_TOKEN' ? 'FLOWCYTO_NOTION_TOKEN' : 'NOTION_TOKEN';
+    const token = (
+      process.env[requestedEnv] ||
+      process.env.NOTION_TOKEN ||
+      process.env.FLOWCYTO_NOTION_TOKEN ||
+      ''
+    ).trim();
+    if (!token) {
+      throw new Error('Notion integration token is missing (set NOTION_TOKEN or FLOWCYTO_NOTION_TOKEN)');
+    }
+
+    const sampleRef = typeof args.sampleId === 'string' ? args.sampleId : undefined;
+    const { key, dataset } = this.resolveDatasetEntry(sampleRef);
+    const qc = runTimeSeriesQc(dataset);
+    const gates = this.context.workspace.gates;
+    const ev = evaluateGateDag(dataset, gates, {
+      transforms: this.context.workspace.transforms,
+      rootMask: qc.mask,
+    });
+    const stats = computePopulationStats(dataset, gates, {
+      evaluation: ev,
+      transforms: this.context.workspace.transforms,
+      rootMask: qc.mask,
+    });
+    const comp = this.context.workspace.compensationMatrices.at(-1);
+    const model = this.context.workspace.unmixingModels.at(-1);
+    const diagnostics =
+      args.includeDiagnostics !== false
+        ? diagnosePanel(dataset, { comp, model, transforms: this.context.workspace.transforms })
+        : undefined;
+
+    const allKeys = Array.from(this.context.datasets.keys());
+    let comparison: NotionReportInput['comparison'];
+    if (args.includeComparison !== false && allKeys.length >= 2 && gates.length > 0) {
+      const bio = allKeys
+        .map((id) => ({ id, dataset: this.context.datasets.get(id)! }))
+        .filter((x) => !/(unstained|comp_|spectral_ref_|^fmo)/i.test(x.dataset.sampleName));
+      if (bio.length >= 2) {
+        const mid = Math.ceil(bio.length / 2);
+        const cmp = compareSamples({
+          baseline: bio.slice(0, mid),
+          treatment: bio.slice(mid),
+          gates,
+          transforms: this.context.workspace.transforms,
+        });
+        comparison = {
+          baselineNames: bio.slice(0, mid).map((b) => b.dataset.sampleName),
+          treatmentNames: bio.slice(mid).map((t) => t.dataset.sampleName),
+          topShifts: cmp.topShifts.slice(0, 10),
+          findings: cmp.findings,
+        };
+      }
+    }
+
+    const plots: NotionPlotAttachment[] = [];
+    if (args.includePlots !== false) {
+      const seenAxes = new Set<string>();
+      const gateSpecs = gates.filter((g): g is Exclude<typeof g, { type: 'boolean' }> => g.type !== 'boolean');
+      for (const g of gateSpecs) {
+        const xCh = g.xChannel;
+        const yCh = 'yChannel' in g ? g.yChannel : undefined;
+        const axisKey = `${xCh}|${yCh ?? ''}|${g.parentId ?? 'root'}`;
+        if (seenAxes.has(axisKey)) continue;
+        seenAxes.add(axisKey);
+        const mask = g.parentId ? ev.masks.get(g.parentId) ?? qc.mask : qc.mask;
+        const pngBytes = exportPlotPng(dataset, {
+          xChannel: xCh,
+          yChannel: yCh,
+          xTransform: this.context.workspace.transforms[xCh],
+          yTransform: yCh ? this.context.workspace.transforms[yCh] : undefined,
+          theme: 'light',
+          mask,
+        });
+        plots.push({
+          filename: `${g.name.replace(/[^a-zA-Z0-9_-]/g, '_') || 'gate'}.png`,
+          caption: `${g.name}: ${xCh}${yCh ? ' × ' + yCh : ''}`,
+          pngBytes,
+        });
+        if (plots.length >= 4) break;
+      }
+      if (plots.length === 0 && dataset.channels.length >= 2) {
+        const xCh = dataset.channels[0].name;
+        const yCh = dataset.channels[1].name;
+        plots.push({
+          filename: 'overview.png',
+          caption: `${dataset.sampleName}: ${xCh} × ${yCh}`,
+          pngBytes: exportPlotPng(dataset, {
+            xChannel: xCh,
+            yChannel: yCh,
+            theme: 'light',
+            mask: qc.mask,
+          }),
+        });
+      }
+    }
+
+    const title =
+      (typeof args.title === 'string' && args.title.trim()) ||
+      `${this.context.workspace.name || dataset.sampleName} · FlowCyto Report`;
+    const reportInput: NotionReportInput = {
+      title,
+      sampleName: dataset.sampleName || key,
+      modality: dataset.modality,
+      instrument: dataset.keywords.$CYT,
+      eventCount: dataset.eventCount,
+      correctionSummary: model
+        ? `${model.method.toUpperCase()} spectral unmixing`
+        : comp
+          ? `Compensated (${comp.channels.length} channels)`
+          : dataset.modality === 'cytof'
+            ? 'Arcsinh (cofactor 5)'
+            : 'Raw events',
+      qc,
+      gates,
+      stats,
+      diagnostics: diagnostics
+        ? { status: diagnostics.status, score: diagnostics.score, issues: diagnostics.issues }
+        : undefined,
+      comparison,
+      workspace: this.context.workspace,
+      embedUrl: typeof args.embedUrl === 'string' ? args.embedUrl : undefined,
+      cliCommand: `flowcyto analyze "${dataset.sampleName}" --workspace study.flowcyto.json --json`,
+      notes: typeof args.notes === 'string' ? args.notes : undefined,
+    };
+
+    const res = await publishReportToNotion(reportInput, {
+      token,
+      parentPageId: typeof args.parentPageId === 'string' ? args.parentPageId : undefined,
+      databaseId: typeof args.databaseId === 'string' ? args.databaseId : undefined,
+      appendToPageId: typeof args.appendToPageId === 'string' ? args.appendToPageId : undefined,
+      plots,
+      fetchImpl: this.notionFetch,
+    });
+    return { ...res, title, sampleId: key };
+  }
+
+  async handleRequestAsync(req: unknown): Promise<JsonRpcResponse | JsonRpcResponse[] | null> {
+    if (Array.isArray(req)) {
+      if (req.length === 0) {
+        return {
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32600, message: 'Invalid Request: empty JSON-RPC batch' },
+        };
+      }
+      const responses: JsonRpcResponse[] = [];
+      for (const item of req) {
+        const resp = await this.handleSingleRequestAsync(item);
+        if (resp !== null) responses.push(resp);
+      }
+      return responses.length > 0 ? responses : null;
+    }
+    return this.handleSingleRequestAsync(req);
+  }
+
+  private async handleSingleRequestAsync(req: unknown): Promise<JsonRpcResponse | null> {
+    if (req && typeof req === 'object' && !Array.isArray(req)) {
+      const rpc = req as Partial<JsonRpcRequest>;
+      const hasId = Object.prototype.hasOwnProperty.call(rpc, 'id') && rpc.id !== undefined;
+      const id =
+        typeof rpc.id === 'string' || typeof rpc.id === 'number' || rpc.id === null
+          ? rpc.id
+          : null;
+      if (
+        hasId &&
+        rpc.jsonrpc === '2.0' &&
+        rpc.method === 'tools/call' &&
+        String(rpc.params?.name ?? '') === 'notion_publish'
+      ) {
+        try {
+          const args = { ...((rpc.params?.arguments as Record<string, unknown>) ?? {}) };
+          const pubRes = await this.executeNotionPublish(args);
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [{ type: 'text', text: JSON.stringify(pubRes, null, 2) }],
+              structuredContent: pubRes,
+              isError: false,
+            },
+          };
+        } catch (err) {
+          if (err instanceof SecurityError) {
+            return { jsonrpc: '2.0', id, error: { code: -32003, message: err.message } };
+          }
+          return {
+            jsonrpc: '2.0',
+            id,
+            error: { code: -32000, message: err instanceof Error ? err.message : String(err) },
+          };
+        }
+      }
+    }
+    return this.handleSingleRequest(req);
+  }
+
   handleRequest(req: readonly []): JsonRpcResponse;
   handleRequest(req: readonly unknown[]): JsonRpcResponse | JsonRpcResponse[] | null;
   handleRequest(
@@ -992,7 +1342,7 @@ export class FlowCytoMcpEngine {
               },
               serverInfo: {
                 name: 'flowcyto-mcp',
-                version: '0.1.2',
+                version: '0.1.3',
               },
             },
           };
@@ -1010,11 +1360,13 @@ export class FlowCytoMcpEngine {
                   name,
                   description: CYTO_TOOLS[name].description,
                   inputSchema: TOOL_JSON_SCHEMAS[name],
+                  annotations: TOOL_ANNOTATIONS[name],
                 })),
                 ...WORKSPACE_TOOL_NAMES.map((name) => ({
                   name,
                   description: WORKSPACE_TOOL_DESCRIPTIONS[name],
                   inputSchema: WORKSPACE_TOOL_SCHEMAS[name],
+                  annotations: TOOL_ANNOTATIONS[name],
                 })),
               ],
             },
@@ -1026,6 +1378,16 @@ export class FlowCytoMcpEngine {
           const args = { ...((params.arguments as Record<string, unknown>) ?? {}) };
 
           // Handle MCP workspace lifecycle tools first
+          if (rawName === 'notion_publish') {
+            return {
+              jsonrpc: '2.0',
+              id,
+              error: {
+                code: -32601,
+                message: 'notion_publish requires async transport or engine.handleRequestAsync()',
+              },
+            };
+          }
           if (isWorkspaceTool(rawName)) {
             const wsRes = this.executeWorkspaceTool(rawName, args);
             return {
@@ -1217,6 +1579,8 @@ export class FlowCytoMcpEngine {
           }
 
           // If outPath was supplied on convert/plot, write directly inside workspaceRoot to avoid inline base64
+          let inlinePngBytes: Uint8Array | undefined;
+          let inlinePngMeta: Record<string, unknown> | undefined;
           let safeResult: unknown;
           if (validatedOut !== undefined) {
             const { safeOut, relOut } = validatedOut;
@@ -1251,6 +1615,17 @@ export class FlowCytoMcpEngine {
               outPath: relOut,
               bytes: writtenBytes,
             };
+          } else if (toolName === 'plot' && args.format === 'png' && rawResult?.bytes instanceof Uint8Array) {
+            inlinePngBytes = rawResult.bytes;
+            inlinePngMeta = {
+              format: 'png',
+              xChannel: args.xChannel,
+              yChannel: args.yChannel,
+              byteLength: rawResult.byteLength,
+              width: 512,
+              height: 512,
+            };
+            safeResult = inlinePngMeta;
           } else {
             safeResult = sanitizeForJson(rawResult);
           }
@@ -1259,6 +1634,7 @@ export class FlowCytoMcpEngine {
           const shouldEmitWorkspaceUpdate =
             (toolName === 'gate' && args.action !== 'evaluate' && args.action !== 'check_fmo') ||
             (toolName === 'apply_template' && args.applyToWorkspace !== false) ||
+            (toolName === 'analyze_study' && args.applyToWorkspace !== false) ||
             (toolName === 'migrate' && args.applyToWorkspace === true) ||
             toolName === 'compensate' ||
             toolName === 'unmix';
@@ -1326,7 +1702,16 @@ export class FlowCytoMcpEngine {
             jsonrpc: '2.0',
             id,
             result: {
-              content: [{ type: 'text', text: JSON.stringify(safeResult, null, 2) }],
+              content: inlinePngBytes
+                ? [
+                    {
+                      type: 'image',
+                      data: Buffer.from(inlinePngBytes).toString('base64'),
+                      mimeType: 'image/png',
+                    },
+                    { type: 'text', text: JSON.stringify(inlinePngMeta, null, 2) },
+                  ]
+                : [{ type: 'text', text: JSON.stringify(safeResult, null, 2) }],
               structuredContent: safeResult,
               isError: false,
             },
@@ -1345,6 +1730,45 @@ export class FlowCytoMcpEngine {
           let payload: unknown;
           if (uri === 'flowcyto://workspace/current') {
             payload = this.context.workspace;
+          } else if (uri === 'flowcyto://workspace/summary') {
+            payload = {
+              name: this.context.workspace.name,
+              activeSampleId: this.context.activeSampleId ?? null,
+              samples: Array.from(this.context.datasets.entries()).map(([k, d]) => ({
+                sampleId: k,
+                name: d.sampleName,
+                modality: d.modality,
+                eventCount: d.eventCount,
+                channels: d.channels.map((c) => c.label),
+              })),
+              gates: this.context.workspace.gates.map((g) => ({
+                id: g.id,
+                name: g.name,
+                type: g.type,
+                parentId: g.parentId,
+              })),
+              compensationMatrixCount: this.context.workspace.compensationMatrices.length,
+              unmixingModelCount: this.context.workspace.unmixingModels.length,
+            };
+          } else if (uri === 'flowcyto://workspace/stats') {
+            const { key, dataset } = this.resolveDatasetEntry();
+            const qc = runTimeSeriesQc(dataset);
+            payload = {
+              sampleId: key,
+              sampleName: dataset.sampleName,
+              qcPassed: qc.passed,
+              qcGoodFraction: qc.goodEventFraction,
+              populations: computePopulationStats(dataset, this.context.workspace.gates, {
+                transforms: this.context.workspace.transforms,
+                rootMask: qc.mask,
+              }),
+            };
+          } else if (uri === 'flowcyto://workspace/provenance') {
+            payload = {
+              workspaceId: this.context.workspace.id,
+              updatedAt: this.context.workspace.updatedAt,
+              entries: this.context.workspace.provenance,
+            };
           } else if (uri === 'flowcyto://fixtures/list') {
             payload = [
               { id: 'pbmc-10color-bundle', name: '10-Color PBMC + Comp + FMO', modality: 'conventional' },
@@ -1401,6 +1825,8 @@ export class FlowCytoMcpEngine {
             'analyze-pbmc-folder': `Analyze the PBMC flow cytometry dataset${args.folder ? ` in "${args.folder}"` : ''}: (1) inspect headers & channels, (2) run PeacoQC time-series quality control, (3) compensate using embedded spillover or single-stain controls, (4) call propose_gates and apply_template, (5) validate CCR7/BV605 gate boundary with FMO control, and (6) export population statistics.`,
             'spectral-unmixing-workflow': `Run full-spectrum unmixing using method="${args.method ?? 'nnls'}": extract reference signatures from single-stain controls plus unstained Autofluorescence endmember, inspect condition number and RMS residuals, and summarize unmixed lineage populations.`,
             'fmo-gating-audit': `Audit the gate threshold for channel "${args.channel ?? 'BV605-A'}" against the FMO control using gate(action="check_fmo") with maxFmoLeakagePct=1.0, and recommend an adjusted boundary if leakage exceeds 1%.`,
+            'study-to-notion-report': `Run analyze_study across loaded samples, render key gating plots via plot(format="png") for visual verification, and publish a full Notion ELN report${args.target ? ` targeting "${args.target}"` : ''} via notion_publish.`,
+            'panel-qc-diagnostics': `Run qc and diagnose_panel${args.sampleId ? ` on sample "${args.sampleId}"` : ''} to inspect detector margin clipping, spillover matrix condition number, spreading hotspots, and missing FMO controls.`,
           };
           return {
             jsonrpc: '2.0',
@@ -1452,7 +1878,7 @@ export function startStdioMcpServer(options: McpServerOptions = {}): FlowCytoMcp
     crlfDelay: Infinity,
   });
 
-  rl.on('line', (line) => {
+  rl.on('line', async (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
     let req: unknown;
@@ -1467,7 +1893,7 @@ export function startStdioMcpServer(options: McpServerOptions = {}): FlowCytoMcp
       process.stdout.write(JSON.stringify(errResp) + '\n');
       return;
     }
-    const resp = engine.handleRequest(req);
+    const resp = await engine.handleRequestAsync(req);
     if (resp) {
       process.stdout.write(JSON.stringify(resp) + '\n');
     }
@@ -1645,7 +2071,7 @@ export async function startHttpMcpServer(
       chunks.push(chunk);
     });
 
-    req.on('end', () => {
+    req.on('end', async () => {
       if (aborted || res.writableEnded) return;
       const bodyStr = Buffer.concat(chunks).toString('utf8');
       let parsed: unknown;
@@ -1663,7 +2089,7 @@ export async function startHttpMcpServer(
         return;
       }
 
-      const resp = engine.handleRequest(parsed);
+      const resp = await engine.handleRequestAsync(parsed);
       let activeSession = typeof incomingSession === 'string' ? incomingSession : undefined;
       if (
         !activeSession &&

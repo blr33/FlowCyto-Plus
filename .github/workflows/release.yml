@@ -50,8 +50,44 @@ jobs:
             libayatana-appindicator3-dev \
             librsvg2-dev
 
+      - name: Install Linux desktop bundler dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            rpm \
+            squashfs-tools \
+            libfuse2t64 || sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            rpm \
+            squashfs-tools \
+            libfuse2
+
       - name: Install npm dependencies
         run: npm ci
+
+      - name: Build all packages before desktop bundle
+        if: runner.os == 'Linux'
+        run: npm run build
 
       - name: Build all packages (cyto-data, cyto-core, mcp, cli, web) before tests
         run: |
@@ -106,7 +142,7 @@ jobs:
             gh release create "$TAG" \
               --draft \
               --title "FlowCyto ${TAG}" \
-              --notes $'Cross-platform FlowCyto desktop installers:\n- macOS Universal (Apple Silicon + Intel `.dmg`)\n- Windows x64 (`.msi` / `.exe`)'
+              --notes $'Cross-platform FlowCyto desktop installers:\n- macOS Universal (Apple Silicon + Intel `.dmg`)\n- Windows x64 (`.msi` / `.exe`)\n- Linux x64 (`.deb`, `.rpm`, `.AppImage`)\n- Linux ARM64 (`.deb`, `.rpm`)\n- Checksums: `SHA256SUMS.txt`'
           fi
 
   release-desktop:
@@ -124,6 +160,14 @@ jobs:
             platform: windows-latest
             rust_targets: ''
             artifact_name: 'desktop-windows-x64'
+          - label: Linux x64
+            platform: ubuntu-22.04
+            rust_targets: ''
+            artifact_name: 'desktop-linux-x64'
+          - label: Linux ARM64
+            platform: ubuntu-24.04-arm
+            rust_targets: ''
+            artifact_name: 'desktop-linux-arm64'
     runs-on: ${{ matrix.platform }}
     timeout-minutes: 45
     steps:
@@ -146,8 +190,44 @@ jobs:
         with:
           workspaces: apps/desktop/src-tauri
 
+      - name: Install Linux desktop bundler dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            rpm \
+            squashfs-tools \
+            libfuse2t64 || sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            rpm \
+            squashfs-tools \
+            libfuse2
+
       - name: Install npm dependencies
         run: npm ci
+
+      - name: Build all packages before desktop bundle
+        if: runner.os == 'Linux'
+        run: npm run build
 
       - name: Build macOS Universal app bundle and deterministic DMG
         if: runner.os == 'macOS'
@@ -175,6 +255,28 @@ jobs:
           mkdir -p release-artifacts
           cp apps/desktop/src-tauri/target/release/bundle/nsis/*.exe release-artifacts/
           cp apps/desktop/src-tauri/target/release/bundle/msi/*.msi release-artifacts/
+
+      - name: Build Linux desktop packages (x64 & ARM64)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          NO_STRIP: 'true'
+        run: |
+          set -euo pipefail
+          ARCH=$(uname -m)
+          if [ "$ARCH" = "x86_64" ]; then
+            npm run build -w @flowcyto/desktop -- --bundles deb,rpm,appimage
+          else
+            npm run build -w @flowcyto/desktop -- --bundles deb,rpm
+          fi
+          mkdir -p release-artifacts
+          shopt -s nullglob
+          for f in \
+            apps/desktop/src-tauri/target/release/bundle/deb/*.deb \
+            apps/desktop/src-tauri/target/release/bundle/rpm/*.rpm \
+            apps/desktop/src-tauri/target/release/bundle/appimage/*.AppImage; do
+            cp "$f" release-artifacts/
+          done
 
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4
@@ -213,5 +315,6 @@ jobs:
             echo "No installer artifacts found to upload" >&2
             exit 1
           fi
-          gh release upload "$TAG" "${FILES[@]}" --clobber
+          (cd dist-artifacts && find . -type f ! -name SHA256SUMS.txt -print0 | xargs -0 sha256sum | sed 's| \./| |g' > SHA256SUMS.txt)
+          gh release upload "$TAG" "${FILES[@]}" dist-artifacts/SHA256SUMS.txt --clobber
           gh release edit "$TAG" --draft=false --latest

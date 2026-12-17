@@ -8,7 +8,11 @@ export type AgentTarget =
   | 'claude-desktop'
   | 'codex'
   | 'antigravity'
-  | 'chatgpt';
+  | 'chatgpt'
+  | 'cursor'
+  | 'windsurf'
+  | 'gemini-cli'
+  | 'vscode';
 
 export const ALL_AGENT_TARGETS: readonly AgentTarget[] = [
   'claude-code',
@@ -16,6 +20,10 @@ export const ALL_AGENT_TARGETS: readonly AgentTarget[] = [
   'codex',
   'antigravity',
   'chatgpt',
+  'cursor',
+  'windsurf',
+  'gemini-cli',
+  'vscode',
 ];
 
 export interface InstallAgentFileResult {
@@ -125,10 +133,19 @@ function defaultTargetRootAndPath(
         return { rootDir: base, configPath: path.join(base, 'antigravity', 'mcp_config.json') };
       case 'chatgpt':
         return { rootDir: base, configPath: path.join(base, 'chatgpt', 'flowcyto_connector.md') };
+      case 'cursor':
+        return { rootDir: base, configPath: path.join(base, 'cursor', 'mcp.json') };
+      case 'windsurf':
+        return { rootDir: base, configPath: path.join(base, 'windsurf', 'mcp_config.json') };
+      case 'gemini-cli':
+        return { rootDir: base, configPath: path.join(base, 'gemini-cli', 'settings.json') };
+      case 'vscode':
+        return { rootDir: base, configPath: path.join(base, 'vscode', 'mcp.json') };
     }
   }
 
   const platform = process.platform;
+  const xdgConfig = process.env.XDG_CONFIG_HOME || path.join(home, '.config');
   switch (target) {
     case 'claude-code':
       return { rootDir: home, configPath: path.join(home, '.claude.json') };
@@ -147,8 +164,8 @@ function defaultTargetRootAndPath(
         };
       }
       return {
-        rootDir: home,
-        configPath: path.join(home, '.config', 'Claude', 'claude_desktop_config.json'),
+        rootDir: xdgConfig,
+        configPath: path.join(xdgConfig, 'Claude', 'claude_desktop_config.json'),
       };
     case 'codex':
       return { rootDir: home, configPath: path.join(home, '.codex', 'config.toml') };
@@ -159,8 +176,32 @@ function defaultTargetRootAndPath(
       };
     case 'chatgpt':
       return {
-        rootDir: home,
-        configPath: path.join(home, '.config', 'flowcyto', 'chatgpt_connector.md'),
+        rootDir: xdgConfig,
+        configPath: path.join(xdgConfig, 'flowcyto', 'chatgpt_connector.md'),
+      };
+    case 'cursor':
+      return { rootDir: home, configPath: path.join(home, '.cursor', 'mcp.json') };
+    case 'windsurf':
+      return { rootDir: home, configPath: path.join(home, '.codeium', 'windsurf', 'mcp_config.json') };
+    case 'gemini-cli':
+      return { rootDir: home, configPath: path.join(home, '.gemini', 'settings.json') };
+    case 'vscode':
+      if (platform === 'darwin') {
+        return {
+          rootDir: home,
+          configPath: path.join(home, 'Library', 'Application Support', 'Code', 'User', 'mcp.json'),
+        };
+      }
+      if (platform === 'win32') {
+        const appData = process.env.APPDATA ?? home;
+        return {
+          rootDir: appData,
+          configPath: path.join(appData, 'Code', 'User', 'mcp.json'),
+        };
+      }
+      return {
+        rootDir: xdgConfig,
+        configPath: path.join(xdgConfig, 'Code', 'User', 'mcp.json'),
       };
   }
 }
@@ -183,6 +224,36 @@ function mergeJsonMcpConfig(existingContent: string | null): string {
   obj.mcpServers = {
     ...existingServers,
     flowcyto: {
+      command: 'flowcyto-mcp',
+      args: [],
+      env: {
+        FLOWCYTO_WS_PORT: '47831',
+        FLOWCYTO_WS_URL: 'ws://127.0.0.1:47831',
+      },
+    },
+  };
+  return JSON.stringify(obj, null, 2) + '\n';
+}
+
+/** Non-destructively merge `servers.flowcyto` into VS Code's User `mcp.json` schema. */
+function mergeVsCodeMcpConfig(existingContent: string | null): string {
+  let obj: Record<string, unknown> = {};
+  if (existingContent !== null && existingContent.trim().length > 0) {
+    const parsed: unknown = JSON.parse(existingContent);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Existing JSON config root must be an object');
+    }
+    obj = parsed as Record<string, unknown>;
+  }
+  const existingServers =
+    obj.servers && typeof obj.servers === 'object' && !Array.isArray(obj.servers)
+      ? (obj.servers as Record<string, unknown>)
+      : {};
+
+  obj.servers = {
+    ...existingServers,
+    flowcyto: {
+      type: 'stdio',
       command: 'flowcyto-mcp',
       args: [],
       env: {
@@ -574,6 +645,9 @@ export function installAgentConfigs(options: {
     } else if (target === 'chatgpt') {
       format = 'markdown';
       nextContent = mergeChatGptMarkdownConfig(existing);
+    } else if (target === 'vscode') {
+      format = 'json';
+      nextContent = mergeVsCodeMcpConfig(existing);
     } else {
       format = 'json';
       nextContent = mergeJsonMcpConfig(existing);
@@ -683,28 +757,37 @@ description: Deterministic AI-native flow, spectral, and mass cytometry analysis
 
 Use FlowCyto's deterministic tools (\`flowcyto\` CLI with \`--json\` or \`flowcyto-mcp\`) for all flow, spectral, and CyTOF analyses:
 
-1. **Inspect**: \`flowcyto inspect <file.fcs> --json\` to check modality, channels, embedded \`$SPILLOVER\`, and event count.
-2. **Quality Control**: \`flowcyto qc <files...> --min-good 0.85 --json\` (exit code \`3\` on QC failure).
-3. **Compensation / Spectral Unmixing**:
+1. **End-to-End Study Pipeline**: \`flowcyto analyze *.fcs --workspace study.flowcyto.json --json --sync\` (runs QC, compensation, auto-gating, FMO validation, cohort comparison, and panel diagnostics in one call).
+2. **Inspect & Diagnose**:
+   - \`flowcyto inspect <file.fcs> --json\`
+   - \`flowcyto diagnose <file.fcs> --controls <dir> --json\` (checks margin saturation, spillover condition number, SSM hotspots, transforms, missing FMO controls).
+3. **Quality Control & Cohort Comparison**:
+   - \`flowcyto qc <files...> --min-good 0.85 --json\` (exit code \`3\` on QC failure)
+   - \`flowcyto compare *.fcs --workspace study.flowcyto.json --baseline Healthy --treatment Stimulated --json\`
+4. **Compensation / Spectral Unmixing**:
    - Conventional: \`flowcyto compensate <sample.fcs> --controls <dir> --out comp.fcs\`
    - Full-Spectrum: \`flowcyto unmix <sample.fcs> --controls <dir> --method nnls --autofluorescence\`
-4. **Gating & FMO Audit**:
+5. **Gating & FMO Audit**:
    - Propose gates: \`flowcyto gate <sample.fcs> --propose --workspace study.flowcyto.json\`
    - Validate FMO leakage (\`<= 1%\`): \`flowcyto gate <sample.fcs> --fmo FMO.fcs --workspace study.flowcyto.json\`
    - Batch templating: \`flowcyto apply-template *.fcs --template pbmc-10color-standard --out results/\`
-5. **Statistics & Publication Exports**:
+6. **Notion ELN & Publication Exports**:
+   - \`flowcyto notion export *.fcs --workspace study.flowcyto.json --out report.md\`
+   - \`flowcyto notion publish *.fcs --workspace study.flowcyto.json --parent-page <id> --plots\`
    - \`flowcyto stats *.fcs --workspace study.flowcyto.json --format prism\`
-   - \`flowcyto plot <sample.fcs> --x FSC-A --y SSC-A --format svg --theme light --out plot.svg\`
+   - \`flowcyto plot <sample.fcs> --x FSC-A --y SSC-A --format png --out plot.png\` (MCP \`plot\` returns native multimodal PNG image blocks for visual gate review)
    - \`flowcyto convert <sample.fcs> --to wsp|gatingml|anndata|r-script|acs\`
+   - \`flowcyto schema [tool]\` to inspect machine-readable JSON schemas before invoking any tool.
 `;
 
   const agentsContent = `# FlowCyto Repository Agent Instructions
 
 - Treat \`.fcs\` and \`.lmd\` raw acquisition files as immutable inputs.
 - Persist all gating hierarchies, transforms, compensation/unmixing matrices, and provenance in version-controlled \`.flowcyto.json\` workspace files.
-- Always run \`flowcyto qc --min-good 0.85 --json\` before downstream population statistics or clustering.
+- Always run \`flowcyto qc --min-good 0.85 --json\` and \`flowcyto diagnose\` before downstream population statistics or clustering.
 - Validate positive gate boundaries against FMO controls whenever FMO tubes are present.
-- Use \`--sync\` when the FlowCyto Desktop/Web Studio is open so human reviewers see live gate proposals on \`ws://127.0.0.1:47831\`.
+- Use \`flowcyto schema <tool>\` when verifying parameter shapes and use \`--sync\` when Studio is open on \`ws://127.0.0.1:47831\`.
+- Export reproducible Electronic Lab Notebook records to Notion via \`flowcyto notion export\` or \`notion_publish\` (using \`NOTION_TOKEN\`).
 `;
 
   atomicWrite(skillPath, skillContent, 0o644);

@@ -1,6 +1,8 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   buildColormapLut,
+  defaultTransformForChannel,
+  forwardTransformValue,
   generateAxisTicks,
   resolveChannelIndex,
   type ColormapName,
@@ -134,21 +136,51 @@ export function CytoPlot({
   const s = useStudio(),
     { data, light } = s;
   const canvas = useRef<HTMLCanvasElement>(null);
-  const drawing = !small && s.tool !== 'select';
+  const backgateCanvas = useRef<HTMLCanvasElement>(null);
+  const [axisPicker, setAxisPicker] = useState<'x' | 'y' | null>(null);
+  const [axisSearch, setAxisSearch] = useState('');
   const selected = s.mask(gate?.id);
   const overlay = v.type === 'dot' || v.type === 'ridge';
   const hist = v.type === 'histogram' || v.type === 'ridge';
   const x = data.channels[resolveChannelIndex(data, v.x)],
     y = data.channels[resolveChannelIndex(data, v.y)];
-  const compatible = isGateCompatible(data, gate, v);
-  // When viewing a gate on its defining axes, plot its parent population so all sibling
-  // clusters (e.g. all 4 quadrants, doublets vs singlets) remain visible around the boundary.
-  // When viewing a 1D histogram of a 2D gate or exploring other axes, plot the selected child.
-  // A tool change never alters which population is plotted.
+  const isDrilled = !small && !!s.drilled && !!gate;
+  const compatible = !isDrilled && isGateCompatible(data, gate, v);
+  // FlowJo-style plot model:
+  // - When viewing a gate on its defining axes (not drilled in), plot its parent population
+  //   so ALL sibling clusters & sibling gates on (parentId, X, Y) appear together.
+  // - When drilled into a leaf gate, viewing other axes, or plotting a 1D histogram of a 2D gate,
+  //   plot strictly the selected subset so new child gates nest under it.
+  const plottedParentId = isDrilled ? gate.id : compatible ? (gate?.parentId ?? null) : (gate?.id ?? null);
   const mask = overlay || compatible ? s.mask(gate?.parentId) : selected;
-  const drawParentId = compatible ? (gate?.parentId ?? null) : (gate?.id ?? null);
+  const drawParentId = plottedParentId;
   const original = viewFor(data, gate);
-  const shown = compatible && !drawing ? gate : undefined;
+
+  const visibleGates = s.gates.filter(
+    (g): g is Exclude<GateNode, { type: 'boolean' }> =>
+      (g.parentId ?? null) === plottedParentId && isGateCompatible(data, g, v),
+  );
+  const shown = compatible ? (gate as Exclude<GateNode, { type: 'boolean' }>) : undefined;
+  const seenQuads = new Set<string>();
+  const siblings = visibleGates.filter((g) => {
+    if (g.id === shown?.id) return false;
+    if (g.type !== 'quadrant') return true;
+    if (
+      shown?.type === 'quadrant' &&
+      shown.parentId === g.parentId &&
+      shown.xChannel === g.xChannel &&
+      shown.yChannel === g.yChannel &&
+      shown.cx === g.cx &&
+      shown.cy === g.cy
+    ) {
+      return false;
+    }
+    const key = `${g.parentId ?? 'root'}|${g.xChannel}|${g.yChannel}|${g.cx}|${g.cy}`;
+    if (seenQuads.has(key)) return false;
+    seenQuads.add(key);
+    return true;
+  });
+
   const ready = !!s.ev && (!gate || !!selected);
   const { value, error } = useResult(
     async () =>
@@ -167,8 +199,101 @@ export function CytoPlot({
   useEffect(() => {
     if (canvas.current && value) paint(canvas.current, value, lut, v, light);
   }, [value, lut, light]);
+
+  // Zero-click hover backgating over the active density canvas.
+  const hoveredMask =
+    !small && !hist && s.hoveredGateId && s.hoveredGateId !== gate?.id && s.hoveredGateId !== 'root'
+      ? s.mask(s.hoveredGateId)
+      : undefined;
+  useEffect(() => {
+    const el = backgateCanvas.current;
+    if (!el) return;
+    const ctx = el.getContext('2d');
+    if (!ctx) return;
+    const size = 256;
+    if (el.width !== size || el.height !== size) {
+      el.width = size;
+      el.height = size;
+    }
+    ctx.clearRect(0, 0, size, size);
+    if (!hoveredMask || small || hist) return;
+    const xIdx = resolveChannelIndex(data, v.x);
+    const yIdx = resolveChannelIndex(data, v.y);
+    if (xIdx < 0 || yIdx < 0) return;
+    const xCol = data.columns[xIdx];
+    const yCol = data.columns[yIdx];
+    const img = ctx.createImageData(size, size);
+    for (let i = 0; i < hoveredMask.length; i++) {
+      if (!hoveredMask[i] || (mask && !mask[i])) continue;
+      const nx = forwardTransformValue(xCol[i], v.tx);
+      const ny = forwardTransformValue(yCol[i], v.ty);
+      if (!Number.isFinite(nx) || !Number.isFinite(ny)) continue;
+      const px = Math.min(size - 1, Math.max(0, Math.round(nx * (size - 1))));
+      const py = Math.min(size - 1, Math.max(0, Math.round((1 - ny) * (size - 1))));
+      for (let dy = -1; dy <= 1; dy++) {
+        const yy = py + dy;
+        if (yy < 0 || yy >= size) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const xx = px + dx;
+          if (xx < 0 || xx >= size) continue;
+          const off = (yy * size + xx) * 4;
+          img.data[off] = light ? 225 : 251;
+          img.data[off + 1] = light ? 29 : 113;
+          img.data[off + 2] = light ? 72 : 133;
+          img.data[off + 3] = dx === 0 && dy === 0 ? 220 : 95;
+        }
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+  }, [hoveredMask, mask, data, v.x, v.y, v.tx, v.ty, small, hist, light]);
+
+  useEffect(() => {
+    if (!axisPicker) return;
+    const onDown = (e: MouseEvent) => {
+      if (!(e.target instanceof HTMLElement) || !e.target.closest('.axisPicker,.axisBtn')) {
+        setAxisPicker(null);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setAxisPicker(null);
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [axisPicker]);
+
+  const autoFitMargins = () => {
+    if (small) return;
+    const next = { ...v };
+    if (value && value.edgeX > value.events * 0.01) {
+      if (next.tx.type === 'linear') next.tx = { ...next.tx, max: (next.tx.max ?? x.range ?? 262144) * 1.25 };
+      else if (next.tx.type === 'logicle')
+        next.tx = { ...next.tx, T: next.tx.T * 1.5, W: Math.min(1.5, next.tx.W + 0.25) };
+      else if (next.tx.type === 'arcsinh')
+        next.tx = { ...next.tx, max: (next.tx.max ?? x.range ?? 262144) * 1.5 };
+    }
+    if (value && !hist && value.edgeY > value.events * 0.01) {
+      if (next.ty.type === 'linear') next.ty = { ...next.ty, max: (next.ty.max ?? y.range ?? 262144) * 1.25 };
+      else if (next.ty.type === 'logicle')
+        next.ty = { ...next.ty, T: next.ty.T * 1.5, W: Math.min(1.5, next.ty.W + 0.25) };
+      else if (next.ty.type === 'arcsinh')
+        next.ty = { ...next.ty, max: (next.ty.max ?? y.range ?? 262144) * 1.5 };
+    }
+    s.setView(next);
+    s.notify('Expanded axis upper limits to include edge events');
+  };
+
   const axes = (name: string, stain: string) =>
-    small ? stain || name : stain && name !== stain ? stain + '  ·  ' + name : name;
+    small ? stain || name : stain && name !== stain ? stain + ' · ' + name : name;
+  const filteredChannels = axisPicker
+    ? data.channels.filter((ch) =>
+        (ch.stain + ' ' + ch.name).toLowerCase().includes(axisSearch.trim().toLowerCase()),
+      )
+    : [];
+
   return (
     <div className={'plot ' + (small ? 'small' : '')} data-testid={small ? 'mini-plot' : 'primary-plot'}>
       <div className="surface">
@@ -182,17 +307,23 @@ export function CytoPlot({
           aria-label={v.x + ' by ' + v.y}
           className="absolute inset-0 w-full h-full"
         />
+        {hoveredMask && <canvas ref={backgateCanvas} aria-hidden className="backgateCanvas absolute inset-0 w-full h-full pointer-events-none" />}
         {!small &&
           value &&
           (value.edgeX > value.events * 0.01 || (!hist && value.edgeY > value.events * 0.01)) && (
-            <code className="marginPill" title="Fraction of plotted events at or beyond the axis limits">
+            <button
+              type="button"
+              className="marginPill"
+              onClick={autoFitMargins}
+              title="Fraction of plotted events on the axis margin — click to expand scale limits"
+            >
               Edge{' '}
               {value.edgeX > value.events * 0.01 &&
                 'X ' + ((100 * value.edgeX) / value.events).toFixed(1) + '% '}
               {!hist &&
                 value.edgeY > value.events * 0.01 &&
                 'Y ' + ((100 * value.edgeY) / value.events).toFixed(1) + '%'}
-            </code>
+            </button>
           )}
         {error && <span className="warn">{error}</span>}
         {fmo !== undefined && (
@@ -206,12 +337,14 @@ export function CytoPlot({
             ({ g, label }) =>
               g.type === 'quadrant' && (
                 <button
+                  type="button"
                   key={g.id}
-                  title={'Double-click to open ' + g.name}
-                  onDoubleClick={() => s.openPlot(g.id, v)}
+                  title={'Click to select · Double-click to open ' + g.name}
+                  onClick={() => s.select(g.id, s.gates, v)}
+                  onDoubleClick={() => s.drillGate(g.id)}
                   className={'quad ' + g.region + (g.id === shown.id ? ' picked' : '')}
                 >
-                  {g.region}　{label}
+                  <span>{g.region}</span> <span>{label}</span>
                 </button>
               ),
           )}
@@ -219,13 +352,86 @@ export function CytoPlot({
           saved={original}
           current={v}
           gate={shown}
+          siblings={siblings}
           parentId={drawParentId}
           studio={small ? undefined : s}
         />
-        <b className="xlabel">{axes(x.name, x.stain)}</b>
-        <b className="ylabel">
-          {hist ? (v.type === 'ridge' ? 'All / parent / gate' : 'Relative density') : axes(y.name, y.stain)}
-        </b>
+        {small ? (
+          <b className="xlabel">{axes(x.name, x.stain)}</b>
+        ) : (
+          <button
+            type="button"
+            className="flat xlabel axisBtn"
+            title="Click to change X channel"
+            onClick={() => {
+              setAxisSearch('');
+              setAxisPicker(axisPicker === 'x' ? null : 'x');
+            }}
+          >
+            {axes(x.name, x.stain)}
+          </button>
+        )}
+        {small || hist ? (
+          <b className="ylabel">
+            {hist ? (v.type === 'ridge' ? 'All / parent / gate' : 'Relative density') : axes(y.name, y.stain)}
+          </b>
+        ) : (
+          <button
+            type="button"
+            className="flat ylabel axisBtn"
+            title="Click to change Y channel"
+            onClick={() => {
+              setAxisSearch('');
+              setAxisPicker(axisPicker === 'y' ? null : 'y');
+            }}
+          >
+            {axes(y.name, y.stain)}
+          </button>
+        )}
+        {axisPicker && !small && (
+          <div className={'axisPicker card ' + axisPicker}>
+            <div className="row spread">
+              <strong>{axisPicker.toUpperCase()} Channel</strong>
+              <button
+                type="button"
+                className="flat"
+                onClick={() => {
+                  s.swapAxes();
+                  setAxisPicker(null);
+                }}
+              >
+                Swap X↔Y
+              </button>
+            </div>
+            <input
+              autoFocus
+              type="search"
+              placeholder="Filter markers…"
+              value={axisSearch}
+              onChange={(e) => setAxisSearch(e.target.value)}
+            />
+            <div className="axisList">
+              {filteredChannels.map((ch) => (
+                <button
+                  type="button"
+                  key={ch.index}
+                  className={'flat ' + (v[axisPicker] === ch.name ? 'active' : '')}
+                  onClick={() => {
+                    const spec = defaultTransformForChannel(ch, data.modality);
+                    s.setView({
+                      ...v,
+                      [axisPicker]: ch.name,
+                      ['t' + axisPicker]: spec,
+                    });
+                    setAxisPicker(null);
+                  }}
+                >
+                  <span>{ch.stain && ch.stain !== ch.name ? ch.stain + ' · ' + ch.name : ch.name}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

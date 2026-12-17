@@ -51,6 +51,10 @@ pub enum AgentTarget {
     Codex,
     Antigravity,
     Chatgpt,
+    Cursor,
+    Windsurf,
+    GeminiCli,
+    Vscode,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -80,12 +84,22 @@ impl AgentTarget {
             Self::Codex,
             Self::Antigravity,
             Self::Chatgpt,
+            Self::Cursor,
+            Self::Windsurf,
+            Self::GeminiCli,
+            Self::Vscode,
         ]
     }
 
     pub fn format(&self) -> ConfigFormat {
         match self {
-            Self::ClaudeCode | Self::ClaudeDesktop | Self::Antigravity => ConfigFormat::Json,
+            Self::ClaudeCode
+            | Self::ClaudeDesktop
+            | Self::Antigravity
+            | Self::Cursor
+            | Self::Windsurf
+            | Self::GeminiCli
+            | Self::Vscode => ConfigFormat::Json,
             Self::Codex => ConfigFormat::Toml,
             Self::Chatgpt => ConfigFormat::Markdown,
         }
@@ -117,6 +131,10 @@ impl AgentTarget {
                 Self::Codex => dir.join("codex").join("config.toml"),
                 Self::Antigravity => dir.join("antigravity").join("mcp_config.json"),
                 Self::Chatgpt => dir.join("chatgpt").join("FLOWCYTO_CHATGPT.md"),
+                Self::Cursor => dir.join("cursor").join("mcp.json"),
+                Self::Windsurf => dir.join("windsurf").join("mcp_config.json"),
+                Self::GeminiCli => dir.join("gemini-cli").join("settings.json"),
+                Self::Vscode => dir.join("vscode").join("mcp.json"),
             };
             return Ok((dir.to_path_buf(), path));
         }
@@ -145,12 +163,9 @@ impl AgentTarget {
                 }
                 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                 {
-                    Ok((
-                        home.clone(),
-                        home.join(".config")
-                            .join("Claude")
-                            .join("claude_desktop_config.json"),
-                    ))
+                    let xdg = xdg_config_home(&home);
+                    let path = xdg.join("Claude").join("claude_desktop_config.json");
+                    Ok((xdg, path))
                 }
             }
             Self::Codex => Ok((home.clone(), home.join(".codex").join("config.toml"))),
@@ -164,14 +179,111 @@ impl AgentTarget {
                 home.clone(),
                 home.join(".flowcyto").join("FLOWCYTO_CHATGPT.md"),
             )),
+            Self::Cursor => Ok((home.clone(), home.join(".cursor").join("mcp.json"))),
+            Self::Windsurf => Ok((
+                home.clone(),
+                home.join(".codeium")
+                    .join("windsurf")
+                    .join("mcp_config.json"),
+            )),
+            Self::GeminiCli => Ok((home.clone(), home.join(".gemini").join("settings.json"))),
+            Self::Vscode => {
+                #[cfg(target_os = "macos")]
+                {
+                    Ok((
+                        home.clone(),
+                        home.join("Library")
+                            .join("Application Support")
+                            .join("Code")
+                            .join("User")
+                            .join("mcp.json"),
+                    ))
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    let appdata = std::env::var_os("APPDATA")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| home.join("AppData").join("Roaming"));
+                    let path = appdata.join("Code").join("User").join("mcp.json");
+                    Ok((appdata, path))
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                {
+                    let xdg = xdg_config_home(&home);
+                    let path = xdg.join("Code").join("User").join("mcp.json");
+                    Ok((xdg, path))
+                }
+            }
         }
     }
+}
+
+#[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
+fn xdg_config_home(home: &Path) -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"))
 }
 
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
+}
+
+/// Non-destructively merges `servers.flowcyto` into VS Code's `mcp.json`, preserving all other entries.
+pub fn merge_vscode_mcp_config(
+    existing: Option<&str>,
+    path_label: &str,
+) -> Result<String, InstallerError> {
+    let mut root_obj: Map<String, Value> = match existing {
+        Some(raw) if !raw.trim().is_empty() => {
+            let parsed: Value =
+                serde_json::from_str(raw).map_err(|source| InstallerError::InvalidJson {
+                    path: path_label.to_string(),
+                    source,
+                })?;
+            match parsed {
+                Value::Object(map) => map,
+                _ => return Err(InstallerError::JsonNotObject(path_label.to_string())),
+            }
+        }
+        _ => Map::new(),
+    };
+
+    let servers_entry = root_obj
+        .entry("servers".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+
+    if !servers_entry.is_object() {
+        return Err(InstallerError::JsonNotObject(format!(
+            "{path_label} (servers)"
+        )));
+    }
+
+    let servers_map = servers_entry.as_object_mut().unwrap();
+    servers_map.insert(
+        "flowcyto".to_string(),
+        json!({
+            "type": "stdio",
+            "command": "flowcyto-mcp",
+            "args": [],
+            "env": {
+                "FLOWCYTO_WS_PORT": "47831",
+                "FLOWCYTO_WS_URL": "ws://127.0.0.1:47831"
+            }
+        }),
+    );
+
+    let mut out = serde_json::to_string_pretty(&Value::Object(root_obj)).map_err(|source| {
+        InstallerError::InvalidJson {
+            path: path_label.to_string(),
+            source,
+        }
+    })?;
+    out.push('\n');
+    Ok(out)
 }
 
 /// Non-destructively merges `mcpServers.flowcyto` into a JSON object string, preserving all
@@ -410,10 +522,13 @@ fn install_target_inner(
     };
 
     let format = target.format();
-    let merged = match format {
-        ConfigFormat::Json => merge_json_mcp_config(existing_content.as_deref(), &path_label)?,
-        ConfigFormat::Toml => merge_toml_codex_config(existing_content.as_deref(), &path_label)?,
-        ConfigFormat::Markdown => merge_markdown_config(existing_content.as_deref()),
+    let merged = match (target, format) {
+        (AgentTarget::Vscode, _) => {
+            merge_vscode_mcp_config(existing_content.as_deref(), &path_label)?
+        }
+        (_, ConfigFormat::Json) => merge_json_mcp_config(existing_content.as_deref(), &path_label)?,
+        (_, ConfigFormat::Toml) => merge_toml_codex_config(existing_content.as_deref(), &path_label)?,
+        (_, ConfigFormat::Markdown) => merge_markdown_config(existing_content.as_deref()),
     };
 
     let mut backup_path_out: Option<String> = None;
@@ -733,19 +848,24 @@ args = ["-y", "@modelcontextprotocol/server-github"]
 
         let all = AgentTarget::all();
         let dry_reports = install_targets_in_dir(&all, dir.path(), true).unwrap();
-        assert_eq!(dry_reports.len(), 5);
+        assert_eq!(dry_reports.len(), 9);
         for rep in &dry_reports {
             assert!(rep.dry_run);
             assert!(!Path::new(&rep.config_path).exists());
         }
 
         let live_reports = install_targets_in_dir(&all, dir.path(), false).unwrap();
-        assert_eq!(live_reports.len(), 5);
+        assert_eq!(live_reports.len(), 9);
         for rep in &live_reports {
             assert!(rep.created);
             assert!(rep.backup_path.is_none());
             assert!(Path::new(&rep.config_path).exists());
         }
+
+        let vscode_raw = fs::read_to_string(AgentTarget::Vscode.resolve_path_in_dir(dir.path())).unwrap();
+        let vscode_val: Value = serde_json::from_str(&vscode_raw).unwrap();
+        assert_eq!(vscode_val["servers"]["flowcyto"]["type"], "stdio");
+        assert_eq!(vscode_val["servers"]["flowcyto"]["command"], "flowcyto-mcp");
     }
 
     #[test]

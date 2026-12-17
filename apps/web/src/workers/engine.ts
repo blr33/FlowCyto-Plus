@@ -416,25 +416,101 @@ function repl(study: Study, index: number, cmd: string, exclude = false) {
   const datasets = new Map(study.samples.map((s, i) => [String(i), raw ? s.raw : s.data]));
   const controlsMap = controls(study.samples.map((s) => s.raw));
   const id = (data?: Data) => String(study.samples.findIndex((s) => s.raw === data));
+  const bioIds = study.samples
+    .map((s, i) => ({ s, i: String(i) }))
+    .filter((x) => x.s.role === 'sample')
+    .map((x) => x.i);
   const defaults =
     key === 'dimred'
       ? { method: 'pca', maxEvents: 1000 }
-      : key === 'unmix'
+      : key === 'compare_samples'
         ? {
-            singleStainMap: Object.fromEntries(
-              Object.entries(controlsMap.singleStains).map(([k, v]) => [k, id(v)]),
-            ),
-            unstainedId: id(controlsMap.unstained),
-            detectors: study.model?.detectors,
-            method: study.model?.method,
-            includeAutofluorescence: study.model?.includeAutofluorescence,
+            baselineIds: bioIds.slice(0, Math.max(1, Math.ceil(bioIds.length / 2))),
+            treatmentIds: bioIds.slice(Math.max(1, Math.ceil(bioIds.length / 2))),
           }
-        : {};
+        : key === 'unmix'
+          ? {
+              singleStainMap: Object.fromEntries(
+                Object.entries(controlsMap.singleStains).map(([k, v]) => [k, id(v)]),
+              ),
+              unstainedId: id(controlsMap.unstained),
+              detectors: study.model?.detectors,
+              method: study.model?.method,
+              includeAutofluorescence: study.model?.includeAutofluorescence,
+            }
+          : {};
   return c.executeCytoTool(
     key,
     { ...defaults, ...argsObject },
     { datasets, activeSampleId: String(index), workspace: structuredClone(snapshot(study, index)) },
   );
+}
+function analyze(study: Study, index: number, templateId?: string) {
+  const datasets = new Map(study.samples.map((s, i) => [String(i), s.data]));
+  const ws = structuredClone(snapshot(study, index));
+  return c.analyzeStudy({ datasets, workspace: ws, templateId, applyToWorkspace: true });
+}
+function compare(study: Study, index: number, baselineIndices: number[], treatmentIndices: number[]) {
+  const gates = study.samples[index]?.gates ?? [];
+  return c.compareSamples({
+    baseline: baselineIndices.map((i) => ({ id: String(i), dataset: study.samples[i].data })),
+    treatment: treatmentIndices.map((i) => ({ id: String(i), dataset: study.samples[i].data })),
+    gates,
+    transforms: study.workspace.transforms,
+  });
+}
+function diagnose(study: Study, index: number) {
+  const sample = study.samples[index];
+  const rawList = study.samples.map((s) => s.raw);
+  const fmoChannels = study.samples
+    .filter((s) => s.role === 'fmo')
+    .map((s) => s.raw.sampleName.replace(/^FMO_([^_]+).*/i, '$1'));
+  return c.diagnosePanel(sample.data, {
+    controls: controls(rawList).singleStains,
+    unstained: controls(rawList).unstained,
+    fmoChannels,
+    comp: study.comp,
+    model: study.model,
+    transforms: study.workspace.transforms,
+  });
+}
+function notionReport(
+  study: Study,
+  index: number,
+  options: {
+    title?: string;
+    embedUrl?: string;
+    parentPageId?: string;
+    databaseId?: string;
+    includeDiagnostics?: boolean;
+    includeComparison?: boolean;
+    notes?: string;
+  },
+) {
+  const datasets = new Map(study.samples.map((s, i) => [String(i), s.data]));
+  const ws = structuredClone(snapshot(study, index));
+  return c.executeCytoTool(
+    'notion_export',
+    {
+      sampleId: String(index),
+      title: options.title,
+      embedUrl: options.embedUrl,
+      parentPageId: options.parentPageId,
+      databaseId: options.databaseId,
+      includeDiagnostics: options.includeDiagnostics,
+      includeComparison: options.includeComparison,
+      notes: options.notes,
+      format: 'both',
+    },
+    { datasets, activeSampleId: String(index), workspace: ws },
+  ) as {
+    format: string;
+    title: string;
+    markdown: string;
+    blocks: c.NotionBlock[];
+    pagePayload?: Record<string, unknown>;
+    diagnostics?: c.PanelDiagnosticsResult;
+  };
 }
 function batch(study: Study, index: number) {
   const gates = study.samples[index].gates;
@@ -471,6 +547,10 @@ export const jobs = {
   migrate,
   propose,
   repl,
+  analyze,
+  compare,
+  diagnose,
+  notionReport,
   batch,
   template: (ds: Data, id: string) =>
     c.applyGateTemplate(ds, d.BUILTIN_GATING_TEMPLATES.find((t) => t.id === id)!).gates,

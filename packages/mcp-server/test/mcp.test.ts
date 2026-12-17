@@ -221,12 +221,18 @@ describe('@flowcyto/mcp-server', () => {
     expect(init.result.serverInfo.name).toBe('flowcyto-mcp');
 
     const toolsList = await sendRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
-    expect(toolsList.result.tools).toHaveLength(20);
+    expect(toolsList.result.tools).toHaveLength(25);
     const toolNames = toolsList.result.tools.map((t: any) => t.name);
     expect(toolNames).toContain('list_files');
     expect(toolNames).toContain('load_folder');
     expect(toolNames).toContain('load_workspace');
     expect(toolNames).toContain('save_workspace');
+    expect(toolNames).toContain('analyze_study');
+    expect(toolNames).toContain('compare_samples');
+    expect(toolNames).toContain('diagnose_panel');
+    expect(toolNames).toContain('notion_export');
+    expect(toolNames).toContain('notion_publish');
+    expect(toolsList.result.tools.every((t: any) => t.annotations && typeof t.annotations.readOnlyHint === 'boolean')).toBe(true);
 
     const inspectRes = await sendRpc({
       jsonrpc: '2.0',
@@ -237,7 +243,9 @@ describe('@flowcyto/mcp-server', () => {
     expect(inspectRes.result.structuredContent.eventCount).toBe(1500);
 
     const resList = await sendRpc({ jsonrpc: '2.0', id: 4, method: 'resources/list' });
+    expect(resList.result.resources).toHaveLength(7);
     expect(resList.result.resources.map((r: any) => r.uri)).toContain('flowcyto://templates');
+    expect(resList.result.resources.map((r: any) => r.uri)).toContain('flowcyto://workspace/summary');
 
     const resRead = await sendRpc({
       jsonrpc: '2.0',
@@ -248,7 +256,7 @@ describe('@flowcyto/mcp-server', () => {
     expect(JSON.parse(resRead.result.contents[0].text).length).toBeGreaterThanOrEqual(25);
 
     const promptsList = await sendRpc({ jsonrpc: '2.0', id: 6, method: 'prompts/list' });
-    expect(promptsList.result.prompts).toHaveLength(3);
+    expect(promptsList.result.prompts).toHaveLength(5);
 
     const promptGet = await sendRpc({
       jsonrpc: '2.0',
@@ -342,7 +350,7 @@ describe('@flowcyto/mcp-server', () => {
     // Health endpoint
     const health = await fetch(`${baseUrl}/health`);
     expect(health.status).toBe(200);
-    expect((await health.json()).tools).toBe(20);
+    expect((await health.json()).tools).toBe(25);
 
     // Reject missing/wrong Bearer token -> 401
     const unauth = await fetch(`${baseUrl}/mcp`, {
@@ -786,5 +794,118 @@ describe('@flowcyto/mcp-server', () => {
     });
     const emptyWs = JSON.parse(resp.result.contents[0].text);
     expect(emptyWs.samples).toHaveLength(0);
+  });
+
+  it('supports native MCP vision PNG image blocks, agentic tools, new resources, and Notion publishing', async () => {
+    const notionRequests: string[] = [];
+    const mockFetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      notionRequests.push(url);
+      if (url.endsWith('/v1/file_uploads')) {
+        return new Response(JSON.stringify({ id: 'fu_mcp_1' }), { status: 200 });
+      }
+      if (url.includes('/send')) {
+        return new Response(JSON.stringify({ status: 'uploaded' }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({ id: '12345678-1234-1234-1234-1234567890ab', url: 'https://notion.so/mcp-report' }),
+        { status: 200 },
+      );
+    }) as unknown as typeof fetch;
+
+    const engine = new FlowCytoMcpEngine({ notionFetch: mockFetch });
+
+    // Vision PNG returns image block + metadata text block
+    const visionRes: any = engine.handleRequest({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'plot', arguments: { xChannel: 'FSC-A', yChannel: 'SSC-A', format: 'png' } },
+    });
+    expect(visionRes.result.content[0].type).toBe('image');
+    expect(visionRes.result.content[0].mimeType).toBe('image/png');
+    expect(Buffer.from(visionRes.result.content[0].data, 'base64').subarray(0, 4)).toEqual(
+      Buffer.from([0x89, 0x50, 0x4e, 0x47]),
+    );
+
+    const studyRes: any = engine.handleRequest({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'analyze_study', arguments: { applyToWorkspace: true } },
+    });
+    expect(studyRes.result.structuredContent.gateCount).toBeGreaterThanOrEqual(6);
+
+    const summaryRes: any = engine.handleRequest({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'resources/read',
+      params: { uri: 'flowcyto://workspace/summary' },
+    });
+    expect(JSON.parse(summaryRes.result.contents[0].text).gates.length).toBeGreaterThanOrEqual(6);
+
+    const statsRes: any = engine.handleRequest({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'resources/read',
+      params: { uri: 'flowcyto://workspace/stats' },
+    });
+    expect(JSON.parse(statsRes.result.contents[0].text).populations.length).toBeGreaterThan(1);
+
+    const provRes: any = engine.handleRequest({
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'resources/read',
+      params: { uri: 'flowcyto://workspace/provenance' },
+    });
+    expect(JSON.parse(provRes.result.contents[0].text).entries.length).toBeGreaterThan(0);
+
+    const notionExportRes: any = engine.handleRequest({
+      jsonrpc: '2.0',
+      id: 6,
+      method: 'tools/call',
+      params: { name: 'notion_export', arguments: { title: 'MCP ELN Export' } },
+    });
+    expect(notionExportRes.result.structuredContent.markdown).toContain('# MCP ELN Export');
+
+    // Rejects literal raw tokens in tool arguments
+    const rawTokenErr: any = await engine.handleRequestAsync({
+      jsonrpc: '2.0',
+      id: 7,
+      method: 'tools/call',
+      params: { name: 'notion_publish', arguments: { token: 'secret', parentPageId: '1234567890abcdef1234567890abcdef' } },
+    });
+    expect(rawTokenErr.error.code).toBe(-32003);
+
+    const prevToken = process.env.NOTION_TOKEN;
+    try {
+      delete process.env.NOTION_TOKEN;
+      delete process.env.FLOWCYTO_NOTION_TOKEN;
+      const missingTok: any = await engine.handleRequestAsync({
+        jsonrpc: '2.0',
+        id: 8,
+        method: 'tools/call',
+        params: { name: 'notion_publish', arguments: { parentPageId: '1234567890abcdef1234567890abcdef' } },
+      });
+      expect(missingTok.error.message).toMatch(/token is missing/i);
+
+      process.env.NOTION_TOKEN = 'ntn_test_mcp_env_token';
+      const pubOk: any = await engine.handleRequestAsync({
+        jsonrpc: '2.0',
+        id: 9,
+        method: 'tools/call',
+        params: {
+          name: 'notion_publish',
+          arguments: { title: 'MCP Published ELN', parentPageId: '1234567890abcdef1234567890abcdef' },
+        },
+      });
+      expect(pubOk.error).toBeUndefined();
+      expect(pubOk.result.structuredContent.pageId).toBe('12345678-1234-1234-1234-1234567890ab');
+      expect(pubOk.result.structuredContent.uploadedImages).toBeGreaterThanOrEqual(1);
+      expect(notionRequests.some((u) => u.endsWith('/v1/pages'))).toBe(true);
+    } finally {
+      if (prevToken === undefined) delete process.env.NOTION_TOKEN;
+      else process.env.NOTION_TOKEN = prevToken;
+    }
   });
 });
