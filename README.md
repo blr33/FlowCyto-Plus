@@ -135,7 +135,7 @@ FlowCyto/
 ├── apps/
 │   ├── web/              # React 19 + Tailwind v4 60fps Cytometry Studio (Web Workers, Canvas/WebGL2, Dark/Light themes, REPL, Cmd+K)
 │   └── desktop/          # Thin Tauri v2 native desktop shell (`org.flowcyto.desktop`, Rust vault, WS bridge, Rayon FCS/binning accel)
-└── assets/               # Light-surface vector branding, README action buttons, Dark/Light screenshots & 1280x720 commercial launch reel
+└── assets/               # Light-surface vector branding, README action buttons, Dark/Light screenshots & 2560x1440 Retina commercial launch reel
 ```
 
 ## Development

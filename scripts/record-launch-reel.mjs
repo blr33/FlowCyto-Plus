@@ -1,5 +1,5 @@
 // Run from the repository root after building `@flowcyto/web`.
-// Produces `assets/flowcyto-launch-reel.webp` (1280x720, 26.2s variable-paced, 240 frames, <= 4.8 MB).
+// Produces `assets/flowcyto-launch-reel.webp` (2560x1440 Retina 2.5K, ~23s variable-paced, <= 9.8 MB).
 // Requires Playwright Chromium and Python 3 with Pillow (WebP animation support).
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -12,31 +12,37 @@ import { preview } from 'vite';
 
 const CAPTURE_VIEWPORT = { width: 1440, height: 900 };
 const REEL_VIEWPORT = { width: 1280, height: 720 };
-const TOTAL_FRAMES = 240;
-const FRAME_MS = 70;
-const MAX_WEBP_BYTES = 4_800_000;
+const MAX_WEBP_BYTES = 9_800_000;
 const REEL_PATH = 'assets/flowcyto-launch-reel.webp';
-const HOLD_BEATS = [
-  { vf: 11, extraMs: 650 },
-  { vf: 30, extraMs: 500 },
-  { vf: 85.5, extraMs: 800 },
-  { vf: 112, extraMs: 550 },
-  { vf: 146, extraMs: 950 },
-  { vf: 179, extraMs: 900 },
-  { vf: 204, extraMs: 600 },
-  { vf: 225, extraMs: 1100 },
-  { vf: 245, extraMs: 1050 },
-  { vf: 262, extraMs: 1000 },
-  { vf: 286, extraMs: 1300 },
-];
 
-function buildDurations() {
-  const durations = Array(TOTAL_FRAMES).fill(FRAME_MS);
-  for (const beat of HOLD_BEATS) {
-    const idx = Math.max(0, Math.min(TOTAL_FRAMES - 1, Math.round((beat.vf / 299) * (TOTAL_FRAMES - 1))));
-    durations[idx] += beat.extraMs;
-  }
-  return durations;
+function buildTimeline() {
+  const out = [];
+  const seg = (n, a, b, ms, extraLast = 0) => {
+    for (let i = 0; i < n; i++) {
+      const vf = n === 1 ? a : a + ((b - a) * i) / (n - 1);
+      out.push({ vf, ms: ms + (i === n - 1 ? extraLast : 0) });
+    }
+  };
+  seg(8, 0, 10, 65, 750);
+  seg(11, 12, 30, 60, 600);
+  seg(8, 31, 38, 60);
+  seg(18, 39, 67, 75);
+  seg(11, 69, 85, 65, 950);
+  seg(4, 87, 92, 65);
+  seg(14, 93, 111, 75, 650);
+  seg(9, 113, 128, 60, 1300);
+  seg(6, 149, 156, 60);
+  seg(6, 157, 165, 60);
+  seg(6, 166, 178, 65, 1250);
+  seg(2, 185, 186, 180);
+  seg(13, 187, 203, 65);
+  seg(1, 204, 204, 800);
+  seg(7, 206, 217, 60, 1500);
+  seg(6, 229, 236, 60, 1400);
+  seg(6, 250, 257, 60, 1350);
+  seg(9, 269, 282, 60, 1650);
+  seg(7, 291, 299, 65);
+  return out;
 }
 
 const temp = await mkdtemp(join(tmpdir(), 'flowcyto-reel-'));
@@ -53,7 +59,7 @@ function easeInOutCubic(t) {
 async function captureLiveStudio(browser, url) {
   const context = await browser.newContext({
     viewport: CAPTURE_VIEWPORT,
-    deviceScaleFactor: 2,
+    deviceScaleFactor: 2.5,
     locale: 'en-US',
   });
   const page = await context.newPage();
@@ -478,9 +484,9 @@ function buildDirectorHtml(manifest) {
   }
   .window-shell {
     position: relative;
-    width: 992px;
-    height: 648px;
-    border-radius: 13px;
+    width: 1056px;
+    height: 686px;
+    border-radius: 12px;
     overflow: hidden;
     background: #ffffff;
     box-shadow:
@@ -496,7 +502,7 @@ function buildDirectorHtml(manifest) {
       0 0 0 1px rgba(255, 255, 255, 0.11);
   }
   .titlebar {
-    height: 28px;
+    height: 26px;
     width: 100%;
     display: flex;
     align-items: center;
@@ -511,7 +517,7 @@ function buildDirectorHtml(manifest) {
     top: 0;
     left: 0;
     right: 0;
-    height: 28px;
+    height: 26px;
     background: #141418;
     border-bottom: 1px solid rgba(255, 255, 255, 0.08);
     z-index: 8;
@@ -549,8 +555,8 @@ function buildDirectorHtml(manifest) {
 
   .viewport-stack {
     position: relative;
-    width: 992px;
-    height: 620px;
+    width: 1056px;
+    height: 660px;
     overflow: hidden;
     background: #f4f4f6;
   }
@@ -558,8 +564,8 @@ function buildDirectorHtml(manifest) {
   .shot-img {
     position: absolute;
     inset: 0;
-    width: 992px;
-    height: 620px;
+    width: 1056px;
+    height: 660px;
     object-fit: cover;
     display: block;
     image-rendering: auto;
@@ -789,8 +795,8 @@ function buildDirectorHtml(manifest) {
 <script>
 const MANIFEST = ${JSON.stringify(manifest)};
 const VIRTUAL_MAX = 299;
-const SX = 992 / 1440;
-const SY = 620 / 900;
+const SX = 1056 / 1440;
+const SY = 660 / 900;
 const clamp = (v, lo = 0, hi = 1) => Math.max(lo, Math.min(hi, v));
 const lerp = (a, b, t) => a + (b - a) * t;
 const norm = (f, a, b) => clamp((f - a) / Math.max(1e-6, b - a));
@@ -802,7 +808,7 @@ const easeOutBack = (t) => {
 };
 
 function toWin(pt) {
-  return { x: pt.x * SX, y: pt.y * SY + 28 };
+  return { x: pt.x * SX, y: pt.y * SY + 26 };
 }
 
 // Preload every capture into Image cache so frame switches have zero network/decode flicker
@@ -986,13 +992,13 @@ window.__renderFrame = (f) => {
     // Act 1: Live Interior Multi-Gate Drag & FlowJo-Style Subset Drill-Down (31 - 118)
     introLockup.style.opacity = '0';
     winTitle.textContent = 'FlowCyto — Interactive Multi-Gate & Subset Drill-Down';
-    const zoomIn = easeInOut(norm(f, 31, 41));
+    const zoomIn = easeInOut(norm(f, 31, 38));
     const zoomOut = easeInOut(norm(f, 113, 118));
     const zWeight = zoomIn * (1 - zoomOut);
-    camScale = lerp(1.0, 1.30, zWeight);
+    camScale = lerp(1.0, 1.26, zWeight);
     // Focus squarely on primary plot + lower metrics strip while keeping bottom-left HUD clear of EVENTS
-    camX = lerp(0, 102, zWeight);
-    camY = lerp(0, -34, zWeight);
+    camX = lerp(0, 104, zWeight);
+    camY = lerp(0, -36, zWeight);
 
     const tc = MANIFEST.tcellsDrag;
     const enterPt = toWin(MANIFEST.coords.enterSubset);
@@ -1036,7 +1042,7 @@ window.__renderFrame = (f) => {
         imgB.style.opacity = String(cross);
         showRipple(rip1, enterPt.x, enterPt.y, norm(f, 75, 82), false);
         showRipple(rip2, enterPt.x, enterPt.y, norm(f, 77, 84), false);
-        camScale = lerp(1.30, 1.35, Math.sin(Math.PI * norm(f, 78, 86)));
+        camScale = lerp(1.26, 1.30, Math.sin(Math.PI * norm(f, 78, 86)));
       }
       setHud(true, '01 · Interactive Multi-Gate', 'Double-click or Enter Subset to drill down.', 'Instant child CD4+ / CD8+ resolution on the active plot', false, 1);
     } else {
@@ -1067,11 +1073,12 @@ window.__renderFrame = (f) => {
     introLockup.style.opacity = '0';
     if (f <= 148) {
       winTitle.textContent = 'FlowCyto — Cytek Aurora Spectral Unmixing (NNLS + AF)';
-      const slideIn = easeOutExpo(norm(f, 119, 127));
+      const slideIn = easeOutExpo(norm(f, 119, 128));
+      const holdMove = easeInOut(norm(f, 119, 128));
       camRotY = lerp(-5.5, 0, slideIn);
-      camScale = lerp(0.96, 1.18, easeInOut(norm(f, 119, 145)));
-      camX = lerp(0, -18, easeInOut(norm(f, 119, 145)));
-      camY = lerp(0, 12, easeInOut(norm(f, 119, 145)));
+      camScale = lerp(0.96, 1.12, holdMove);
+      camX = lerp(0, -16, holdMove);
+      camY = lerp(0, 10, holdMove);
       setImg(imgA, 'quad_drag_13.png');
       setImg(imgB, 'spectral_nnls.png');
       imgB.style.opacity = String(slideIn);
@@ -1080,25 +1087,26 @@ window.__renderFrame = (f) => {
       winTitle.textContent = 'FlowCyto — Deterministic UMAP & FlowSOM';
       const heatPt = toWin(MANIFEST.coords.heatmapCell);
       const slideU = easeOutExpo(norm(f, 149, 156));
+      const uMove = easeInOut(norm(f, 149, 156));
       if (f < 166) {
         setImg(imgA, 'spectral_nnls.png');
         setImg(imgB, 'umap_clusters.png');
         imgB.style.opacity = String(slideU);
-        const cx = lerp(heatPt.x - 140, heatPt.x, easeInOut(norm(f, 155, 164)));
-        const cy = lerp(heatPt.y + 60, heatPt.y, easeInOut(norm(f, 155, 164)));
-        cursor.style.opacity = String(norm(f, 154, 158));
+        const cx = lerp(heatPt.x - 140, heatPt.x, easeInOut(norm(f, 157, 165)));
+        const cy = lerp(heatPt.y + 60, heatPt.y, easeInOut(norm(f, 157, 165)));
+        cursor.style.opacity = String(norm(f, 156, 160));
         cursor.style.transform = 'translate(' + cx.toFixed(1) + 'px, ' + cy.toFixed(1) + 'px)';
       } else {
         const crossM = easeInOut(norm(f, 166, 171));
         setImg(imgA, 'umap_clusters.png');
         setImg(imgB, 'umap_marker.png');
         imgB.style.opacity = String(crossM);
-        cursor.style.opacity = String(1 - norm(f, 177, 183));
+        cursor.style.opacity = String(1 - norm(f, 174, 178));
         cursor.style.transform = 'translate(' + heatPt.x.toFixed(1) + 'px, ' + heatPt.y.toFixed(1) + 'px)';
         showRipple(rip1, heatPt.x, heatPt.y, norm(f, 165, 174), false);
       }
-      camScale = lerp(1.0, 1.15, easeInOut(norm(f, 149, 179)));
-      camX = lerp(0, -14, easeInOut(norm(f, 149, 179)));
+      camScale = lerp(1.0, 1.10, uMove);
+      camX = lerp(0, -12, uMove);
       setHud(true, '02 · High-Dim & FlowSOM', 'Click heatmap markers to recolor UMAP live.', 'Seeded Jacobi PCA, pure-TS UMAP & FlowSOM metaclustering', false, 1 - norm(f, 180, 184));
     }
   } else if (f <= 268) {
@@ -1111,16 +1119,16 @@ window.__renderFrame = (f) => {
       imgWipe.style.opacity = '1';
       const wProg = easeInOut(norm(f, 187, 202));
       darkStage = wProg;
-      // Collinear diagonal sweep across 1280x720 outer stage, macOS titlebar (y:36..64), AND viewport (x:144..1136, y:64..684)
+      // Collinear diagonal sweep across 1280x720 outer stage, macOS titlebar (y:17..43), AND viewport (x:112..1168, y:43..703)
       const stageTopX = lerp(-40, 1440, wProg);
       const stageBotX = stageTopX - 126;
       const topCut = clamp((stageTopX / 1280) * 100, 0, 100);
       const botCut = clamp((stageBotX / 1280) * 100, 0, 100);
       const xAtY = (y) => lerp(stageTopX, stageBotX, y / 720);
-      const tbTopCut = clamp(((xAtY(36) - 144) / 992) * 100, 0, 100);
-      const tbBotCut = clamp(((xAtY(64) - 144) / 992) * 100, 0, 100);
-      const winTopCut = clamp(((xAtY(64) - 144) / 992) * 100, 0, 100);
-      const winBotCut = clamp(((xAtY(684) - 144) / 992) * 100, 0, 100);
+      const tbTopCut = clamp(((xAtY(17) - 112) / 1056) * 100, 0, 100);
+      const tbBotCut = clamp(((xAtY(43) - 112) / 1056) * 100, 0, 100);
+      const winTopCut = clamp(((xAtY(43) - 112) / 1056) * 100, 0, 100);
+      const winBotCut = clamp(((xAtY(703) - 112) / 1056) * 100, 0, 100);
       darkWipe.style.clipPath = 'polygon(0% 0%, ' + topCut.toFixed(2) + '% 0%, ' + botCut.toFixed(2) + '% 100%, 0% 100%)';
       titlebarDark.style.clipPath = 'polygon(0% 0%, ' + tbTopCut.toFixed(2) + '% 0%, ' + tbBotCut.toFixed(2) + '% 100%, 0% 100%)';
       imgWipe.style.clipPath = 'polygon(0% 0%, ' + winTopCut.toFixed(2) + '% 0%, ' + winBotCut.toFixed(2) + '% 100%, 0% 100%)';
@@ -1147,7 +1155,7 @@ window.__renderFrame = (f) => {
       setImg(imgB, 'agent_hub_diag.png');
       const mIn = easeOutExpo(norm(f, 206, 211));
       imgB.style.opacity = String(mIn);
-      camScale = lerp(1.0, 1.15, easeOutExpo(norm(f, 206, 222)));
+      camScale = lerp(1.0, 1.12, easeOutExpo(norm(f, 206, 216)));
       topBadge.textContent = '25 MCP Tools · Claude · Codex · Cursor · VS Code';
       topBadge.style.opacity = String(mIn);
       setHud(true, '03 · AI-Native Architecture', 'Automated panel audit & cohort shifts.', 'Live WebSocket bridge (:47831) + native PNG vision MCP', true, 1);
@@ -1162,7 +1170,7 @@ window.__renderFrame = (f) => {
         setImg(imgB, 'notion_modal.png');
         const nIn = easeOutExpo(norm(f, 229, 234));
         imgB.style.opacity = String(nIn);
-        camScale = lerp(1.15, 1.08, nIn);
+        camScale = lerp(1.12, 1.06, easeOutExpo(norm(f, 229, 236)));
         topBadge.textContent = 'Notion ELN · Markdown · API Blocks · Live Embed';
         topBadge.style.opacity = '1';
         setHud(true, '03 · Electronic Lab Notebook', 'Publish reports & plots straight to Notion.', 'One-click Markdown, REST blocks & ?embed=notion iframe', true, 1);
@@ -1172,7 +1180,7 @@ window.__renderFrame = (f) => {
         setImg(imgB, 'layout_comparison.png');
         const lIn = easeOutExpo(norm(f, 250, 255));
         imgB.style.opacity = String(lIn);
-        camScale = lerp(1.08, 1.0, lIn);
+        camScale = lerp(1.06, 1.0, easeOutExpo(norm(f, 250, 257)));
         topBadge.textContent = 'Vector SVG · PDF 1.4 · Donor Overlay';
         topBadge.style.opacity = String(1 - norm(f, 264, 268));
         setHud(true, '03 · Publication Figures', 'Multi-donor overlay to clean SVG & PDF 1.4.', 'Deterministic scientific graphics ready for journals', true, 1 - norm(f, 264, 268));
@@ -1247,12 +1255,12 @@ function startStaticServer(rootMap) {
   });
 }
 
-async function renderDirectorFrames(browser, directorHtml) {
+async function renderDirectorFrames(browser, directorHtml, timeline) {
   const { server, baseUrl } = await startStaticServer({ directorHtml });
   try {
     const context = await browser.newContext({
       viewport: REEL_VIEWPORT,
-      deviceScaleFactor: 1,
+      deviceScaleFactor: 2,
       locale: 'en-US',
     });
     const page = await context.newPage();
@@ -1265,13 +1273,12 @@ async function renderDirectorFrames(browser, directorHtml) {
     await page.evaluate(() => window.__preloadAll());
     assert.deepEqual(errors, []);
 
-    for (let f = 0; f < TOTAL_FRAMES; f++) {
-      const virtualF = (f / (TOTAL_FRAMES - 1)) * 299;
-      await page.evaluate((frameIndex) => window.__renderFrame(frameIndex), virtualF);
+    for (let f = 0; f < timeline.length; f++) {
+      await page.evaluate((frameIndex) => window.__renderFrame(frameIndex), timeline[f].vf);
       const outPath = join(renderDir, `frame_${String(f).padStart(4, '0')}.png`);
       await page.screenshot({ path: outPath, animations: 'disabled', caret: 'hide' });
-      if (f % 40 === 0 || f === TOTAL_FRAMES - 1) {
-        console.log(`[director] rendered frame ${f + 1}/${TOTAL_FRAMES}`);
+      if (f % 30 === 0 || f === timeline.length - 1) {
+        console.log(`[director] rendered frame ${f + 1}/${timeline.length} (2560x1440)`);
       }
     }
     assert.deepEqual(errors, []);
@@ -1281,7 +1288,7 @@ async function renderDirectorFrames(browser, directorHtml) {
   }
 }
 
-function encodeWebp(durationsPath) {
+function encodeWebp(durationsPath, expectedFrames) {
   const outWebp = join(temp, 'reel.webp');
   execFileSync(
     'python3',
@@ -1308,11 +1315,11 @@ assert len(paths) == expected_frames, f"Expected {expected_frames} frames, got {
 frames = []
 for p in paths:
     with Image.open(p) as im:
-        assert im.size == (1280, 720), f"Bad frame size {im.size}"
+        assert im.size == (2560, 1440), f"Bad frame size {im.size}"
         frames.append(im.convert('RGB'))
 
 chosen = None
-for q in [82, 78, 75, 72, 68]:
+for q in [92, 90, 88, 86, 84, 80]:
     cand = out_path + f'.q{q}.webp'
     frames[0].save(
         cand,
@@ -1324,7 +1331,7 @@ for q in [82, 78, 75, 72, 68]:
         method=5,
         minimize_size=True,
         kmin=8,
-        kmax=14,
+        kmax=16,
         loop=0,
     )
     sz = os.stat(cand).st_size
@@ -1336,19 +1343,19 @@ for q in [82, 78, 75, 72, 68]:
     else:
         os.remove(cand)
 
-assert chosen is not None, f"Even q=68 exceeded {max_bytes} bytes!"
+assert chosen is not None, f"Even q=80 exceeded {max_bytes} bytes!"
 q, sz = chosen
 
 with Image.open(out_path) as reel:
     assert reel.is_animated, "WebP must be animated"
     assert reel.info.get('loop') == 0, f"Expected infinite loop=0, got {reel.info.get('loop')}"
-    assert reel.size == (1280, 720), f"Unexpected size {reel.size}"
+    assert reel.size == (2560, 1440), f"Unexpected size {reel.size}"
     assert 1 <= reel.n_frames <= expected_frames, f"Unexpected frame count {reel.n_frames}"
     total_ms = 0
     for i in range(reel.n_frames):
         reel.seek(i)
         reel.load()
-        assert reel.size == (1280, 720), f"frame {i} size={reel.size}"
+        assert reel.size == (2560, 1440), f"frame {i} size={reel.size}"
         assert reel.mode in ('RGB', 'RGBA'), f"frame {i} mode={reel.mode}"
         if reel.mode == 'RGBA':
             assert reel.getextrema()[3] == (255, 255), f"frame {i} has non-opaque alpha {reel.getextrema()[3]}"
@@ -1360,7 +1367,7 @@ with Image.open(out_path) as reel:
       outWebp,
       String(MAX_WEBP_BYTES),
       durationsPath,
-      String(TOTAL_FRAMES),
+      String(expectedFrames),
     ],
     { stdio: 'inherit' },
   );
@@ -1369,6 +1376,7 @@ with Image.open(out_path) as reel:
 
 try {
   await mkdir('assets', { recursive: true });
+  const timeline = buildTimeline();
   let previewServer = await preview({ root: 'apps/web', preview: { host: '127.0.0.1', port: 0 } });
   const browser = await chromium.launch();
   try {
@@ -1377,14 +1385,14 @@ try {
     previewServer = null;
     await writeFile(join(temp, 'manifest.json'), JSON.stringify(manifest, null, 2));
     const directorHtml = await buildDirectorHtml(manifest);
-    await renderDirectorFrames(browser, directorHtml);
+    await renderDirectorFrames(browser, directorHtml, timeline);
   } finally {
     await browser.close();
     if (previewServer) await previewServer.close();
   }
   const durationsPath = join(temp, 'durations.json');
-  await writeFile(durationsPath, JSON.stringify(buildDurations()));
-  const outWebp = encodeWebp(durationsPath);
+  await writeFile(durationsPath, JSON.stringify(timeline.map((t) => t.ms)));
+  const outWebp = encodeWebp(durationsPath, timeline.length);
   await copyFile(outWebp, REEL_PATH);
   console.log('[done] wrote', REEL_PATH);
 } finally {
