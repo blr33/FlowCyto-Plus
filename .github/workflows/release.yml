@@ -139,10 +139,32 @@ jobs:
           TAG: ${{ steps.release_tag.outputs.tag }}
         run: |
           if ! gh release view "$TAG" >/dev/null 2>&1; then
+            cat <<'EOF' | sed "s|__TAG__|${TAG}|g" > /tmp/release-notes.md
+          ### Which file should I download?
+
+          | Your Computer | Click This File | How to Open |
+          | :--- | :--- | :--- |
+          | **Mac** (Apple Silicon & Intel) | [FlowCyto-macOS.dmg](https://github.com/jameshyojaelee/FlowCyto/releases/download/__TAG__/FlowCyto-macOS.dmg) | Drag to Applications, then **Right-click → Open** on first launch |
+          | **Windows** (10 / 11 64-bit) | [FlowCyto-Windows-Setup.exe](https://github.com/jameshyojaelee/FlowCyto/releases/download/__TAG__/FlowCyto-Windows-Setup.exe) | Run installer (click **More info → Run anyway** if SmartScreen prompts) |
+          | **Ubuntu / Debian** (x64) | [FlowCyto-Linux-x64.deb](https://github.com/jameshyojaelee/FlowCyto/releases/download/__TAG__/FlowCyto-Linux-x64.deb) | `sudo apt install ./FlowCyto-Linux-x64.deb` (or use portable [`.AppImage`](https://github.com/jameshyojaelee/FlowCyto/releases/download/__TAG__/FlowCyto-Linux-x64.AppImage)) |
+          | **No Install (Browser)** | [Launch Web Studio](https://jameshyojaelee.github.io/FlowCyto/) | Opens directly in Chrome, Safari, Edge, or Firefox |
+
+          Not sure? Use the **[guided Download Page](https://jameshyojaelee.github.io/FlowCyto/download/)** which picks the right installer automatically.
+
+          <details>
+          <summary>All installers (MSI, RPM, ARM64) &amp; SHA-256 checksums</summary>
+
+          - Windows MSI: `FlowCyto-Windows.msi`
+          - Linux RPM (x64): `FlowCyto-Linux-x64.rpm`
+          - Linux ARM64: `FlowCyto-Linux-arm64.deb`, `FlowCyto-Linux-arm64.rpm`
+          - Checksums: `SHA256SUMS.txt`
+
+          </details>
+          EOF
             gh release create "$TAG" \
               --draft \
               --title "FlowCyto ${TAG}" \
-              --notes $'Cross-platform FlowCyto desktop installers:\n- macOS Universal (Apple Silicon + Intel `.dmg`)\n- Windows x64 (`.msi` / `.exe`)\n- Linux x64 (`.deb`, `.rpm`, `.AppImage`)\n- Linux ARM64 (`.deb`, `.rpm`)\n- Checksums: `SHA256SUMS.txt`'
+              --notes-file /tmp/release-notes.md
           fi
 
   release-desktop:
@@ -304,6 +326,24 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s globstar nullglob
+          mkdir -p dist-artifacts/aliases
+          copy_alias() {
+            local src_glob="$1"
+            local alias_name="$2"
+            local matches=($src_glob)
+            if [ "${#matches[@]}" -gt 0 ] && [ -f "${matches[0]}" ]; then
+              cp "${matches[0]}" "dist-artifacts/aliases/${alias_name}"
+            fi
+          }
+          copy_alias "dist-artifacts/**/FlowCyto_*_universal.dmg" "FlowCyto-macOS.dmg"
+          copy_alias "dist-artifacts/**/FlowCyto_*_x64-setup.exe" "FlowCyto-Windows-Setup.exe"
+          copy_alias "dist-artifacts/**/FlowCyto_*_x64_en-US.msi" "FlowCyto-Windows.msi"
+          copy_alias "dist-artifacts/**/FlowCyto_*_amd64.deb" "FlowCyto-Linux-x64.deb"
+          copy_alias "dist-artifacts/**/FlowCyto_*_amd64.AppImage" "FlowCyto-Linux-x64.AppImage"
+          copy_alias "dist-artifacts/**/FlowCyto-*-1.x86_64.rpm" "FlowCyto-Linux-x64.rpm"
+          copy_alias "dist-artifacts/**/FlowCyto_*_arm64.deb" "FlowCyto-Linux-arm64.deb"
+          copy_alias "dist-artifacts/**/FlowCyto-*-1.aarch64.rpm" "FlowCyto-Linux-arm64.rpm"
+
           ASSETS=(dist-artifacts/**/*)
           FILES=()
           for f in "${ASSETS[@]}"; do
@@ -317,4 +357,26 @@ jobs:
           fi
           (cd dist-artifacts && find . -type f ! -name SHA256SUMS.txt -print0 | xargs -0 sha256sum | sed 's| \./| |g' > SHA256SUMS.txt)
           gh release upload "$TAG" "${FILES[@]}" dist-artifacts/SHA256SUMS.txt --clobber
-          gh release edit "$TAG" --draft=false --latest
+          cat <<'EOF' | sed "s|__TAG__|${TAG}|g" > /tmp/release-notes.md
+          ### Which file should I download?
+
+          | Your Computer | Click This File | How to Open |
+          | :--- | :--- | :--- |
+          | **Mac** (Apple Silicon & Intel) | [FlowCyto-macOS.dmg](https://github.com/jameshyojaelee/FlowCyto/releases/download/__TAG__/FlowCyto-macOS.dmg) | Drag to Applications, then **Right-click → Open** on first launch |
+          | **Windows** (10 / 11 64-bit) | [FlowCyto-Windows-Setup.exe](https://github.com/jameshyojaelee/FlowCyto/releases/download/__TAG__/FlowCyto-Windows-Setup.exe) | Run installer (click **More info → Run anyway** if SmartScreen prompts) |
+          | **Ubuntu / Debian** (x64) | [FlowCyto-Linux-x64.deb](https://github.com/jameshyojaelee/FlowCyto/releases/download/__TAG__/FlowCyto-Linux-x64.deb) | `sudo apt install ./FlowCyto-Linux-x64.deb` (or use portable [`.AppImage`](https://github.com/jameshyojaelee/FlowCyto/releases/download/__TAG__/FlowCyto-Linux-x64.AppImage)) |
+          | **No Install (Browser)** | [Launch Web Studio](https://jameshyojaelee.github.io/FlowCyto/) | Opens directly in Chrome, Safari, Edge, or Firefox |
+
+          Not sure? Use the **[guided Download Page](https://jameshyojaelee.github.io/FlowCyto/download/)** which picks the right installer automatically.
+
+          <details>
+          <summary>All installers (MSI, RPM, ARM64) &amp; SHA-256 checksums</summary>
+
+          - Windows MSI: `FlowCyto-Windows.msi`
+          - Linux RPM (x64): `FlowCyto-Linux-x64.rpm`
+          - Linux ARM64: `FlowCyto-Linux-arm64.deb`, `FlowCyto-Linux-arm64.rpm`
+          - Checksums: `SHA256SUMS.txt`
+
+          </details>
+          EOF
+          gh release edit "$TAG" --draft=false --latest --notes-file /tmp/release-notes.md

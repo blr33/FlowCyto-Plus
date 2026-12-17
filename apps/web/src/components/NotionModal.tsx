@@ -13,10 +13,13 @@ export function NotionModal({ close }: { close: () => void }) {
   const [includeComparison, setIncludeComparison] = useState(true);
   const [notes, setNotes] = useState('');
 
-  const origin =
-    typeof window !== 'undefined' && window.location.origin && window.location.origin !== 'null'
-      ? window.location.origin + window.location.pathname
-      : 'https://studio.flowcyto.org/';
+  const isWebOrigin =
+    typeof window !== 'undefined' &&
+    /^https?:\/\//i.test(window.location.origin) &&
+    !/tauri\.localhost$/i.test(window.location.hostname);
+  const origin = isWebOrigin
+    ? window.location.origin + window.location.pathname
+    : 'https://jameshyojaelee.github.io/FlowCyto/';
 
   const embedUrl = buildNotionEmbedUrl(origin, {
     fixture: s.study.fixture !== 'local' ? s.study.fixture : undefined,

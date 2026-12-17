@@ -5,9 +5,13 @@
   A modern MIT-licensed alternative to FlowJo, FCS Express, Cytobank, and OMIQ — built on one deterministic scientific engine across Desktop, Web, CLI, and MCP.</p>
 
   <p>
-    <a href="https://github.com/jameshyojaelee/FlowCyto/releases/latest"><img src="assets/btn-download.svg" alt="Download Desktop App" height="40" /></a>&nbsp;&nbsp;
+    <a href="https://jameshyojaelee.github.io/FlowCyto/download/"><img src="assets/btn-download.svg" alt="Download Desktop App" height="40" /></a>&nbsp;&nbsp;
     <a href="#cli--ai-agent-quickstart"><img src="assets/btn-cli.svg" alt="Install CLI & MCP" height="40" /></a>&nbsp;&nbsp;
-    <a href="#development"><img src="assets/btn-web.svg" alt="Launch Web Studio" height="40" /></a>
+    <a href="https://jameshyojaelee.github.io/FlowCyto/"><img src="assets/btn-web.svg" alt="Launch Web Studio" height="40" /></a>
+  </p>
+
+  <p>
+    <sub>Direct download: <a href="https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-macOS.dmg"><strong>Mac (.dmg)</strong></a> · <a href="https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-Windows-Setup.exe"><strong>Windows (.exe)</strong></a> · <a href="https://jameshyojaelee.github.io/FlowCyto/download/#linux"><strong>Linux (.deb / .AppImage)</strong></a> · <a href="https://github.com/jameshyojaelee/FlowCyto/releases/latest">All releases</a></sub>
   </p>
 
   <p>
@@ -53,11 +57,16 @@
 | **Quality Control &amp; Gating** | PeacoQC/FlowAI time-series flow-rate, signal-drift &amp; margin QC; 6-type hierarchical DAG (`Polygon`, `Rectangle`, `Rotated Ellipse`, `Quadrant`, `Range`, `Boolean`); multi-gate plots + subset drill-down; AI Gating Proposer + FMO leakage validator (`<= 1%`); automated panel diagnostics |
 | **File Formats, Notion &amp; Handoff** | Lossless **FCS 2.0 / 3.0 / 3.1 / 3.2** (`F`/`D`/`I`/`A`, LE/BE, `$PnE`, `$NEXTDATA`), **.lmd**, **.acs**, **FlowJo `.wsp`**, **Gating-ML 2.0**, **GraphPad Prism `.pzfx`**, **Python `AnnData`/`FlowKit`**, **R `flowCore`**, Vector **SVG** &amp; **PDF 1.4**, **Notion ELN** (Markdown, REST API + PNG upload, live `?embed=notion`) |
 
-## Desktop Apps (macOS, Windows, Linux)
+## Desktop Apps & Live Web Studio
 
-- **macOS Universal**: Native `.dmg` / `FlowCyto.app` (`arm64` + `x86_64`)
-- **Windows x64**: `.msi` and NSIS `.exe` installers
-- **Linux x64 &amp; ARM64**: Native `.deb`, `.rpm`, and `.AppImage` (`libwebkit2gtk-4.1-0`, X11 + Wayland support with automatic NVIDIA DMA-BUF safety guard)
+| Platform | 1-Click Download / Launch | First-Time Install Guide |
+| :--- | :--- | :--- |
+| **Mac** (Apple Silicon &amp; Intel) | [**FlowCyto-macOS.dmg**](https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-macOS.dmg) | Drag **FlowCyto** to **Applications**, then **Right-click → Open** on first launch *(unsigned open-source app; on macOS Sequoia allow once in System Settings → Privacy &amp; Security)* |
+| **Windows** (10 / 11 64-bit) | [**FlowCyto-Windows-Setup.exe**](https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-Windows-Setup.exe) | Run the installer *(if Windows SmartScreen prompts, click **More info → Run anyway**)* · [Enterprise `.msi`](https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-Windows.msi) |
+| **Linux** (x64 &amp; ARM64) | [**Ubuntu / Debian `.deb`**](https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-Linux-x64.deb) · [**`.AppImage`**](https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-Linux-x64.AppImage) | `sudo apt install ./FlowCyto-Linux-x64.deb` (or run `.AppImage`) · [Fedora `.rpm`](https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-Linux-x64.rpm) · [ARM64 `.deb`](https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-Linux-arm64.deb) · [ARM64 `.rpm`](https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-Linux-arm64.rpm) *(Wayland + NVIDIA DMA-BUF guard built in)* |
+| **Browser** (Zero Install) | [**Open FlowCyto Web Studio**](https://jameshyojaelee.github.io/FlowCyto/) | Runs 100% locally inside Chrome, Safari, Edge, or Firefox — your `.fcs` files never leave your computer |
+
+Not sure which file fits your computer? Open the **[guided Download Page](https://jameshyojaelee.github.io/FlowCyto/download/)** — it picks the right installer automatically.
 
 ---
 
