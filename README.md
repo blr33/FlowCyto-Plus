@@ -23,7 +23,7 @@
 ## Workbench in Action
 
 <div align="center">
-  <img src="assets/flowcyto-launch-reel.webp" alt="FlowCyto Launch Reel — 60fps Density Plots, AI Gating Copilot, UMAP/FlowSOM Explorer, and Publication Figure Export" width="100%" />
+  <img src="assets/flowcyto-launch-reel.webp" alt="FlowCyto Launch Reel — Multi-Gate Drill-Down, Spectral NNLS, UMAP/FlowSOM, AI Agent Hub, and Notion ELN" width="100%" />
 </div>
 
 <table>
@@ -135,7 +135,7 @@ FlowCyto/
 ├── apps/
 │   ├── web/              # React 19 + Tailwind v4 60fps Cytometry Studio (Web Workers, Canvas/WebGL2, Dark/Light themes, REPL, Cmd+K)
 │   └── desktop/          # Thin Tauri v2 native desktop shell (`org.flowcyto.desktop`, Rust vault, WS bridge, Rayon FCS/binning accel)
-└── assets/               # Light-surface vector branding, README action buttons, Dark/Light screenshots & 1920x1080 launch reel
+└── assets/               # Light-surface vector branding, README action buttons, Dark/Light screenshots & 1280x720 commercial launch reel
 ```
 
 ## Development
