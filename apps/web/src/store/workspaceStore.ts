@@ -303,8 +303,8 @@ export function useWorkspace() {
       change(next);
     });
   const trees = () => study.samples.map((s) => s.gates);
-  function write(lists: Trees, drag = false, base = study) {
-    localGates.current = lists[index];
+  function write(lists: Trees, drag = false, base = study, activeIndex = index) {
+    localGates.current = lists[activeIndex];
     const samples = base.samples.map((s, i) => (s.gates === lists[i] ? s : { ...s, gates: lists[i] }));
     update({ study: { ...base, samples }, dirty: true }, drag);
   }
@@ -339,6 +339,7 @@ export function useWorkspace() {
       all[index] = list;
       write(all, true);
     }
+    return list;
   }
   function add(g: c.GateNode) {
     const existing = gates.find((a) => linked(a, g));
@@ -572,7 +573,7 @@ export function useWorkspace() {
         const lists = trees();
         lists[target] = remaining;
         remember(trees());
-        write(lists, false, study);
+        write(lists, false, study, target);
         const nextNode = remaining.find((g) => g.id === gateId);
         setFocus({ index: target, gateId: nextNode?.id ?? 'root', view: viewFor(data, nextNode) });
         setTab('canvas');
@@ -620,7 +621,7 @@ export function useWorkspace() {
       const lists = trees();
       lists[target] = merged;
       remember(trees());
-      write(lists, false, base);
+      write(lists, false, base, target);
       const node = list[0] ?? merged.find((g) => g.id === gateId);
       setFocus({ index: target, gateId: node?.id ?? 'root', view: viewFor(ds, node) });
       setTab('canvas');
@@ -678,12 +679,21 @@ export function useWorkspace() {
         setConsole(false);
         return;
       }
-      if (busy || isGateDragging()) {
-        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      const dragging = isGateDragging();
+      const inInput =
+        e.target instanceof HTMLElement &&
+        (e.target.isContentEditable || !!e.target.closest('input,textarea,select'));
+      if (busy || dragging) {
+        const lower = e.key.toLowerCase();
+        if (
+          ((e.metaKey || e.ctrlKey) &&
+            (lower === 'k' || (lower === 'z' && (dragging || (!dialog && !inInput))))) ||
+          ((dragging || (!dialog && !inInput)) &&
+            (e.key === 'Delete' || e.key === 'Backspace' || e.key.startsWith('Arrow')))
+        ) {
           e.preventDefault();
-          return;
         }
-        if (busy) return;
+        return;
       }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();

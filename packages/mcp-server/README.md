@@ -6,6 +6,7 @@ STDIO and Streamable HTTP Model Context Protocol (MCP) server (`flowcyto-mcp`) p
 
 ```bash
 flowcyto-mcp --workspace-root /path/to/study
+export FLOWCYTO_MCP_TOKEN="replace-with-a-random-secret"
 flowcyto-mcp --http --port 47832 --token "$FLOWCYTO_MCP_TOKEN"
 ```
 

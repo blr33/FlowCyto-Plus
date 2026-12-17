@@ -1,10 +1,10 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createEmptyWorkspace, parseFcs, serializeWorkspaceJson } from '@flowcyto/cyto-core';
-import { generatePbmcStarterBundle, generateSpectralAuroraBundle } from '@flowcyto/cyto-data';
+import { createEmptyWorkspace, parseFcs, serializeWorkspaceJson, writeFcs } from '@flowcyto/cyto-core';
+import { generateCellCycleAndProliferationFixture, generatePbmcStarterBundle, generateSpectralAuroraBundle } from '@flowcyto/cyto-data';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { EXIT_OK, EXIT_USAGE, installAgentConfigs, runCli } from '../src/index.js';
+import { EXIT_OK, EXIT_USAGE, installAgentConfigs, parseCliArgs, runCli, runGitInit, runInitAgent } from '../src/index.js';
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -175,5 +175,274 @@ describe('@flowcyto/cli adversarial hardening', () => {
     } finally {
       fs.chmodSync(roPath, 0o644);
     }
+  });
+
+  it('rejects missing flag values, resolves WS endpoint lazily, and validates mcp --token', async () => {
+    expect(() => parseCliArgs(['gate', 'a.fcs', '--workspace'])).toThrow(/Missing value for --workspace/);
+    expect(() => parseCliArgs(['gate', 'a.fcs', '--workspace', '--json'])).toThrow(
+      /Missing value for --workspace/,
+    );
+    // Negative numbers must still parse cleanly
+    const negParsed = parseCliArgs(['qc', 'a.fcs', '--flow-z', '-0.5']);
+    expect(negParsed.flags['flow-z']).toBe('-0.5');
+
+    // Invalid FLOWCYTO_WS_URL must NOT break --help, and DOES fail lazily with EXIT_USAGE on --sync
+    const prevWsUrl = process.env.FLOWCYTO_WS_URL;
+    process.env.FLOWCYTO_WS_URL = 'ws://evil.example:1234';
+    try {
+      const helpRes = await captureCli(['--help', '--json']);
+      expect(helpRes.code).toBe(EXIT_OK);
+
+      const tmp = makeTempDir('flowcyto-cli-lazyws-');
+      dirs.push(tmp);
+      const fcs = path.join(tmp, 'a.fcs');
+      fs.writeFileSync(fcs, generatePbmcStarterBundle(100).files['PBMC_Healthy_Donor1.fcs']);
+      await expect(runCli(['inspect', fcs, '--sync', '--json'])).rejects.toMatchObject({
+        exitCode: EXIT_USAGE,
+      });
+    } finally {
+      if (prevWsUrl === undefined) delete process.env.FLOWCYTO_WS_URL;
+      else process.env.FLOWCYTO_WS_URL = prevWsUrl;
+    }
+
+    // mcp --token validation
+    await expect(runCli(['mcp', '--token='])).rejects.toMatchObject({ exitCode: EXIT_USAGE });
+    await expect(runCli(['mcp', '--token=   '])).rejects.toMatchObject({ exitCode: EXIT_USAGE });
+    await expect(runCli(['mcp', '--token'])).rejects.toMatchObject({ exitCode: EXIT_USAGE });
+  });
+
+  it('handles case-insensitive FLOWCYTO_COMPENSATED, partial matrix safety, compensation in dimred/cell-cycle/proliferation/plot, FMO quadrant auditing, and 9-arg diff', async () => {
+    const tmp = makeTempDir('flowcyto-cli-comp-fmo-');
+    dirs.push(tmp);
+    const pbmc = generatePbmcStarterBundle(600);
+    const rawFcs = path.join(tmp, 'healthy.fcs');
+    const fmoFcs = path.join(tmp, 'FMO_CCR7_BV605.fcs');
+    const wsPath = path.join(tmp, 'study.flowcyto.json');
+    fs.writeFileSync(rawFcs, pbmc.files['PBMC_Healthy_Donor1.fcs']);
+    fs.writeFileSync(fmoFcs, pbmc.files['FMO_CCR7_BV605.fcs']);
+
+    // Partial-channel compensation matrix in workspace must NOT crash applyCompensation
+    const partialWs = createEmptyWorkspace('Partial');
+    partialWs.compensationMatrices.push({
+      id: 'partial_mat',
+      name: 'Partial',
+      channels: ['FITC-A', 'NON_EXISTENT_CH'],
+      spillover: [
+        [1, 0.1],
+        [0.1, 1],
+      ],
+      inverse: [
+        [1.01, -0.101],
+        [-0.101, 1.01],
+      ],
+      conditionNumber: 1.2,
+    });
+    const partialWsPath = path.join(tmp, 'partial.flowcyto.json');
+    fs.writeFileSync(partialWsPath, serializeWorkspaceJson(partialWs));
+    const statsPartial = await captureCli(['stats', rawFcs, '--workspace', partialWsPath, '--json']);
+    expect(statsPartial.code).toBe(EXIT_OK);
+
+    // Case-insensitive flowcyto_compensated keyword prevents double-compensation
+    const dsRaw = parseFcs(new Uint8Array(fs.readFileSync(rawFcs)));
+    expect(dsRaw.spillover).toBeDefined();
+    const lcCompFcs = path.join(tmp, 'lc_compensated.fcs');
+    const dsWithLcKey = {
+      ...dsRaw,
+      keywords: { ...dsRaw.keywords, flowcyto_compensated: 'true' },
+    };
+    fs.writeFileSync(lcCompFcs, writeFcs(dsWithLcKey, { version: 'FCS3.1' }));
+    const statsLc = await captureCli(['stats', lcCompFcs, '--workspace', partialWsPath, '--json']);
+    expect(statsLc.code).toBe(EXIT_OK);
+    expect(JSON.parse(statsLc.stdout).samples[0].compensated).toBe(false);
+
+    // cell-cycle and proliferation run cleanly with --workspace and --raw
+    const ccFixture = generateCellCycleAndProliferationFixture(400);
+    const ccPath = path.join(tmp, 'cc.fcs');
+    fs.writeFileSync(ccPath, Object.values(ccFixture.files)[0]);
+    const ccRes = await captureCli(['cell-cycle', ccPath, '--workspace', partialWsPath, '--raw', '--json']);
+    expect(ccRes.code).toBe(EXIT_OK);
+    const prolifRes = await captureCli(['proliferation', ccPath, '--workspace', partialWsPath, '--raw', '--json']);
+    expect(prolifRes.code).toBe(EXIT_OK);
+
+    // gate --propose --fmo matches yChannel CCR7 on positive quadrants (Q2/Q1) and passes channel explicitly
+    const propRes = await captureCli([
+      'gate',
+      rawFcs,
+      '--propose',
+      '--fmo',
+      fmoFcs,
+      '--workspace',
+      wsPath,
+      '--json',
+    ]);
+    expect(propRes.code).toBe(EXIT_OK);
+    const propJson = JSON.parse(propRes.stdout);
+    expect(Array.isArray(propJson.fmoChecks)).toBe(true);
+    expect(propJson.fmoChecks).toHaveLength(2);
+    expect(propJson.fmoChecks.every((c: any) => c.channel === 'BV605-A')).toBe(true);
+    expect(propJson.fmoChecks.map((c: any) => c.gateId).sort()).toEqual(['ai_cd4_cm', 'ai_cd4_naive']);
+
+    // Standalone gate --fmo (without --gate) selects positive CCR7 quadrant (not Q3 TEMRA) and accepts CH=file.fcs
+    const standaloneFmo = await captureCli([
+      'gate',
+      rawFcs,
+      '--fmo',
+      fmoFcs,
+      '--workspace',
+      wsPath,
+      '--json',
+    ]);
+    expect(standaloneFmo.code).toBe(EXIT_OK);
+    const stFmoJson = JSON.parse(standaloneFmo.stdout);
+    expect(stFmoJson.channel).toBe('BV605-A');
+    expect(stFmoJson.gateId).not.toBe('ai_cd4_temra');
+    expect(['ai_cd4_cm', 'ai_cd4_naive']).toContain(stFmoJson.gateId);
+
+    const prefixedFmo = await captureCli([
+      'gate',
+      rawFcs,
+      '--fmo',
+      `BV605-A=${fmoFcs}`,
+      '--workspace',
+      wsPath,
+      '--json',
+    ]);
+    expect(prefixedFmo.code).toBe(EXIT_OK);
+    expect(JSON.parse(prefixedFmo.stdout).channel).toBe('BV605-A');
+
+    // dimred and plot work with --workspace, --gate, and --raw
+    const dimredRes = await captureCli([
+      'dimred',
+      rawFcs,
+      '--method',
+      'pca',
+      '--workspace',
+      wsPath,
+      '--gate',
+      'ai_cells',
+      '--max-events',
+      '200',
+      '--json',
+    ]);
+    expect(dimredRes.code).toBe(EXIT_OK);
+    expect(JSON.parse(dimredRes.stdout).eventCount).toBeLessThanOrEqual(200);
+
+    const pngOut = path.join(tmp, 'gated.png');
+    const plotRes = await captureCli([
+      'plot',
+      rawFcs,
+      '--x',
+      'FSC-A',
+      '--y',
+      'SSC-A',
+      '--format',
+      'png',
+      '--colormap',
+      'plasma',
+      '--workspace',
+      wsPath,
+      '--gate',
+      'ai_cells',
+      '--out',
+      pngOut,
+      '--json',
+    ]);
+    expect(plotRes.code).toBe(EXIT_OK);
+    expect(fs.existsSync(pngOut)).toBe(true);
+
+    // 9-arg Git diff driver invocation (rename/copy)
+    const ws2Path = path.join(tmp, 'study2.flowcyto.json');
+    fs.copyFileSync(wsPath, ws2Path);
+    const diff9 = await captureCli([
+      'diff',
+      'old/study.flowcyto.json',
+      wsPath,
+      '1111111111111111111111111111111111111111',
+      '100644',
+      ws2Path,
+      '2222222222222222222222222222222222222222',
+      '100644',
+      'new/study.flowcyto.json',
+      'R100',
+      '--json',
+    ]);
+    expect(diff9.code).toBe(EXIT_OK);
+    expect(JSON.parse(diff9.stdout).equal).toBe(true);
+  });
+
+  it('enforces symlinked subdirs, no orphaned .bak on read-only targets, hardened TOML parser/merger, and file modes in agent-configs', () => {
+    const tmp = makeTempDir('flowcyto-cli-agent-adv-');
+    dirs.push(tmp);
+
+    // 1. Symlinked subdirectory refused
+    const outside = path.join(tmp, 'outside');
+    fs.mkdirSync(outside, { recursive: true });
+    const cfgDir = path.join(tmp, 'cfg');
+    fs.mkdirSync(cfgDir, { recursive: true });
+    fs.symlinkSync(outside, path.join(cfgDir, 'codex'));
+    expect(() => installAgentConfigs({ targets: ['codex'], configDir: cfgDir })).toThrow(/symbolic link/i);
+
+    // 2. Read-only target leaves NO orphaned .bak files
+    const roCfgDir = path.join(tmp, 'ro-cfg');
+    const agDir = path.join(roCfgDir, 'antigravity');
+    fs.mkdirSync(agDir, { recursive: true });
+    const roFile = path.join(agDir, 'mcp_config.json');
+    fs.writeFileSync(roFile, '{}');
+    fs.chmodSync(roFile, 0o444);
+    try {
+      if (process.getuid && process.getuid() !== 0) {
+        expect(() => installAgentConfigs({ targets: ['antigravity'], configDir: roCfgDir })).toThrow();
+        const files = fs.readdirSync(agDir);
+        expect(files.some((f) => f.endsWith('.bak'))).toBe(false);
+      }
+    } finally {
+      fs.chmodSync(roFile, 0o644);
+    }
+
+    // 3. TOML multiline '''...''', quote-aware # comments, inline mcp_servers rejection, and [mcp_servers.flowcyto] comment/EOF replacement
+    const tomlCfgDir = path.join(tmp, 'toml-cfg');
+    const codexDir = path.join(tomlCfgDir, 'codex');
+    fs.mkdirSync(codexDir, { recursive: true });
+    const tomlPath = path.join(codexDir, 'config.toml');
+
+    // Reject inline mcp_servers = { ... }
+    fs.writeFileSync(tomlPath, 'mcp_servers = { other = { command = "x" } }\n');
+    expect(() => installAgentConfigs({ targets: ['codex'], configDir: tomlCfgDir })).toThrow(/mcp_servers/);
+
+    // Accept multiline '''...''', quote-aware #, and replace [mcp_servers.flowcyto] # comment at EOF without trailing newline
+    fs.writeFileSync(
+      tomlPath,
+      [
+        'note = \'\'\'',
+        '[not_a_table]',
+        '\'\'\'',
+        'val = "keep # hash" # real comment',
+        '[mcp_servers."my#srv"] # header comment',
+        'command = "foo"',
+        '[mcp_servers.flowcyto] # old comment',
+        'command = "old-flowcyto"',
+      ].join('\n'), // deliberately NO trailing newline!
+    );
+    const res = installAgentConfigs({ targets: ['codex'], configDir: tomlCfgDir });
+    expect(res[0].action).toBe('updated');
+    const merged = fs.readFileSync(tomlPath, 'utf8');
+    expect(merged).toContain('[not_a_table]');
+    expect(merged).toContain('[mcp_servers."my#srv"]');
+    expect(merged).not.toContain('old-flowcyto');
+    expect(merged).toContain('command = "flowcyto-mcp"');
+    expect(merged).toContain('[mcp_servers.flowcyto.env]');
+
+    // 4. File permissions: 0o600 for private agent configs, 0o644 for repo files
+    const mode = fs.statSync(tomlPath).mode & 0o777;
+    expect(mode).toBe(0o600);
+
+    const repoDir = path.join(tmp, 'repo');
+    fs.mkdirSync(path.join(repoDir, '.git'), { recursive: true });
+    fs.writeFileSync(path.join(repoDir, '.git', 'config'), '[core]\n\trepositoryformatversion = 0\n');
+    const gitRes = runGitInit(repoDir);
+    const agentRes = runInitAgent(repoDir);
+    expect(fs.statSync(gitRes.gitattributesPath).mode & 0o777).toBe(0o644);
+    expect(fs.statSync(agentRes.skillPath).mode & 0o777).toBe(0o644);
+    expect(fs.statSync(agentRes.agentsPath).mode & 0o777).toBe(0o644);
   });
 });

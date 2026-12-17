@@ -221,21 +221,23 @@ function Studio() {
 }
 class StudioErrorBoundary extends Component<
   { children: ReactNode },
-  { error: Error | null }
+  { hasError: boolean; error: unknown }
 > {
-  state: { error: Error | null } = { error: null };
-  static getDerivedStateFromError(error: Error) {
-    return { error };
+  state: { hasError: boolean; error: unknown } = { hasError: false, error: null };
+  static getDerivedStateFromError(error: unknown) {
+    return { hasError: true, error };
   }
   render() {
-    if (this.state.error) {
+    if (this.state.hasError) {
+      const message =
+        this.state.error instanceof Error ? this.state.error.message : String(this.state.error);
       return (
         <div className="loading" role="alert">
-          <p>FlowCyto encountered a rendering error: {this.state.error.message}</p>
+          <p>FlowCyto encountered a rendering error: {message}</p>
           <button
             className="primary"
             onClick={() => {
-              this.setState({ error: null });
+              this.setState({ hasError: false, error: null });
               window.location.reload();
             }}
           >

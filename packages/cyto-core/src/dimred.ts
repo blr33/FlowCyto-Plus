@@ -20,12 +20,20 @@ export function subsampleIndices(
     strata?: Int32Array | Uint8Array | null;
   } = {},
 ): Uint32Array {
+  const limit = Number.isFinite(maxEvents)
+    ? Math.max(0, Math.floor(maxEvents))
+    : maxEvents === Infinity
+      ? totalEvents
+      : 0;
+  if (limit === 0 || totalEvents <= 0) {
+    return new Uint32Array(0);
+  }
   const mask = options.mask ?? null;
   const eligible: number[] = [];
   for (let i = 0; i < totalEvents; i++) {
     if (!mask || mask[i] !== 0) eligible.push(i);
   }
-  if (eligible.length <= maxEvents) {
+  if (eligible.length <= limit) {
     return Uint32Array.from(eligible);
   }
 
@@ -44,7 +52,7 @@ export function subsampleIndices(
     }
     const chosen: number[] = [];
     for (const arr of groups.values()) {
-      const take = Math.max(1, Math.round((arr.length / eligible.length) * maxEvents));
+      const take = Math.max(1, Math.round((arr.length / eligible.length) * limit));
       for (let i = arr.length - 1; i > 0; i--) {
         const j = Math.floor(rng.next() * (i + 1));
         const tmp = arr[i];
@@ -54,17 +62,17 @@ export function subsampleIndices(
       chosen.push(...arr.slice(0, Math.min(arr.length, take)));
     }
     chosen.sort((a, b) => a - b);
-    return Uint32Array.from(chosen.slice(0, maxEvents));
+    return Uint32Array.from(chosen.slice(0, limit));
   }
 
   // Fisher-Yates partial shuffle for deterministic reservoir sampling
-  for (let i = 0; i < maxEvents; i++) {
+  for (let i = 0; i < limit; i++) {
     const j = i + Math.floor(rng.next() * (eligible.length - i));
     const tmp = eligible[i];
     eligible[i] = eligible[j];
     eligible[j] = tmp;
   }
-  const out = eligible.slice(0, maxEvents).sort((a, b) => a - b);
+  const out = eligible.slice(0, limit).sort((a, b) => a - b);
   return Uint32Array.from(out);
 }
 
@@ -389,6 +397,12 @@ export function findUmapAbParams(spread = 1.0, minDist = 0.1): [number, number] 
   return [a, b];
 }
 
+function clampNeighborCount(nNeighbors: number | undefined, n: number): number {
+  const raw = nNeighbors ?? 15;
+  const target = Number.isNaN(raw) ? 15 : Math.floor(raw);
+  return Math.max(1, Math.min(target, n - 1));
+}
+
 /** Exact blockwise k-nearest neighbors (squared Euclidean distance) for UMAP & Leiden. */
 function computeKnnGraph(
   data: Float64Array,
@@ -396,7 +410,10 @@ function computeKnnGraph(
   d: number,
   k: number,
 ): { knnIdx: Int32Array; knnDist: Float32Array } {
-  const kk = Math.min(k, Math.max(1, n - 1));
+  if (n <= 1) {
+    return { knnIdx: new Int32Array(0), knnDist: new Float32Array(0) };
+  }
+  const kk = Math.max(1, Math.min(Math.floor(k), n - 1));
   const knnIdx = new Int32Array(n * kk);
   const knnDist = new Float32Array(n * kk);
   const bestD = new Float64Array(kk);
@@ -480,7 +497,7 @@ export function runUmap(
     };
   }
 
-  const k = Math.min(options.nNeighbors ?? 15, n - 1);
+  const k = clampNeighborCount(options.nNeighbors, n);
   const { knnIdx, knnDist } = computeKnnGraph(data, n, d, k);
 
   // Smooth kNN distance sigma via binary search for target perplexity log2(k)
@@ -949,20 +966,38 @@ export function runLeidenClustering(
     options.transforms,
   );
 
-  if (n === 0) {
+  if (n <= 1) {
+    if (n === 0) {
+      return {
+        method: 'leiden',
+        channels: resolvedChannels,
+        sampleIndices: indices,
+        clusterIds: new Int32Array(0),
+        clusterCount: 0,
+        clusterSizes: [],
+        heatmapMedians: [],
+        heatmapZScores: [],
+      };
+    }
+    const clusterIds = new Int32Array(1);
+    const { clusterSizes, heatmapMedians, heatmapZScores } = buildClusterHeatmap(
+      rawTransformed,
+      clusterIds,
+      1,
+    );
     return {
       method: 'leiden',
       channels: resolvedChannels,
       sampleIndices: indices,
-      clusterIds: new Int32Array(0),
-      clusterCount: 0,
-      clusterSizes: [],
-      heatmapMedians: [],
-      heatmapZScores: [],
+      clusterIds,
+      clusterCount: 1,
+      clusterSizes,
+      heatmapMedians,
+      heatmapZScores,
     };
   }
 
-  const k = Math.min(options.nNeighbors ?? 15, Math.max(1, n - 1));
+  const k = clampNeighborCount(options.nNeighbors, n);
   const resolution = options.resolution ?? 0.8;
   const { knnIdx, knnDist } = computeKnnGraph(data, n, d, k);
 

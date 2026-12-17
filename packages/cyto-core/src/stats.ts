@@ -165,7 +165,7 @@ export function computePopulationStats(
   const results: PopulationStats[] = [];
 
   const buildChannelMap = (mask: Uint8Array | null): Record<string, ChannelStats> => {
-    const out: Record<string, ChannelStats> = {};
+    const out: Record<string, ChannelStats> = Object.create(null);
     for (const ch of targetChannels) {
       out[ch.name] = computeChannelStats(dataset.columns[ch.index - 1], mask, ch);
     }

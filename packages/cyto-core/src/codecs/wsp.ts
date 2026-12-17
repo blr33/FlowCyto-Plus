@@ -231,7 +231,7 @@ function parseSpilloverMatrixNode(node: XmlNode): {
 }
 
 function parseWspTransforms(txRoot: XmlNode | undefined): Record<string, TransformSpec> {
-  const out: Record<string, TransformSpec> = {};
+  const out: Record<string, TransformSpec> = Object.create(null);
   if (!txRoot) return out;
 
   for (const child of txRoot.children) {
@@ -251,36 +251,66 @@ function parseWspTransforms(txRoot: XmlNode | undefined): Record<string, Transfo
         ...norm,
       };
     } else if (tag === 'fasinh' || tag === 'arcsinh') {
-      const T = Number.parseFloat(getAttr(child, 'T') ?? '10000');
-      const A = Number.parseFloat(getAttr(child, 'A') ?? '0');
+      const rawT = Number.parseFloat(getAttr(child, 'T') ?? '10000');
+      const T = Number.isFinite(rawT) && rawT > 0 ? rawT : 10000;
+      const rawA = Number.parseFloat(getAttr(child, 'A') ?? '0');
+      const A = Number.isFinite(rawA) ? rawA : 0;
       const explicitCf = getAttr(child, 'cofactor');
       const rawM = getAttr(child, 'M');
-      const cofactor =
-        explicitCf !== undefined
-          ? Number.parseFloat(explicitCf)
-          : rawM !== undefined
-            ? fasinhMToCofactor(T, Number.parseFloat(rawM))
-            : 5;
+      let cofactor: number;
+      if (explicitCf !== undefined) {
+        const rawCf = Number.parseFloat(explicitCf);
+        cofactor = Number.isFinite(rawCf) && rawCf > 0 ? rawCf : 5;
+      } else if (rawM !== undefined) {
+        const parsedM = Number.parseFloat(rawM);
+        const M = Number.isFinite(parsedM) && parsedM > 0 ? parsedM : 4.5;
+        cofactor = fasinhMToCofactor(T, M);
+      } else {
+        cofactor = 5;
+      }
       out[ch] = {
         type: 'arcsinh',
-        cofactor,
+        cofactor: Number.isFinite(cofactor) && cofactor > 0 ? cofactor : 5,
         min: A,
         max: T,
       };
     } else if (tag === 'linear' || tag === 'flin') {
+      const rawMin = Number.parseFloat(getAttr(child, 'minRange') ?? getAttr(child, 'A') ?? '0');
+      const rawMax = Number.parseFloat(getAttr(child, 'maxRange') ?? getAttr(child, 'T') ?? '262144');
+      const min = Number.isFinite(rawMin) ? rawMin : 0;
+      const max = Number.isFinite(rawMax) && rawMax > min ? rawMax : Math.max(min + 1, 262144);
       out[ch] = {
         type: 'linear',
-        min: Number.parseFloat(getAttr(child, 'minRange') ?? getAttr(child, 'A') ?? '0'),
-        max: Number.parseFloat(getAttr(child, 'maxRange') ?? getAttr(child, 'T') ?? '262144'),
+        min,
+        max,
       };
     } else if (tag === 'log' || tag === 'flog') {
-      const offset = Number.parseFloat(getAttr(child, 'offset') ?? '0');
-      const decades = Number.parseFloat(getAttr(child, 'decades') ?? getAttr(child, 'M') ?? '4.5');
-      out[ch] = {
-        type: 'log10',
-        minDecade: offset,
-        maxDecade: offset + decades,
-      };
+      const rawTAttr = getAttr(child, 'T');
+      if (
+        rawTAttr !== undefined ||
+        (tag === 'flog' && getAttr(child, 'offset') === undefined && getAttr(child, 'decades') === undefined)
+      ) {
+        const rawT = Number.parseFloat(rawTAttr ?? '262144');
+        const T = Number.isFinite(rawT) && rawT > 0 ? rawT : 262144;
+        const rawM = Number.parseFloat(getAttr(child, 'M') ?? getAttr(child, 'decades') ?? '4.5');
+        const M = Number.isFinite(rawM) && rawM > 0 ? rawM : 4.5;
+        const maxD = Math.log10(T);
+        out[ch] = {
+          type: 'log10',
+          minDecade: maxD - M,
+          maxDecade: maxD,
+        };
+      } else {
+        const rawOffset = Number.parseFloat(getAttr(child, 'offset') ?? '0');
+        const offset = Number.isFinite(rawOffset) ? rawOffset : 0;
+        const rawDecades = Number.parseFloat(getAttr(child, 'decades') ?? getAttr(child, 'M') ?? '4.5');
+        const decades = Number.isFinite(rawDecades) && rawDecades > 0 ? rawDecades : 4.5;
+        out[ch] = {
+          type: 'log10',
+          minDecade: offset,
+          maxDecade: offset + decades,
+        };
+      }
     }
   }
   return out;
@@ -536,6 +566,6 @@ export function parseWsp(xml: string): WspWorkspaceData {
     samples,
     gates: samples[0]?.gates ?? [],
     spilloverMatrices,
-    transforms: samples[0]?.transforms ?? {},
+    transforms: samples[0]?.transforms ?? Object.create(null),
   };
 }

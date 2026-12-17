@@ -44,8 +44,26 @@ export interface WsBridgeEndpoint {
  * Resolve the FlowCyto WS bridge endpoint from explicit options, `FLOWCYTO_WS_URL`,
  * and `FLOWCYTO_WS_PORT` environment variables (defaulting to `ws://127.0.0.1:47831`).
  */
+function normalizeLoopbackHost(rawHost: string): string {
+  const unbracketed = rawHost.trim().replace(/^\[|\]$/g, '');
+  if (unbracketed.includes(':')) {
+    try {
+      const u = new URL(`http://[${unbracketed}]`);
+      return u.hostname.replace(/^\[|\]$/g, '');
+    } catch {
+      return unbracketed;
+    }
+  }
+  return unbracketed;
+}
+
+function formatHostForAuthority(host: string): string {
+  const clean = host.replace(/^\[|\]$/g, '');
+  return clean.includes(':') ? `[${clean}]` : clean;
+}
+
 function isLoopbackHost(host: string): boolean {
-  const lower = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const lower = normalizeLoopbackHost(host).toLowerCase();
   return lower === '127.0.0.1' || lower === 'localhost' || lower === '::1';
 }
 
@@ -61,7 +79,7 @@ export function resolveWsBridgeEndpoint(
     try {
       const parsed = new URL(rawUrl.trim());
       if (parsed.hostname) {
-        host = parsed.hostname;
+        host = normalizeLoopbackHost(parsed.hostname);
       }
       if (parsed.port) {
         const parsedPort = Number.parseInt(parsed.port, 10);
@@ -97,7 +115,7 @@ export function resolveWsBridgeEndpoint(
   }
 
   if (options.host !== undefined && options.host.trim().length > 0) {
-    host = options.host.trim();
+    host = normalizeLoopbackHost(options.host);
   }
   if (options.port !== undefined && Number.isInteger(options.port) && options.port >= 0 && options.port <= 65535) {
     port = options.port;
@@ -107,7 +125,7 @@ export function resolveWsBridgeEndpoint(
     throw new Error(`Refusing non-loopback WS bridge host: "${host}"`);
   }
 
-  return { host, port, url: `ws://${host}:${port}` };
+  return { host, port, url: `ws://${formatHostForAuthority(host)}:${port}` };
 }
 
 export interface CanvasWsBridgeOptions {
@@ -323,11 +341,10 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
         if (client.closed) return;
         client.rxChunks.push(chunk);
         client.rxBytes += chunk.length;
-        if (client.rxBytes > this.maxPayloadBytes + 64) {
-          this.closeClient(client, 1009, 'Payload exceeds maximum limit');
-          return;
-        }
         this.drainClientFrames(client);
+        if (!client.closed && client.rxBytes > this.maxPayloadBytes + 64) {
+          this.closeClient(client, 1009, 'Payload exceeds maximum limit');
+        }
       });
 
       const cleanup = () => {
@@ -341,6 +358,9 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
 
       if (client.rxBytes > 0) {
         this.drainClientFrames(client);
+        if (!client.closed && client.rxBytes > this.maxPayloadBytes + 64) {
+          this.closeClient(client, 1009, 'Payload exceeds maximum limit');
+        }
       }
     });
 
@@ -348,7 +368,7 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
 
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject);
-      server.listen(this.requestedPort, this.host, () => {
+      server.listen(this.requestedPort, this.host.replace(/^\[|\]$/g, ''), () => {
         server.off('error', reject);
         const addr = server.address();
         this.actualPort = typeof addr === 'object' && addr ? addr.port : this.requestedPort;
@@ -596,7 +616,8 @@ export async function pushWsBridgeEvent(
     port: options.port,
     wsUrl: options.wsUrl,
   });
-  const host = endpoint.host;
+  const host = endpoint.host.replace(/^\[|\]$/g, '');
+  const hostHeader = formatHostForAuthority(host);
   const port = endpoint.port;
   const timeoutMs = options.timeoutMs ?? 2000;
 
@@ -627,7 +648,7 @@ export async function pushWsBridgeEvent(
       const key = crypto.randomBytes(16).toString('base64');
       const headers = [
         'GET / HTTP/1.1',
-        `Host: ${host}:${port}`,
+        `Host: ${hostHeader}:${port}`,
         'Upgrade: websocket',
         'Connection: Upgrade',
         `Sec-WebSocket-Key: ${key}`,
@@ -658,32 +679,59 @@ export async function pushWsBridgeEvent(
         socket.write(encodeClientFrame(0x1, payload));
       }
 
-      if (upgraded && rxBuf.length >= 2) {
+      while (upgraded && rxBuf.length >= 2) {
         const opcode = rxBuf[0] & 0x0f;
+        const masked = (rxBuf[1] & 0x80) !== 0;
         let len = rxBuf[1] & 0x7f;
         let off = 2;
         if (len === 126) {
-          if (rxBuf.length < 4) return;
+          if (rxBuf.length < 4) break;
           len = rxBuf.readUInt16BE(2);
           off = 4;
         } else if (len === 127) {
-          if (rxBuf.length < 10) return;
+          if (rxBuf.length < 10) break;
           len = Number(rxBuf.readBigUInt64BE(2));
           off = 10;
         }
-        if (rxBuf.length < off + len) return;
-        const body = rxBuf.subarray(off, off + len);
+        if (!Number.isSafeInteger(len) || len < 0) {
+          done({ ok: false, error: 'Invalid WebSocket frame length' });
+          return;
+        }
+        const maskBytes = masked ? 4 : 0;
+        if (rxBuf.length < off + maskBytes + len) break;
+        const body = Buffer.from(rxBuf.subarray(off + maskBytes, off + maskBytes + len));
+        if (masked) {
+          const maskKey = rxBuf.subarray(off, off + 4);
+          for (let i = 0; i < body.length; i++) {
+            body[i] ^= maskKey[i & 3];
+          }
+        }
+        rxBuf = rxBuf.subarray(off + maskBytes + len);
+
         if (opcode === 0x8) {
           const code = body.length >= 2 ? body.readUInt16BE(0) : 1000;
           done({ ok: false, statusCode: code, error: `Closed with code ${code}` });
           return;
         }
+        if (opcode === 0x9) {
+          if (!socket.destroyed) {
+            socket.write(encodeClientFrame(0xA, body));
+          }
+          continue;
+        }
+        if (opcode === 0xA) {
+          continue;
+        }
         if (opcode === 0x1) {
+          let parsedMsg: WsBridgeMessage | undefined;
           try {
-            const ack = JSON.parse(body.toString('utf8')) as WsBridgeMessage;
-            done({ ok: true, statusCode: 101, ack });
+            parsedMsg = JSON.parse(body.toString('utf8')) as WsBridgeMessage;
           } catch {
-            done({ ok: true, statusCode: 101 });
+            continue;
+          }
+          if (parsedMsg && parsedMsg.type === 'ack') {
+            done({ ok: true, statusCode: 101, ack: parsedMsg });
+            return;
           }
         }
       }
@@ -701,6 +749,7 @@ export class WsBridgeClientRelay implements WsBridgeBroadcaster {
   readonly port: number;
   private readonly timeoutMs: number;
   private readonly pending = new Set<Promise<void>>();
+  private queue: Promise<void> = Promise.resolve();
 
   constructor(options: { host?: string; port?: number; wsUrl?: string; timeoutMs?: number } = {}) {
     const endpoint = resolveWsBridgeEndpoint(options);
@@ -715,21 +764,25 @@ export class WsBridgeClientRelay implements WsBridgeBroadcaster {
       id: msg.id ?? crypto.randomUUID(),
       timestamp: msg.timestamp ?? new Date().toISOString(),
     };
-    const p = pushWsBridgeEvent(enriched, {
-      host: this.host,
-      port: this.port,
-      timeoutMs: this.timeoutMs,
-    })
-      .then(() => undefined)
-      .catch(() => undefined)
-      .finally(() => {
-        this.pending.delete(p);
-      });
+    const p = this.queue.then(() =>
+      pushWsBridgeEvent(enriched, {
+        host: this.host,
+        port: this.port,
+        timeoutMs: this.timeoutMs,
+      })
+        .then(() => undefined)
+        .catch(() => undefined),
+    );
+    this.queue = p;
     this.pending.add(p);
+    void p.finally(() => {
+      this.pending.delete(p);
+    });
     return 1;
   }
 
   async flush(): Promise<void> {
+    await this.queue;
     if (this.pending.size === 0) return;
     await Promise.all([...this.pending]);
   }

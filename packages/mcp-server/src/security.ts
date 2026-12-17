@@ -76,14 +76,55 @@ export function isAllowedOrigin(rawOrigin: string | string[] | undefined): boole
  * to prevent DNS rebinding attacks.
  */
 export function isAllowedHost(rawHost: string | string[] | undefined): boolean {
-  if (rawHost === undefined) return true;
+  if (!rawHost) return false;
   if (Array.isArray(rawHost)) {
     if (rawHost.length !== 1) return false;
     return isAllowedHost(rawHost[0]);
   }
+  if (/[\x00-\x1f\x7f]/.test(rawHost)) return false;
   const host = rawHost.trim().toLowerCase();
-  if (!host) return false;
-  return /^(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/.test(host);
+  if (!host || /[\s/@?#\\]/.test(host)) return false;
+
+  let hostname: string;
+  let portStr: string | undefined;
+
+  if (host.startsWith('[')) {
+    const closeIdx = host.indexOf(']');
+    if (closeIdx < 0) return false;
+    const inside = host.slice(1, closeIdx);
+    const rest = host.slice(closeIdx + 1);
+    if (rest.length > 0) {
+      if (!rest.startsWith(':')) return false;
+      portStr = rest.slice(1);
+    }
+    try {
+      const parsed = new URL(`http://[${inside}]`);
+      hostname = parsed.hostname.replace(/^\[|\]$/g, '');
+    } catch {
+      return false;
+    }
+  } else {
+    const colonIdx = host.indexOf(':');
+    if (colonIdx >= 0) {
+      if (host.indexOf(':', colonIdx + 1) >= 0) return false;
+      hostname = host.slice(0, colonIdx);
+      portStr = host.slice(colonIdx + 1);
+    } else {
+      hostname = host;
+    }
+  }
+
+  if (hostname !== 'localhost' && hostname !== '127.0.0.1' && hostname !== '::1') {
+    return false;
+  }
+
+  if (portStr !== undefined) {
+    if (!/^[1-9]\d{0,4}$/.test(portStr)) return false;
+    const port = Number(portStr);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+  }
+
+  return true;
 }
 
 /**
@@ -119,6 +160,27 @@ export function verifyBearerToken(
 }
 
 /**
+ * Resolve a directory path to its canonical realpath, walking up to the nearest existing
+ * ancestor when the target does not yet exist (e.g. non-existent roots under macOS `/tmp`).
+ */
+export function resolveCanonicalPath(targetPath: string): string {
+  const raw = path.resolve(targetPath);
+  if (fs.existsSync(raw)) {
+    return fs.realpathSync(raw);
+  }
+  let cur = path.dirname(raw);
+  const tail: string[] = [path.basename(raw)];
+  while (!fs.existsSync(cur)) {
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    tail.unshift(path.basename(cur));
+    cur = parent;
+  }
+  const realAncestor = fs.existsSync(cur) ? fs.realpathSync(cur) : cur;
+  return path.join(realAncestor, ...tail);
+}
+
+/**
  * Resolve a user-supplied file path safely inside `rootDir`, preventing directory traversal (`..`),
  * NUL bytes, external absolute paths, and symlink escapes outside `rootDir`.
  */
@@ -127,7 +189,7 @@ export function resolveSafeWorkspacePath(rootDir: string, userPath: string): str
     throw new SecurityError('Invalid file path: empty or contains NUL byte', 400);
   }
   const rawRoot = path.resolve(rootDir);
-  const canonicalRoot = fs.existsSync(rawRoot) ? fs.realpathSync(rawRoot) : rawRoot;
+  const canonicalRoot = resolveCanonicalPath(rawRoot);
 
   let candidate = path.isAbsolute(userPath)
     ? path.resolve(userPath)

@@ -91,6 +91,19 @@ export interface CytoToolDefinition<TInput = unknown, TOutput = unknown> {
   execute: (input: TInput, ctx: CytoToolContext) => TOutput;
 }
 
+function sanitizeAcsFcsName(sampleName: string): string {
+  const withoutDrive = sampleName.replace(/^[a-zA-Z]:/, '');
+  const base = withoutDrive.split(/[/\\]/).filter((seg) => seg.length > 0).pop() ?? '';
+  let safe = base.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '');
+  if (!safe) {
+    safe = 'sample';
+  }
+  if (!/\.fcs$/i.test(safe)) {
+    safe = `${safe}.fcs`;
+  }
+  return safe;
+}
+
 function getDataset(ctx: CytoToolContext, sampleId?: string): FcsDataset {
   const key = sampleId ?? ctx.activeSampleId ?? ctx.datasets.keys().next().value;
   if (!key) throw new Error('No dataset loaded in FlowCyto context');
@@ -413,8 +426,28 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
         recordProvenance(ctx, 'gate', `${input.action} gate "${g.name}" (${g.id})`);
       } else if (input.action === 'remove') {
         if (!input.gateId) throw new Error('gate action remove requires gateId');
-        ctx.workspace.gates = ctx.workspace.gates.filter((g) => g.id !== input.gateId);
-        recordProvenance(ctx, 'gate', `Removed gate "${input.gateId}"`);
+        const removed = new Set<string>([input.gateId]);
+        let prevSize = 0;
+        while (removed.size !== prevSize) {
+          prevSize = removed.size;
+          for (const g of ctx.workspace.gates) {
+            if (removed.has(g.id)) continue;
+            if (
+              (g.parentId && removed.has(g.parentId)) ||
+              (g.type === 'boolean' && g.refs.some((ref) => removed.has(ref)))
+            ) {
+              removed.add(g.id);
+            }
+          }
+        }
+        ctx.workspace.gates = ctx.workspace.gates.filter((g) => !removed.has(g.id));
+        recordProvenance(
+          ctx,
+          'gate',
+          removed.size > 1
+            ? `Removed gate "${input.gateId}" and ${removed.size - 1} dependent gate(s)`
+            : `Removed gate "${input.gateId}"`,
+        );
       } else if (input.action === 'check_fmo') {
         const fmoDs = getDataset(ctx, input.fmoSampleId);
         const targetGate =
@@ -765,8 +798,9 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
           const gmlBytes = new TextEncoder().encode(
             writeGatingMl(ctx.workspace.gates, ctx.workspace.transforms),
           );
+          const fcsEntryName = sanitizeAcsFcsName(ds.sampleName);
           const bytes = writeAcs({
-            [ds.sampleName]: fcsBytes,
+            [fcsEntryName]: fcsBytes,
             'gating.xml': gmlBytes,
           });
           return { format: 'acs', byteLength: bytes.length, bytes };

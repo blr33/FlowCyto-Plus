@@ -328,11 +328,20 @@ impl DesktopState {
                 root.display()
             ));
         }
-        if create_if_missing {
-            WorkspaceVault::open_or_create(&root).map_err(|e| e.to_string())
+        let vault = if create_if_missing {
+            WorkspaceVault::open_or_create(&root).map_err(|e| e.to_string())?
         } else {
-            WorkspaceVault::open(&root).map_err(|e| e.to_string())
+            WorkspaceVault::open(&root).map_err(|e| e.to_string())?
+        };
+        if vault.root().parent().is_none()
+            || is_forbidden_vault_root_str(&vault.root().to_string_lossy())
+        {
+            return Err(format!(
+                "pinned vault root resolves to a forbidden directory: {}",
+                vault.root().display()
+            ));
         }
+        Ok(vault)
     }
 
     pub fn read_workspace(&self, relative_path: &str) -> Result<serde_json::Value, String> {
@@ -517,7 +526,7 @@ pub mod commands {
             return Ok(());
         }
         Err(format!(
-            "sync_window_state is only allowed from main or plot-* windows (caller: '{label}')"
+            "command is only allowed from main or plot-* windows (caller: '{label}')"
         ))
     }
 
@@ -773,7 +782,7 @@ pub mod commands {
     ) -> Result<String, String> {
         use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
-        require_main_window(&window)?;
+        require_sync_window(&window)?;
         validate_plot_window_label(&label)?;
         let rel_path = build_plot_window_path(&query)?;
 
@@ -1166,10 +1175,65 @@ mod tests {
         assert!(commands::ensure_main_window_label("evil").is_err());
         assert!(commands::ensure_main_window_label("").is_err());
 
+        // sync_window_state and open_plot_window share ensure_sync_window_label so pop-out
+        // plot-* windows can sync edits and cascade child graph windows while blocking others.
         assert!(commands::ensure_sync_window_label("main").is_ok());
         assert!(commands::ensure_sync_window_label("plot-abc123").is_ok());
+        assert!(commands::ensure_sync_window_label("plot-child_9").is_ok());
         assert!(commands::ensure_sync_window_label("plot-").is_err());
+        assert!(commands::ensure_sync_window_label("plot-../evil").is_err());
         assert!(commands::ensure_sync_window_label("other").is_err());
+        assert!(commands::ensure_sync_window_label("").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_pinned_vault_rejects_symlinked_forbidden_directory() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let etc_link = dir.path().join("etc_link");
+        symlink("/etc", &etc_link).unwrap();
+
+        let root_link = dir.path().join("root_link");
+        symlink("/", &root_link).unwrap();
+
+        // Direct validation rejects symlinks targeting forbidden directories or filesystem root.
+        assert!(DesktopState::with_vault_root(etc_link.clone()).is_err());
+        assert!(DesktopState::with_vault_root(root_link.clone()).is_err());
+
+        // Raw DesktopState (bypassing set_vault_root) must still reject canonical forbidden targets.
+        let raw_etc_state = DesktopState {
+            ws_bridge: Mutex::new(None),
+            vault_root: Mutex::new(etc_link),
+            opened_files: Mutex::new(Vec::new()),
+        };
+        assert!(raw_etc_state.open_pinned_vault(false).is_err());
+        assert!(raw_etc_state.open_pinned_vault(true).is_err());
+        assert!(raw_etc_state.list_fcs().is_err());
+
+        let raw_root_state = DesktopState {
+            ws_bridge: Mutex::new(None),
+            vault_root: Mutex::new(root_link),
+            opened_files: Mutex::new(Vec::new()),
+        };
+        assert!(raw_root_state.open_pinned_vault(false).is_err());
+        assert!(raw_root_state.open_pinned_vault(true).is_err());
+
+        // TOCTOU swap: valid dir pinned via set_vault_root, then replaced with a symlink to /etc.
+        let toctou_dir = dir.path().join("vault");
+        fs::create_dir(&toctou_dir).unwrap();
+        let state = DesktopState::with_vault_root(toctou_dir.clone()).unwrap();
+        fs::remove_dir(&toctou_dir).unwrap();
+        symlink("/etc", &toctou_dir).unwrap();
+
+        assert!(state.open_pinned_vault(false).is_err());
+        assert!(state.open_pinned_vault(true).is_err());
+        assert!(state.list_fcs().is_err());
+        assert!(state.read_workspace("ws.flowcyto.json").is_err());
+        assert!(state
+            .write_workspace("ws.flowcyto.json", &serde_json::json!({ "schemaVersion": 1 }))
+            .is_err());
     }
 
     #[test]

@@ -12,7 +12,9 @@ import {
   parseFcs,
   parseLmd,
   parseWorkspaceJson,
+  resolveChannelIndex,
   serializeWorkspaceJson,
+  TOOL_SCHEMAS,
   type ColormapName,
   type CytoToolContext,
   type CytoToolName,
@@ -32,6 +34,7 @@ import {
   hasDuplicateOriginHeader,
   isAllowedHost,
   isAllowedOrigin,
+  resolveCanonicalPath,
   resolveSafeWorkspacePath,
   SecurityError,
   verifyBearerToken,
@@ -89,7 +92,7 @@ const WORKSPACE_TOOL_DESCRIPTIONS: Record<WorkspaceMcpToolName, string> = {
   load_workspace:
     'Load a .flowcyto.json workspace file from inside the workspace root into the active MCP session.',
   save_workspace:
-    'Atomically persist the active MCP session workspace to a .flowcyto.json file inside the workspace root.',
+    'Atomically persist the active MCP session workspace to a .flowcyto.json or .flowcyto file inside the workspace root.',
 };
 
 const WORKSPACE_TOOL_SCHEMAS: Record<WorkspaceMcpToolName, Record<string, unknown>> = {
@@ -117,7 +120,7 @@ const WORKSPACE_TOOL_SCHEMAS: Record<WorkspaceMcpToolName, Record<string, unknow
   save_workspace: {
     type: 'object',
     properties: {
-      filePath: { type: 'string', description: 'Workspace-contained destination path ending in .flowcyto.json or .json' },
+      filePath: { type: 'string', description: 'Workspace-contained destination path ending in .flowcyto.json or .flowcyto' },
     },
     required: ['filePath'],
   },
@@ -351,8 +354,8 @@ export const MCP_PROMPTS = [
   },
   {
     name: 'spectral-unmixing-workflow',
-    description: 'Full-spectrum reference extraction with Autofluorescence endmember and OLS/NNLS unmixing audit',
-    arguments: [{ name: 'method', description: 'Unmixing solver (ols or nnls)', required: false }],
+    description: 'Full-spectrum reference extraction with Autofluorescence endmember and OLS/WLS/NNLS unmixing audit',
+    arguments: [{ name: 'method', description: 'Unmixing solver (ols, wls, or nnls)', required: false }],
   },
   {
     name: 'fmo-gating-audit',
@@ -400,18 +403,20 @@ const MAX_TEXT_FILE_BYTES = 50 * 1024 * 1024;
 const MAX_WORKSPACE_SCAN_FILES = 500;
 
 const ALLOWED_PLOT_OUT_EXTS = new Set(['.svg', '.pdf', '.png', '.txt']);
-const ALLOWED_CONVERT_OUT_EXTS = new Set([
-  '.fcs',
-  '.csv',
-  '.tsv',
-  '.wsp',
-  '.xml',
-  '.gatingml',
-  '.acs',
-  '.py',
-  '.r',
-  '.json',
-]);
+const CONVERT_TARGET_ALLOWED_EXTS: Record<string, readonly string[]> = {
+  csv: ['.csv'],
+  tsv: ['.tsv'],
+  prism: ['.pzfx'],
+  fcs: ['.fcs'],
+  fcs31: ['.fcs'],
+  lmd: ['.lmd'],
+  acs: ['.acs'],
+  wsp: ['.wsp'],
+  gatingml: ['.xml', '.gml'],
+  r: ['.r'],
+  'r-script': ['.r'],
+  python: ['.py'],
+};
 const ALLOWED_MIGRATE_IN_EXTS = new Set([
   '.wsp',
   '.xml',
@@ -424,18 +429,23 @@ const ALLOWED_MIGRATE_IN_EXTS = new Set([
   '.acs',
 ]);
 
+function assertNoDotPrefixedSegments(relPath: string): string[] {
+  const segments = relPath.split(/[\\/]/).filter(Boolean);
+  if (segments.length === 0 || segments.some((seg) => seg.startsWith('.'))) {
+    throw new SecurityError(
+      `Refusing to write to hidden or dot-prefixed path: "${relPath}"`,
+      403,
+    );
+  }
+  return segments;
+}
+
 function assertSafeOutputTarget(
   toolName: 'plot' | 'convert',
   relOut: string,
   convertTarget?: string,
 ): void {
-  const segments = relOut.split('/').filter(Boolean);
-  if (segments.length === 0 || segments.some((seg) => seg.startsWith('.'))) {
-    throw new SecurityError(
-      `Refusing to write to hidden or dot-prefixed path: "${relOut}"`,
-      403,
-    );
-  }
+  assertNoDotPrefixedSegments(relOut);
   const lower = relOut.toLowerCase();
   const ext = path.extname(lower);
   if (toolName === 'plot') {
@@ -447,12 +457,25 @@ function assertSafeOutputTarget(
     }
     return;
   }
-  if (convertTarget === 'anndata' && ext === '') {
+  if (convertTarget === 'anndata') {
+    if (ext !== '') {
+      throw new SecurityError(
+        `Convert target "anndata" requires an extensionless directory path, got "${relOut}"`,
+        400,
+      );
+    }
     return;
   }
-  if (!ALLOWED_CONVERT_OUT_EXTS.has(ext) && !lower.endsWith('.flowcyto.json')) {
+  const allowedExts = convertTarget ? CONVERT_TARGET_ALLOWED_EXTS[convertTarget] : undefined;
+  if (!allowedExts) {
     throw new SecurityError(
-      `Disallowed convert output extension "${ext || '(none)'}" for outPath "${relOut}"`,
+      `Unsupported convert target "${convertTarget ?? '(none)'}" for outPath "${relOut}"`,
+      400,
+    );
+  }
+  if (!allowedExts.includes(ext)) {
+    throw new SecurityError(
+      `Disallowed convert output extension "${ext || '(none)'}" for target "${convertTarget}"; allowed: ${allowedExts.join(', ')}`,
       400,
     );
   }
@@ -555,9 +578,7 @@ export class FlowCytoMcpEngine {
   }
 
   private canonicalRoot(): string {
-    return fs.existsSync(this.workspaceRoot)
-      ? fs.realpathSync(this.workspaceRoot)
-      : path.resolve(this.workspaceRoot);
+    return resolveCanonicalPath(this.workspaceRoot);
   }
 
   private toRelativePath(safeAbsPath: string): string {
@@ -575,8 +596,13 @@ export class FlowCytoMcpEngine {
     assertFileSizeWithin(safePath, MAX_FCS_FILE_BYTES, 'FCS/LMD dataset');
     const bytes = new Uint8Array(fs.readFileSync(safePath));
     const ds = safePath.toLowerCase().endsWith('.lmd') ? parseLmd(bytes).primary : parseFcs(bytes);
-    const key = path.basename(safePath);
+    const base = path.basename(safePath);
     const relPath = this.toRelativePath(safePath);
+    const existingRel = this.samplePaths.get(base);
+    const key =
+      existingRel === relPath || (existingRel === undefined && !this.context.datasets.has(base))
+        ? base
+        : relPath;
     this.context.datasets.set(key, ds);
     this.samplePaths.set(key, relPath);
     if (options.setActive !== false) {
@@ -743,6 +769,9 @@ export class FlowCytoMcpEngine {
       const raw = fs.readFileSync(safePath, 'utf8');
       const ws = parseWorkspaceJson(raw);
       this.context.workspace = ws;
+      this.context.datasets.clear();
+      this.samplePaths.clear();
+      this.context.activeSampleId = undefined;
       const relPath = this.toRelativePath(safePath);
       const wsDir = path.dirname(safePath);
       const reloadedSamples: string[] = [];
@@ -753,16 +782,27 @@ export class FlowCytoMcpEngine {
           ? [sample.filePath]
           : [sample.filePath, path.relative(this.canonicalRoot(), path.resolve(wsDir, sample.filePath))];
         let loaded = false;
+        let unsupportedExt = false;
         for (const cand of candidates) {
           try {
             const resolved = resolveSafeWorkspacePath(this.workspaceRoot, cand);
+            if (!/\.(fcs|lmd)$/i.test(resolved)) {
+              unsupportedExt = true;
+              break;
+            }
             if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) continue;
             assertFileSizeWithin(resolved, MAX_FCS_FILE_BYTES, 'FCS/LMD dataset');
             const bytes = new Uint8Array(fs.readFileSync(resolved));
             const ds = resolved.toLowerCase().endsWith('.lmd') ? parseLmd(bytes).primary : parseFcs(bytes);
-            const sampleKey = sample.id || path.basename(resolved);
+            const relSamplePath = this.toRelativePath(resolved);
+            const baseName = path.basename(resolved);
+            const sampleKey =
+              sample.id ||
+              (!this.context.datasets.has(baseName) || this.samplePaths.get(baseName) === relSamplePath
+                ? baseName
+                : relSamplePath);
             this.context.datasets.set(sampleKey, ds);
-            this.samplePaths.set(sampleKey, this.toRelativePath(resolved));
+            this.samplePaths.set(sampleKey, relSamplePath);
             if (!this.context.activeSampleId) this.context.activeSampleId = sampleKey;
             reloadedSamples.push(sampleKey);
             loaded = true;
@@ -772,7 +812,11 @@ export class FlowCytoMcpEngine {
           }
         }
         if (!loaded) {
-          warnings.push(`Referenced sample file not found in workspace: "${sample.filePath}"`);
+          warnings.push(
+            unsupportedExt
+              ? `Skipped referenced sample with unsupported extension: "${sample.filePath}"`
+              : `Referenced sample file not found in workspace: "${sample.filePath}"`,
+          );
         }
       }
       if (reloadedSamples.length > 0) {
@@ -801,15 +845,16 @@ export class FlowCytoMcpEngine {
     // save_workspace
     const filePath = typeof args.filePath === 'string' ? args.filePath : '';
     if (!filePath) throw new Error('save_workspace requires filePath');
-    const lower = filePath.toLowerCase();
-    if (!lower.endsWith('.flowcyto.json') && !lower.endsWith('.json')) {
-      throw new SecurityError('save_workspace path must end with .flowcyto.json or .json', 400);
-    }
     const safePath = resolveSafeWorkspacePath(this.workspaceRoot, filePath);
+    const relPath = this.toRelativePath(safePath);
+    assertNoDotPrefixedSegments(relPath);
+    const lower = relPath.toLowerCase();
+    if (!lower.endsWith('.flowcyto.json') && !lower.endsWith('.flowcyto')) {
+      throw new SecurityError('save_workspace path must end with .flowcyto.json or .flowcyto', 400);
+    }
     this.context.workspace.updatedAt = new Date().toISOString();
     const serialized = serializeWorkspaceJson(this.context.workspace);
     const bytes = writeFileAtomic(safePath, serialized);
-    const relPath = this.toRelativePath(safePath);
     return {
       filePath: relPath,
       outPath: relPath,
@@ -824,17 +869,43 @@ export class FlowCytoMcpEngine {
     this.wsBridge.broadcast({ type, payload });
   }
 
+  private resolveDatasetEntry(sampleIdArg?: unknown): { key: string; dataset: FcsDataset } {
+    const requestedKey =
+      typeof sampleIdArg === 'string' && sampleIdArg.length > 0
+        ? sampleIdArg
+        : this.context.activeSampleId ?? this.context.datasets.keys().next().value;
+    if (!requestedKey) throw new Error('No dataset loaded in FlowCyto context');
+    const direct = this.context.datasets.get(requestedKey);
+    if (direct) return { key: requestedKey, dataset: direct };
+    for (const [k, candidate] of this.context.datasets.entries()) {
+      if (candidate.sampleName === requestedKey) {
+        return { key: k, dataset: candidate };
+      }
+    }
+    throw new Error(`Dataset "${requestedKey}" not found`);
+  }
+
   private resolveSampleMeta(sampleIdArg?: unknown): {
     sampleId?: string;
     sampleName?: string;
     samplePath?: string;
   } {
-    const key =
+    const requestedKey =
       typeof sampleIdArg === 'string' && sampleIdArg.length > 0
         ? sampleIdArg
         : this.context.activeSampleId ?? this.context.datasets.keys().next().value;
-    if (!key) return {};
-    const ds = this.context.datasets.get(key);
+    if (!requestedKey) return {};
+    let key = requestedKey;
+    let ds = this.context.datasets.get(key);
+    if (!ds) {
+      for (const [k, candidate] of this.context.datasets.entries()) {
+        if (candidate.sampleName === requestedKey) {
+          key = k;
+          ds = candidate;
+          break;
+        }
+      }
+    }
     const wsSample = this.context.workspace.samples.find(
       (s) => s.id === key || s.name === key || (ds && s.name === ds.sampleName),
     );
@@ -845,7 +916,32 @@ export class FlowCytoMcpEngine {
     };
   }
 
-  handleRequest(req: unknown): JsonRpcResponse | null {
+  handleRequest(req: readonly []): JsonRpcResponse;
+  handleRequest(req: readonly unknown[]): JsonRpcResponse | JsonRpcResponse[] | null;
+  handleRequest(
+    req: JsonRpcRequest | Record<string, unknown> | null | number | string | boolean | undefined,
+  ): JsonRpcResponse | null;
+  handleRequest(req: unknown): JsonRpcResponse | JsonRpcResponse[] | null;
+  handleRequest(req: unknown): JsonRpcResponse | JsonRpcResponse[] | null {
+    if (Array.isArray(req)) {
+      if (req.length === 0) {
+        return {
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32600, message: 'Invalid Request: empty JSON-RPC batch' },
+        };
+      }
+      const responses: JsonRpcResponse[] = [];
+      for (const item of req) {
+        const resp = this.handleSingleRequest(item);
+        if (resp !== null) responses.push(resp);
+      }
+      return responses.length > 0 ? responses : null;
+    }
+    return this.handleSingleRequest(req);
+  }
+
+  private handleSingleRequest(req: unknown): JsonRpcResponse | null {
     if (!req || typeof req !== 'object' || Array.isArray(req)) {
       return {
         jsonrpc: '2.0',
@@ -855,7 +951,18 @@ export class FlowCytoMcpEngine {
     }
     const rpc = req as Partial<JsonRpcRequest>;
     const hasId = Object.prototype.hasOwnProperty.call(rpc, 'id') && rpc.id !== undefined;
-    const id = rpc.id ?? null;
+    const id =
+      typeof rpc.id === 'string' || typeof rpc.id === 'number' || rpc.id === null
+        ? rpc.id
+        : null;
+
+    if (rpc.jsonrpc !== '2.0') {
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32600, message: 'Invalid Request: jsonrpc must be "2.0"' },
+      };
+    }
 
     if (typeof rpc.method !== 'string' || rpc.method.length === 0) {
       return {
@@ -885,7 +992,7 @@ export class FlowCytoMcpEngine {
               },
               serverInfo: {
                 name: 'flowcyto-mcp',
-                version: '0.1.1',
+                version: '0.1.2',
               },
             },
           };
@@ -941,7 +1048,7 @@ export class FlowCytoMcpEngine {
             };
           }
 
-          // Extract optional outPath for convert/plot before calling cyto-core
+          // Extract and pre-validate optional outPath for convert/plot before calling cyto-core
           const outPath =
             (toolName === 'convert' || toolName === 'plot') &&
             typeof args.outPath === 'string' &&
@@ -950,6 +1057,25 @@ export class FlowCytoMcpEngine {
               : undefined;
           if (outPath !== undefined) {
             delete args.outPath;
+          }
+          let validatedOut: { safeOut: string; relOut: string } | undefined;
+          if (outPath !== undefined) {
+            const safeOut = resolveSafeWorkspacePath(this.workspaceRoot, outPath);
+            const relOut = this.toRelativePath(safeOut);
+            assertSafeOutputTarget(
+              toolName as 'plot' | 'convert',
+              relOut,
+              typeof args.to === 'string' ? args.to : undefined,
+            );
+            if (toolName === 'convert' && args.to === 'anndata') {
+              if (fs.existsSync(safeOut) && !fs.statSync(safeOut).isDirectory()) {
+                throw new SecurityError(
+                  `Convert target "anndata" outPath "${relOut}" already exists as a non-directory`,
+                  400,
+                );
+              }
+            }
+            validatedOut = { safeOut, relOut };
           }
 
           // Support `unstained` alias alongside `unstainedId` for compensate/unmix
@@ -1046,21 +1172,43 @@ export class FlowCytoMcpEngine {
 
           let rawResult: any;
           if (toolName === 'plot' && args.format === 'png') {
-            const meta = this.resolveSampleMeta(args.sampleId);
-            const ds = meta.sampleId ? this.context.datasets.get(meta.sampleId) : undefined;
-            if (!ds) throw new Error('No dataset loaded in FlowCyto context');
+            const parsedPlot = TOOL_SCHEMAS.plot.parse({ ...args, format: 'svg' });
+            if (parsedPlot.xChannel.trim().length === 0) {
+              throw new Error('plot xChannel must not be empty');
+            }
+            const { dataset: ds } = this.resolveDatasetEntry(parsedPlot.sampleId);
             let mask: Uint8Array | null = null;
-            if (typeof args.gateId === 'string' && args.gateId.length > 0) {
+            if (typeof parsedPlot.gateId === 'string' && parsedPlot.gateId.length > 0) {
               const ev = evaluateGateDag(ds, this.context.workspace.gates, {
                 transforms: this.context.workspace.transforms,
               });
-              mask = ev.masks.get(args.gateId) ?? null;
+              mask = ev.masks.get(parsedPlot.gateId) ?? null;
             }
+            const xIdx = resolveChannelIndex(ds, parsedPlot.xChannel);
+            const xChName = xIdx >= 0 ? ds.channels[xIdx].name : parsedPlot.xChannel;
+            const xTransform =
+              parsedPlot.xTransform ??
+              this.context.workspace.transforms[xChName] ??
+              this.context.workspace.transforms[parsedPlot.xChannel];
+
+            let yChName = parsedPlot.yChannel;
+            let yTransform = parsedPlot.yTransform;
+            if (parsedPlot.yChannel) {
+              const yIdx = resolveChannelIndex(ds, parsedPlot.yChannel);
+              yChName = yIdx >= 0 ? ds.channels[yIdx].name : parsedPlot.yChannel;
+              yTransform =
+                yTransform ??
+                this.context.workspace.transforms[yChName] ??
+                this.context.workspace.transforms[parsedPlot.yChannel];
+            }
+
             const bytes = exportPlotPng(ds, {
-              xChannel: String(args.xChannel),
-              yChannel: typeof args.yChannel === 'string' ? args.yChannel : undefined,
-              theme: args.theme === 'dark' ? 'dark' : 'light',
-              colormap: typeof args.colormap === 'string' ? (args.colormap as ColormapName) : undefined,
+              xChannel: xChName,
+              yChannel: yChName,
+              xTransform,
+              yTransform,
+              theme: parsedPlot.theme === 'dark' ? 'dark' : 'light',
+              colormap: parsedPlot.colormap as ColormapName | undefined,
               mask,
             });
             rawResult = { format: 'png', byteLength: bytes.length, bytes };
@@ -1070,14 +1218,8 @@ export class FlowCytoMcpEngine {
 
           // If outPath was supplied on convert/plot, write directly inside workspaceRoot to avoid inline base64
           let safeResult: unknown;
-          if (outPath !== undefined) {
-            const safeOut = resolveSafeWorkspacePath(this.workspaceRoot, outPath);
-            const relOut = this.toRelativePath(safeOut);
-            assertSafeOutputTarget(
-              toolName as 'plot' | 'convert',
-              relOut,
-              typeof args.to === 'string' ? args.to : undefined,
-            );
+          if (validatedOut !== undefined) {
+            const { safeOut, relOut } = validatedOut;
             let writtenBytes = 0;
             if (rawResult && rawResult.bytes instanceof Uint8Array) {
               writtenBytes = writeFileAtomic(safeOut, rawResult.bytes);
@@ -1090,21 +1232,17 @@ export class FlowCytoMcpEngine {
                 exportAnnDataScript: string;
                 loadFlowKitScript: string;
               };
-              if (safeOut.toLowerCase().endsWith('.json')) {
-                writtenBytes = writeFileAtomic(safeOut, JSON.stringify(bundle, null, 2));
-              } else {
-                fs.mkdirSync(safeOut, { recursive: true });
-                writtenBytes += writeFileAtomic(path.join(safeOut, 'events.csv'), bundle.eventsCsv);
-                writtenBytes += writeFileAtomic(path.join(safeOut, 'metadata.json'), bundle.metadataJson);
-                writtenBytes += writeFileAtomic(
-                  path.join(safeOut, 'export_anndata.py'),
-                  bundle.exportAnnDataScript,
-                );
-                writtenBytes += writeFileAtomic(
-                  path.join(safeOut, 'load_flowkit.py'),
-                  bundle.loadFlowKitScript,
-                );
-              }
+              fs.mkdirSync(safeOut, { recursive: true });
+              writtenBytes += writeFileAtomic(path.join(safeOut, 'events.csv'), bundle.eventsCsv);
+              writtenBytes += writeFileAtomic(path.join(safeOut, 'metadata.json'), bundle.metadataJson);
+              writtenBytes += writeFileAtomic(
+                path.join(safeOut, 'export_anndata.py'),
+                bundle.exportAnnDataScript,
+              );
+              writtenBytes += writeFileAtomic(
+                path.join(safeOut, 'load_flowkit.py'),
+                bundle.loadFlowKitScript,
+              );
             } else {
               writtenBytes = writeFileAtomic(safeOut, JSON.stringify(sanitizeForJson(rawResult), null, 2));
             }
@@ -1118,11 +1256,23 @@ export class FlowCytoMcpEngine {
           }
 
           const sampleMeta = this.resolveSampleMeta(args.sampleId);
+          const shouldEmitWorkspaceUpdate =
+            (toolName === 'gate' && args.action !== 'evaluate' && args.action !== 'check_fmo') ||
+            (toolName === 'apply_template' && args.applyToWorkspace !== false) ||
+            (toolName === 'migrate' && args.applyToWorkspace === true) ||
+            toolName === 'compensate' ||
+            toolName === 'unmix';
 
           // Push full actionable live canvas updates over :47831 WS bridge
           if (toolName === 'inspect' && !filePathJustLoaded) {
+            const absSamplePath = sampleMeta.samplePath
+              ? path.resolve(this.canonicalRoot(), sampleMeta.samplePath)
+              : undefined;
             this.emitWs('sample:load', {
               ...sampleMeta,
+              ...(absSamplePath
+                ? { samplePath: absSamplePath, relativePath: sampleMeta.samplePath }
+                : {}),
               ...(safeResult && typeof safeResult === 'object' ? (safeResult as Record<string, unknown>) : {}),
             });
           } else if (toolName === 'qc') {
@@ -1150,18 +1300,19 @@ export class FlowCytoMcpEngine {
               xChannel: args.xChannel,
               yChannel: args.yChannel,
             });
-          } else if (
-            toolName === 'gate' ||
-            toolName === 'apply_template' ||
-            toolName === 'compensate' ||
-            toolName === 'unmix' ||
-            toolName === 'migrate'
-          ) {
+          } else if (shouldEmitWorkspaceUpdate) {
+            const compensationMatrix =
+              toolName === 'compensate'
+                ? this.context.workspace.compensationMatrices[
+                    this.context.workspace.compensationMatrices.length - 1
+                  ]
+                : undefined;
             this.emitWs('workspace:update', {
               tool: toolName,
               action: toolName === 'gate' ? args.action : undefined,
               replace: toolName === 'gate' && args.action === 'remove' ? true : undefined,
               ...sampleMeta,
+              ...(compensationMatrix ? { compensationMatrix } : {}),
               gates: this.context.workspace.gates,
               gate: args.gate,
               workspace: this.context.workspace,
@@ -1304,9 +1455,9 @@ export function startStdioMcpServer(options: McpServerOptions = {}): FlowCytoMcp
   rl.on('line', (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
-    let req: JsonRpcRequest;
+    let req: unknown;
     try {
-      req = JSON.parse(trimmed) as JsonRpcRequest;
+      req = JSON.parse(trimmed);
     } catch {
       const errResp: JsonRpcResponse = {
         jsonrpc: '2.0',
@@ -1346,8 +1497,16 @@ export interface RunningHttpMcpServer {
 export async function startHttpMcpServer(
   options: HttpMcpServerOptions = {},
 ): Promise<RunningHttpMcpServer> {
-  const host = options.host ?? '127.0.0.1';
+  const rawHost = (options.host ?? '127.0.0.1').trim();
+  const host = rawHost.replace(/^\[|\]$/g, '');
+  const lowerHost = host.toLowerCase();
+  if (lowerHost !== '127.0.0.1' && lowerHost !== 'localhost' && lowerHost !== '::1') {
+    throw new SecurityError(`Refusing non-loopback HTTP MCP host: "${options.host}"`, 400);
+  }
   const requestedPort = options.port ?? 47832;
+  if (!Number.isInteger(requestedPort) || requestedPort < 0 || requestedPort > 65535) {
+    throw new SecurityError(`Invalid HTTP MCP port: ${String(requestedPort)}`, 400);
+  }
   const maxBodyBytes = options.maxBodyBytes ?? 4_194_304;
   const hasEnvToken = Object.prototype.hasOwnProperty.call(process.env, 'FLOWCYTO_MCP_TOKEN');
   const expectedToken =
@@ -1356,6 +1515,7 @@ export async function startHttpMcpServer(
     throw new SecurityError('FLOWCYTO_MCP_TOKEN must not be empty', 400);
   }
   const engine = new FlowCytoMcpEngine(options);
+  const MAX_ISSUED_SESSIONS = 1024;
   const issuedSessions = new Set<string>();
 
   const server = http.createServer((req, res) => {
@@ -1374,8 +1534,12 @@ export async function startHttpMcpServer(
     if (origin) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Mcp-Session-Id');
-      res.setHeader('Access-Control-Allow-Methods', 'POST, GET, OPTIONS');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version',
+      );
+      res.setHeader('Access-Control-Allow-Methods', 'POST, GET, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id');
     }
 
     if (req.method === 'OPTIONS') {
@@ -1408,7 +1572,7 @@ export async function startHttpMcpServer(
 
     if (urlPath !== '/mcp') {
       res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Not Found: use POST /mcp or GET /health' }));
+      res.end(JSON.stringify({ error: 'Not Found: use POST /mcp, DELETE /mcp, or GET /health' }));
       return;
     }
 
@@ -1419,9 +1583,27 @@ export async function startHttpMcpServer(
       return;
     }
 
+    if (req.method === 'DELETE') {
+      const incomingSession = req.headers['mcp-session-id'];
+      if (typeof incomingSession !== 'string' || incomingSession.length === 0) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Missing Mcp-Session-Id header' }));
+        return;
+      }
+      if (!issuedSessions.has(incomingSession)) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unknown or expired Mcp-Session-Id' }));
+        return;
+      }
+      issuedSessions.delete(incomingSession);
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
     if (req.method !== 'POST') {
       res.writeHead(405, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Method Not Allowed: use POST /mcp' }));
+      res.end(JSON.stringify({ error: 'Method Not Allowed: use POST or DELETE /mcp' }));
       return;
     }
 
@@ -1488,12 +1670,23 @@ export async function startHttpMcpServer(
         parsed &&
         typeof parsed === 'object' &&
         !Array.isArray(parsed) &&
-        (parsed as { method?: unknown }).method === 'initialize'
+        (parsed as { jsonrpc?: unknown }).jsonrpc === '2.0' &&
+        (parsed as { method?: unknown }).method === 'initialize' &&
+        Object.prototype.hasOwnProperty.call(parsed, 'id') &&
+        (parsed as { id?: unknown }).id !== undefined &&
+        resp &&
+        !Array.isArray(resp) &&
+        !resp.error
       ) {
         activeSession = crypto.randomUUID();
+        if (issuedSessions.size >= MAX_ISSUED_SESSIONS) {
+          const oldest = issuedSessions.values().next().value;
+          if (oldest !== undefined) issuedSessions.delete(oldest);
+        }
         issuedSessions.add(activeSession);
       }
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      const headers: Record<string, string> = {};
+      if (resp) headers['Content-Type'] = 'application/json';
       if (activeSession) headers['Mcp-Session-Id'] = activeSession;
       res.writeHead(resp ? 200 : 202, headers);
       res.end(resp ? JSON.stringify(resp) : '');

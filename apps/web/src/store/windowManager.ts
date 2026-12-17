@@ -280,10 +280,22 @@ export async function start() {
       );
     }
   }
-  if (saved?.session === session) await receive(saved);
   if (popout && query.has('session')) {
     broadcast({ request: session, to: query.get('opener') });
-  } else if (saved?.session !== session) {
+    if (saved?.session === session && !saved.liveData) {
+      try {
+        await receive(saved);
+      } catch {
+        /* Ignore stale localStorage fetch failure; live opener response will hydrate. */
+      }
+    }
+  } else if (saved?.session === session) {
+    try {
+      await receive(saved);
+    } catch {
+      /* Ignore stale localStorage fetch failure. */
+    }
+  } else {
     update({
       dirty: false,
       study: await run('fixture', 'pbmc'),

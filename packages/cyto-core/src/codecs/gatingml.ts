@@ -64,15 +64,16 @@ export function covarianceToEllipse(
 }
 
 export function fasinhCofactorToM(T: number, cofactor: number): number {
-  const safeT = T > 0 ? T : 10000;
-  const safeC = cofactor > 0 ? cofactor : 5;
+  const safeT = Number.isFinite(T) && T > 0 ? T : 10000;
+  const safeC = Number.isFinite(cofactor) && cofactor > 0 ? cofactor : 5;
   return Math.asinh(safeT / (2 * safeC)) / Math.LN10;
 }
 
 export function fasinhMToCofactor(T: number, M: number): number {
-  const safeT = T > 0 ? T : 10000;
-  const safeM = M > 0 ? M : 4.5;
-  return safeT / (2 * Math.sinh(safeM * Math.LN10));
+  const safeT = Number.isFinite(T) && T > 0 ? T : 10000;
+  const safeM = Number.isFinite(M) && M > 0 ? Math.min(M, 300) : 4.5;
+  const cf = safeT / (2 * Math.sinh(safeM * Math.LN10));
+  return Number.isFinite(cf) && cf > 0 ? cf : 5;
 }
 
 export function normalizeLogicleParams(
@@ -82,20 +83,23 @@ export function normalizeLogicleParams(
   rawA: number,
 ): { T: number; W: number; M: number; A: number } {
   const T = Number.isFinite(rawT) && rawT > 0 ? rawT : 262144;
-  const M = Number.isFinite(rawM) && rawM > 0 ? rawM : 4.5;
-  const maxW = Math.max(0.05, M / 2 - 0.05);
+  const M = Math.max(1e-9, Math.min(150, Number.isFinite(rawM) && rawM > 0 ? rawM : 4.5));
+  const maxW = Math.max(0, M / 2 - 1e-6);
   let W: number;
   if (!Number.isFinite(rawW)) {
     W = Math.min(0.5, maxW);
   } else if (rawW < 0) {
     // FlowJo negative width-basis conversion: W = (M - log10(T / |width|)) / 2
     const converted = (M - Math.log10(T / Math.abs(rawW))) / 2;
-    W = Math.max(0.05, Math.min(maxW, converted));
+    const minNegW = Math.min(0.05, maxW * 0.5);
+    W = Math.max(minNegW, Math.min(maxW, converted));
   } else {
-    W = Math.max(0, Math.min(M / 2 - 1e-6, rawW));
+    W = Math.max(0, Math.min(maxW, rawW));
   }
+  const minA = W === 0 ? 0 : -W;
+  const maxA = Math.max(minA, Math.min(M - 2 * W, 150 - M));
   let A = Number.isFinite(rawA) ? rawA : 0;
-  A = Math.max(-W, Math.min(M - 2 * W, A));
+  A = Math.max(minA, Math.min(maxA, A));
   return { T, W, M, A };
 }
 
@@ -339,16 +343,14 @@ export function parseGatingMlGateNode(
     }
     const xChannel = dims[0] ? getDimName(dims[0]) : 'FSC-A';
     const yChannel = dims[1] ? getDimName(dims[1]) : 'SSC-A';
-    const defaultMin = coordinateSpace === 'raw' ? -Infinity : 0;
-    const defaultMax = coordinateSpace === 'raw' ? Infinity : 1;
     const rawXMin = dims[0] ? getAttr(dims[0], 'min') : undefined;
     const rawXMax = dims[0] ? getAttr(dims[0], 'max') : undefined;
     const rawYMin = dims[1] ? getAttr(dims[1], 'min') : undefined;
     const rawYMax = dims[1] ? getAttr(dims[1], 'max') : undefined;
-    const xMin = rawXMin !== undefined ? Number.parseFloat(rawXMin) : defaultMin;
-    const xMax = rawXMax !== undefined ? Number.parseFloat(rawXMax) : defaultMax;
-    const yMin = rawYMin !== undefined ? Number.parseFloat(rawYMin) : defaultMin;
-    const yMax = rawYMax !== undefined ? Number.parseFloat(rawYMax) : defaultMax;
+    const xMin = rawXMin !== undefined ? Number.parseFloat(rawXMin) : -Infinity;
+    const xMax = rawXMax !== undefined ? Number.parseFloat(rawXMax) : Infinity;
+    const yMin = rawYMin !== undefined ? Number.parseFloat(rawYMin) : -Infinity;
+    const yMax = rawYMax !== undefined ? Number.parseFloat(rawYMax) : Infinity;
     if (Number.isNaN(xMin) || Number.isNaN(xMax) || Number.isNaN(yMin) || Number.isNaN(yMax)) {
       throw new Error(`Invalid RectangleGate "${rawId}": NaN bound`);
     }
@@ -644,7 +646,7 @@ export function parseGatingMlGateNode(
 export function parseGatingMl(xml: string): GatingMlDocument {
   const root = parseXml(xml);
   const gates: GateNode[] = [];
-  const transforms: Record<string, TransformSpec> = {};
+  const transforms: Record<string, TransformSpec> = Object.create(null);
 
   const txBlock = findChild(root, 'transformations');
   if (txBlock) {
@@ -667,29 +669,42 @@ export function parseGatingMl(xml: string): GatingMlDocument {
           ...norm,
         };
       } else if (fasinh) {
-        const T = Number.parseFloat(getAttr(fasinh, 'T') ?? '10000');
-        const M = Number.parseFloat(getAttr(fasinh, 'M') ?? '4.5');
-        const A = Number.parseFloat(getAttr(fasinh, 'A') ?? '0');
+        const rawT = Number.parseFloat(getAttr(fasinh, 'T') ?? '10000');
+        const T = Number.isFinite(rawT) && rawT > 0 ? rawT : 10000;
+        const rawM = Number.parseFloat(getAttr(fasinh, 'M') ?? '4.5');
+        const M = Number.isFinite(rawM) && rawM > 0 ? rawM : 4.5;
+        const rawA = Number.parseFloat(getAttr(fasinh, 'A') ?? '0');
+        const A = Number.isFinite(rawA) ? rawA : 0;
         const explicitCf = getAttr(fasinh, 'cofactor');
+        let cofactor: number;
+        if (explicitCf !== undefined) {
+          const rawCf = Number.parseFloat(explicitCf);
+          cofactor = Number.isFinite(rawCf) && rawCf > 0 ? rawCf : 5;
+        } else {
+          cofactor = fasinhMToCofactor(T, M);
+        }
         transforms[id] = {
           type: 'arcsinh',
-          cofactor:
-            explicitCf !== undefined
-              ? Number.parseFloat(explicitCf)
-              : fasinhMToCofactor(T, M),
+          cofactor: Number.isFinite(cofactor) && cofactor > 0 ? cofactor : 5,
           min: A,
           max: T,
         };
       } else if (flin) {
+        const rawMin = Number.parseFloat(getAttr(flin, 'A') ?? '0');
+        const rawMax = Number.parseFloat(getAttr(flin, 'T') ?? '262144');
+        const min = Number.isFinite(rawMin) ? rawMin : 0;
+        const max = Number.isFinite(rawMax) && rawMax > min ? rawMax : Math.max(min + 1, 262144);
         transforms[id] = {
           type: 'linear',
-          min: Number.parseFloat(getAttr(flin, 'A') ?? '0'),
-          max: Number.parseFloat(getAttr(flin, 'T') ?? '262144'),
+          min,
+          max,
         };
       } else if (flog) {
-        const T = Number.parseFloat(getAttr(flog, 'T') ?? '262144');
-        const M = Number.parseFloat(getAttr(flog, 'M') ?? '4.5');
-        const maxD = Math.log10(Math.max(1, T));
+        const rawT = Number.parseFloat(getAttr(flog, 'T') ?? '262144');
+        const T = Number.isFinite(rawT) && rawT > 0 ? rawT : 262144;
+        const rawM = Number.parseFloat(getAttr(flog, 'M') ?? '4.5');
+        const M = Number.isFinite(rawM) && rawM > 0 ? rawM : 4.5;
+        const maxD = Math.log10(T);
         transforms[id] = {
           type: 'log10',
           minDecade: maxD - M,

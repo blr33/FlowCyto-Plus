@@ -697,8 +697,11 @@ function fitScatterCellsPolygon(
   const keptY: number[] = [];
   for (let i = 0; i < txX.length; i++) {
     if (mask && mask[i] === 0) continue;
-    const x = clamp01(txX[i]);
-    const y = clamp01(txY[i]);
+    const rawX = txX[i];
+    const rawY = txY[i];
+    if (!Number.isFinite(rawX) || !Number.isFinite(rawY)) continue;
+    const x = clamp01(rawX);
+    const y = clamp01(rawY);
     if (x >= xMin) {
       keptX.push(x);
       keptY.push(y);
@@ -762,8 +765,11 @@ function fitSingletDiagonalPolygon(
   const ratios: number[] = [];
   for (let i = 0; i < txX.length; i++) {
     if (mask && mask[i] === 0) continue;
-    const x = clamp01(txX[i]);
-    const y = clamp01(txY[i]);
+    const rawX = txX[i];
+    const rawY = txY[i];
+    if (!Number.isFinite(rawX) || !Number.isFinite(rawY)) continue;
+    const x = clamp01(rawX);
+    const y = clamp01(rawY);
     if (x > 0.03 && y > 0.01) {
       xs.push(x);
       ys.push(y);
@@ -891,8 +897,11 @@ function fitLymphocyteScatterPolygon(
   const ly: number[] = [];
   for (let i = 0; i < txX.length; i++) {
     if (mask && mask[i] === 0) continue;
-    const x = clamp01(txX[i]);
-    const y = clamp01(txY[i]);
+    const rawX = txX[i];
+    const rawY = txY[i];
+    if (!Number.isFinite(rawX) || !Number.isFinite(rawY)) continue;
+    const x = clamp01(rawX);
+    const y = clamp01(rawY);
     if (y <= yCut) {
       lx.push(x);
       ly.push(y);
@@ -1060,7 +1069,8 @@ export function checkFmoBoundary(options: {
     const vals: number[] = [];
     for (let i = 0; i < fmoDataset.eventCount; i++) {
       if (parentMask && parentMask[i] === 0) continue;
-      vals.push(rawCol[i]);
+      const v = rawCol[i];
+      if (Number.isFinite(v)) vals.push(v);
     }
     if (vals.length > 0) {
       vals.sort((a, b) => a - b);
@@ -2230,6 +2240,14 @@ export function applyGateTemplate(
 
   // Topologically sort template pack steps (parents & boolean refs before dependents)
   const stepById = new Map(pack.steps.map((s) => [s.id, s]));
+  for (const s of pack.steps) {
+    if (s.gateType === 'quadrant') {
+      for (const qSuffix of ['_q1', '_q2', '_q3', '_q4']) {
+        const qId = `${s.id}${qSuffix}`;
+        if (!stepById.has(qId)) stepById.set(qId, s);
+      }
+    }
+  }
   const stepState = new Map<string, 0 | 1 | 2>();
   const orderedSteps: Array<(typeof pack.steps)[number]> = [];
   const visitStep = (s: (typeof pack.steps)[number]) => {
@@ -2385,7 +2403,6 @@ export function applyGateTemplate(
           metadata: { proposedBy: 'template', rationale: step.description },
         });
       }
-      validIds.add(step.id);
     } else {
       // Rectangle with smart polarity inference from step name (e.g. Live = negative, B cells = x- y+)
       const xNeg = /live|cisplatin-|cd3-|cd4-/i.test(step.name) || /cd3- /i.test(step.description);

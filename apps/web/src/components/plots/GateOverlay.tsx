@@ -6,6 +6,7 @@ import {
   type GateNode,
 } from '@flowcyto/cyto-core';
 import type { View } from '../../store/model';
+import { getState } from '../../store/windowManager';
 import type { Studio } from '../../store/workspaceStore';
 
 type Pt = [number, number];
@@ -271,18 +272,21 @@ export function GateOverlay({
     index: number;
     moveBody: boolean;
     before: GateNode[];
+    originStudy: Studio['study'];
+    originIndex: number;
     gate?: Shape;
     pointerId: number;
     el: HTMLDivElement;
   }>(null);
   const studioRef = useRef(s);
   studioRef.current = s;
-  const dragEditRef = useRef(false);
+  const lastDragGatesRef = useRef<GateNode[] | null>(null);
 
   function cancelDrag(revert: boolean) {
     const d = drag.current;
     if (!d) return;
     drag.current = null;
+    lastDragGatesRef.current = null;
     activeGateDrags = Math.max(0, activeGateDrags - 1);
     setDraggingBody(false);
     setPreview(undefined);
@@ -292,25 +296,20 @@ export function GateOverlay({
       /* Element may already be detached. */
     }
     if (revert && d.gate && studioRef.current) {
-      dragEditRef.current = true;
       studioRef.current.edit(d.gate, false, d.before);
     }
   }
+
+  useEffect(() => {
+    // External gate tree change (e.g. Undo/Redo or remote sync) cancels any in-flight drag without reverting.
+    if (drag.current && s?.gates !== lastDragGatesRef.current) cancelDrag(false);
+  }, [s?.gates]);
 
   useEffect(() => {
     setPoints([]);
     setHoverBody(false);
     cancelDrag(true);
   }, [tool, s?.gateId]);
-
-  useEffect(() => {
-    if (dragEditRef.current) {
-      dragEditRef.current = false;
-      return;
-    }
-    // External gate tree change (e.g. Undo/Redo or remote sync) cancels any in-flight drag without reverting.
-    if (drag.current) cancelDrag(false);
-  }, [s?.gates]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -322,7 +321,23 @@ export function GateOverlay({
     window.addEventListener('keydown', onKeyDown, true);
     return () => {
       window.removeEventListener('keydown', onKeyDown, true);
-      cancelDrag(true);
+      const d = drag.current;
+      if (!d) return;
+      const cur = getState();
+      const canRevert =
+        !!d.gate &&
+        lastDragGatesRef.current !== null &&
+        cur?.study.fixture === d.originStudy.fixture &&
+        cur.study.comp === d.originStudy.comp &&
+        cur.study.model === d.originStudy.model &&
+        cur.study.workspace === d.originStudy.workspace &&
+        cur.study.samples.length === d.originStudy.samples.length &&
+        cur.study.samples.every((sample, i) =>
+          i === d.originIndex
+            ? sample.data === d.originStudy.samples[i]?.data && sample.gates === lastDragGatesRef.current
+            : sample.data === d.originStudy.samples[i]?.data && sample.gates === d.originStudy.samples[i]?.gates,
+        );
+      cancelDrag(canRevert);
     };
   }, []);
   function position(e: MouseEvent): Pt {
@@ -410,12 +425,15 @@ export function GateOverlay({
     if (tool === 'select' && index < 0 && !moveBody) return;
     if (moveBody) setDraggingBody(true);
     if (!drag.current) activeGateDrags++;
+    lastDragGatesRef.current = null;
     drag.current = {
       from,
       fromSaved: map(from, true),
       index,
       moveBody,
       before: s.gates,
+      originStudy: s.study,
+      originIndex: s.index,
       gate,
       pointerId: e.pointerId,
       el: e.currentTarget,
@@ -440,11 +458,9 @@ export function GateOverlay({
       return;
     }
     if (d.moveBody && d.gate) {
-      dragEditRef.current = true;
-      s.edit(translateGate(d.gate, d.fromSaved, map(p, true)), end, d.before);
+      lastDragGatesRef.current = s.edit(translateGate(d.gate, d.fromSaved, map(p, true)), end, d.before);
     } else if (d.index >= 0 && d.gate) {
-      dragEditRef.current = true;
-      s.edit(move(d.gate, d.index, map(p, true)), end, d.before);
+      lastDragGatesRef.current = s.edit(move(d.gate, d.index, map(p, true)), end, d.before);
     } else {
       const g = shape(d.from, p);
       if (!end) setPreview(g);

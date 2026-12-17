@@ -46,7 +46,7 @@
 | Domain | Capabilities & Supported Standards |
 | :--- | :--- |
 | **Conventional Flow** | BD LSRFortessa, BD FACSymphony A5, Beckman CytoFLEX LX, Thermo Attune NxT, Miltenyi MACSQuant 16; exact Parks/Moore Logicle (`< 1e-12`), auto spillover from single-stain controls, Roederer SSM |
-| **Full-Spectrum Flow** | Cytek Aurora (64-detector), Sony ID7000, BD FACSymphony A5 SE; reference extraction with explicit **Autofluorescence** endmember, **OLS** &amp; **Lawson-Hanson NNLS** unmixing + per-event RMS residuals |
+| **Full-Spectrum Flow** | Cytek Aurora (64-detector), Sony ID7000, BD FACSymphony A5 SE; reference extraction with explicit **Autofluorescence** endmember, **OLS**, **Weighted Least Squares (WLS)** &amp; **Lawson-Hanson NNLS** unmixing + per-event RMS residuals |
 | **Mass Cytometry (CyTOF)** | Standard BioTools Helios; `Arcsinh(cofactor = 5)`, DNA `Ir191/Ir193` + `Event_length` + `Pt195` Cisplatin cleanup templates |
 | **Specialized Assays** | Watson/Dean-Jett-Fox DNA cell cycle (`%G0/G1`, `%S`, `%G2/M`, `G2/G1`), CFSE/CTV halving proliferation (`Division Index`, `Proliferation Index`, `% Divided`), LEGENDplex/CBA multiplex beads + 4PL curves |
 | **High-Dim Analysis** | Deterministic seeded stratified subsampling, exact Jacobi **PCA**, pure-TS deterministic **UMAP**, **FlowSOM**, **Leiden** clustering, and cluster &times; marker expression heatmaps |
@@ -97,6 +97,7 @@ flowcyto install-agent --target all
 
 # Run MCP server directly over STDIO or origin-hardened Streamable HTTP (127.0.0.1:47832)
 flowcyto-mcp
+export FLOWCYTO_MCP_TOKEN="replace-with-a-random-secret"
 flowcyto-mcp --http --port 47832 --token "$FLOWCYTO_MCP_TOKEN"
 ```
 

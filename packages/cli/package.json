@@ -1,6 +1,6 @@
 {
   "name": "@flowcyto/cli",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Full-parity headless FlowCyto CLI with --json, --sync, HPC batch templates, Git diff drivers, and AI agent config installers",
   "license": "MIT",
   "repository": {
@@ -22,7 +22,7 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": {
-    "flowcyto": "./dist/index.js"
+    "flowcyto": "dist/index.js"
   },
   "exports": {
     ".": {
@@ -32,13 +32,13 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json && node -e \"require('fs').chmodSync('dist/index.js', 0o755)\"",
-    "typecheck": "tsc -p tsconfig.json --noEmit"
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "prepublishOnly": "npm run build"
   },
   "dependencies": {
-    "@flowcyto/cyto-core": "0.1.1",
-    "@flowcyto/cyto-data": "0.1.1",
-    "@flowcyto/mcp-server": "0.1.1",
-    "zod": "^3.24.2"
+    "@flowcyto/cyto-core": "0.1.2",
+    "@flowcyto/cyto-data": "0.1.2",
+    "@flowcyto/mcp-server": "0.1.2"
   },
   "files": ["dist", "LICENSE", "README.md"]
 }

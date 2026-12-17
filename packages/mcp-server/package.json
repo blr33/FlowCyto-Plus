@@ -1,6 +1,6 @@
 {
   "name": "@flowcyto/mcp-server",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "FlowCyto MCP server (STDIO & Streamable HTTP) and origin-hardened localhost :47831 WebSocket canvas bridge",
   "license": "MIT",
   "repository": {
@@ -22,7 +22,7 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": {
-    "flowcyto-mcp": "./dist/index.js"
+    "flowcyto-mcp": "dist/index.js"
   },
   "exports": {
     ".": {
@@ -33,12 +33,12 @@
   "scripts": {
     "build": "tsc -p tsconfig.json && node -e \"require('fs').chmodSync('dist/index.js', 0o755)\"",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "prepublishOnly": "npm run build",
     "start": "node ./dist/index.js"
   },
   "dependencies": {
-    "@flowcyto/cyto-core": "0.1.1",
-    "@flowcyto/cyto-data": "0.1.1",
-    "zod": "^3.24.2"
+    "@flowcyto/cyto-core": "0.1.2",
+    "@flowcyto/cyto-data": "0.1.2"
   },
   "files": ["dist", "LICENSE", "README.md"]
 }

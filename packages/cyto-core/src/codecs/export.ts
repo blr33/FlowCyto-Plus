@@ -6,6 +6,7 @@ import {
   smoothGrid2D,
   type ColormapName,
 } from '../binning.js';
+import { resolveChannelIndex } from '../gating.js';
 import {
   defaultTransformForChannel,
   forwardTransformValue,
@@ -346,33 +347,11 @@ export interface PlotExportOptions {
   primaryLabel?: string;
 }
 
-function tryFindChannelIndex(dataset: FcsDataset, query: string | undefined): number {
-  if (!query || !query.trim()) return -1;
-  const trimmed = query.trim();
-  const exact = dataset.channels.findIndex(
-    (c) =>
-      c.name === trimmed ||
-      (c.stain.length > 0 && c.stain === trimmed) ||
-      c.label === trimmed,
-  );
-  if (exact >= 0) return exact;
-  const lower = trimmed.toLowerCase();
-  const stripped = lower.replace(/^(?:fjcomp-|comp-|unmixed-)/i, '');
-  return dataset.channels.findIndex(
-    (c) =>
-      c.name.toLowerCase() === lower ||
-      c.name.toLowerCase() === stripped ||
-      (c.stain.length > 0 && (c.stain.toLowerCase() === lower || c.stain.toLowerCase() === stripped)) ||
-      c.name.toLowerCase().includes(stripped) ||
-      (c.stain.length > 0 && c.stain.toLowerCase().includes(stripped)),
-  );
-}
-
 function findChannelIndex(dataset: FcsDataset, query: string): number {
   if (!query || !query.trim()) {
     throw new Error(`Channel query is empty for dataset "${dataset.sampleName}"`);
   }
-  const ci = tryFindChannelIndex(dataset, query);
+  const ci = resolveChannelIndex(dataset, query);
   if (ci < 0) {
     throw new Error(`Channel "${query}" not found in dataset "${dataset.sampleName}"`);
   }
@@ -388,10 +367,21 @@ function sanitizeSvgColor(color: string | undefined, fallback = '#2563eb'): stri
   return SAFE_SVG_COLOR_RE.test(trimmed) ? trimmed : fallback;
 }
 
+function allFinite(...vals: number[]): boolean {
+  return vals.every((v) => Number.isFinite(v));
+}
+
 function toDisplayCoord(val: number, tx: TransformSpec | undefined, isRaw: boolean): number {
+  if (!Number.isFinite(val)) return Number.NaN;
   if (!isRaw || !tx) return val;
+  return forwardTransformValue(val, tx);
+}
+
+function boundToDisplayCoord(val: number, tx: TransformSpec | undefined, isRaw: boolean): number {
   if (val === -Infinity) return 0;
   if (val === Infinity) return 1;
+  if (!Number.isFinite(val)) return Number.NaN;
+  if (!isRaw || !tx) return val;
   return forwardTransformValue(val, tx);
 }
 
@@ -407,6 +397,26 @@ function hexToPdfRgb(hex: string, fallback = '0.976 0.451 0.086'): string {
   if (!m) return fallback;
   const n = Number.parseInt(m[1], 16);
   return `${(((n >> 16) & 255) / 255).toFixed(3)} ${(((n >> 8) & 255) / 255).toFixed(3)} ${((n & 255) / 255).toFixed(3)}`;
+}
+
+function sampleEllipseDisplayPoints(
+  cx: number,
+  cy: number,
+  rx: number,
+  ry: number,
+  angleRad: number,
+  segments = 48,
+): Array<[number, number]> {
+  const cosA = Math.cos(angleRad);
+  const sinA = Math.sin(angleRad);
+  const pts: Array<[number, number]> = [];
+  for (let i = 0; i < segments; i++) {
+    const t = (i / segments) * Math.PI * 2;
+    const ex = rx * Math.cos(t);
+    const ey = ry * Math.sin(t);
+    pts.push([cx + ex * cosA - ey * sinA, cy + ex * sinA + ey * cosA]);
+  }
+  return pts;
 }
 
 function sampleRawEllipseDisplayPoints(
@@ -442,69 +452,86 @@ function renderGateSvg(
   yTx: TransformSpec | undefined,
   px: (nx: number) => number,
   py: (ny: number) => number,
+  pxRaw: (nx: number) => number,
+  pyRaw: (ny: number) => number,
+  padT: number,
+  ph: number,
   strokeColor: string,
 ): string {
   const safeStroke = escapeXml(strokeColor);
   const isRaw = gate.coordinateSpace === 'raw';
-  const gxTx = gate.xTransform ?? xTx;
-  const gyTx = gate.yTransform ?? yTx;
-  const matchesX = (ch: string) => tryFindChannelIndex(dataset, ch) === xIdx;
-  const matchesY = (ch: string) => yIdx !== undefined && tryFindChannelIndex(dataset, ch) === yIdx;
+  const matchesX = (ch: string) => resolveChannelIndex(dataset, ch) === xIdx;
+  const matchesY = (ch: string) => yIdx !== undefined && resolveChannelIndex(dataset, ch) === yIdx;
 
   if (gate.type === 'polygon' && matchesX(gate.xChannel) && matchesY(gate.yChannel) && gate.vertices.length >= 3) {
     const dispVerts = gate.vertices.map(([vx, vy]) => [
-      toDisplayCoord(vx, gxTx, isRaw),
-      toDisplayCoord(vy, gyTx, isRaw),
+      toDisplayCoord(vx, xTx, isRaw),
+      toDisplayCoord(vy, yTx, isRaw),
     ]);
-    const pts = dispVerts.map(([dx, dy]) => `${px(dx).toFixed(1)},${py(dy).toFixed(1)}`).join(' ');
+    if (dispVerts.some(([dx, dy]) => !allFinite(dx, dy))) return '';
+    const svgVerts = dispVerts.map(([dx, dy]) => [pxRaw(dx), pyRaw(dy)] as const);
+    if (svgVerts.some(([sx, sy]) => !allFinite(sx, sy))) return '';
+    const pts = svgVerts.map(([sx, sy]) => `${sx.toFixed(1)},${sy.toFixed(1)}`).join(' ');
     const cx = dispVerts.reduce((a, v) => a + v[0], 0) / dispVerts.length;
     const cy = dispVerts.reduce((a, v) => a + v[1], 0) / dispVerts.length;
-    return `<polygon points="${pts}" fill="${safeStroke}" fill-opacity="0.10" stroke="${safeStroke}" stroke-width="1.6"/>
-    <text x="${px(cx).toFixed(1)}" y="${(py(cy) - 4).toFixed(1)}" fill="${safeStroke}" font-size="10" font-weight="600" text-anchor="middle">${escapeXml(gate.name)}</text>`;
+    const labelX = px(cx);
+    const labelY = Math.max(padT + 10, Math.min(padT + ph - 4, pyRaw(cy) - 4));
+    if (!allFinite(labelX, labelY)) return '';
+    return `<polygon points="${pts}" clip-path="url(#plot-clip)" fill="${safeStroke}" fill-opacity="0.10" stroke="${safeStroke}" stroke-width="1.6"/>
+    <text x="${labelX.toFixed(1)}" y="${labelY.toFixed(1)}" fill="${safeStroke}" font-size="10" font-weight="600" text-anchor="middle">${escapeXml(gate.name)}</text>`;
   }
   if (gate.type === 'rectangle' && matchesX(gate.xChannel) && matchesY(gate.yChannel)) {
-    const x1 = px(toDisplayCoord(gate.xMin, gxTx, isRaw));
-    const x2 = px(toDisplayCoord(gate.xMax, gxTx, isRaw));
-    const y1 = py(toDisplayCoord(gate.yMax, gyTx, isRaw));
-    const y2 = py(toDisplayCoord(gate.yMin, gyTx, isRaw));
+    const dx1 = boundToDisplayCoord(gate.xMin, xTx, isRaw);
+    const dx2 = boundToDisplayCoord(gate.xMax, xTx, isRaw);
+    const dy1 = boundToDisplayCoord(gate.yMax, yTx, isRaw);
+    const dy2 = boundToDisplayCoord(gate.yMin, yTx, isRaw);
+    if (!allFinite(dx1, dx2, dy1, dy2)) return '';
+    const x1 = px(dx1);
+    const x2 = px(dx2);
+    const y1 = py(dy1);
+    const y2 = py(dy2);
+    if (!allFinite(x1, x2, y1, y2)) return '';
     return `<rect x="${Math.min(x1, x2).toFixed(1)}" y="${Math.min(y1, y2).toFixed(1)}" width="${Math.abs(x2 - x1).toFixed(1)}" height="${Math.abs(y2 - y1).toFixed(1)}" fill="${safeStroke}" fill-opacity="0.10" stroke="${safeStroke}" stroke-width="1.6"/>
     <text x="${((x1 + x2) / 2).toFixed(1)}" y="${(Math.min(y1, y2) - 4).toFixed(1)}" fill="${safeStroke}" font-size="10" font-weight="600" text-anchor="middle">${escapeXml(gate.name)}</text>`;
   }
-  if (gate.type === 'ellipse' && matchesX(gate.xChannel) && matchesY(gate.yChannel)) {
-    if (isRaw && gyTx) {
-      const dispPts = sampleRawEllipseDisplayPoints(
-        gate.cx,
-        gate.cy,
-        gate.rx,
-        gate.ry,
-        gate.angleRad,
-        gxTx,
-        gyTx,
-      );
-      const pts = dispPts.map(([dx, dy]) => `${px(dx).toFixed(1)},${py(dy).toFixed(1)}`).join(' ');
-      const cx = px(toDisplayCoord(gate.cx, gxTx, true));
-      const topY = Math.min(...dispPts.map(([, dy]) => py(dy)));
-      return `<polygon points="${pts}" fill="${safeStroke}" fill-opacity="0.10" stroke="${safeStroke}" stroke-width="1.6"/>
-    <text x="${cx.toFixed(1)}" y="${(topY - 4).toFixed(1)}" fill="${safeStroke}" font-size="10" font-weight="600" text-anchor="middle">${escapeXml(gate.name)}</text>`;
+  if (gate.type === 'ellipse' && matchesX(gate.xChannel) && matchesY(gate.yChannel) && yTx) {
+    if (!allFinite(gate.cx, gate.cy, gate.rx, gate.ry, gate.angleRad) || gate.rx <= 0 || gate.ry <= 0) {
+      return '';
     }
-    const cx = px(gate.cx);
-    const cy = py(gate.cy);
-    const rx = Math.abs(px(gate.cx + gate.rx) - cx);
-    const ry = Math.abs(py(gate.cy + gate.ry) - cy);
-    const deg = (-gate.angleRad * 180) / Math.PI;
-    return `<ellipse cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" rx="${rx.toFixed(1)}" ry="${ry.toFixed(1)}" transform="rotate(${deg.toFixed(2)} ${cx.toFixed(1)} ${cy.toFixed(1)})" fill="${safeStroke}" fill-opacity="0.10" stroke="${safeStroke}" stroke-width="1.6"/>
-    <text x="${cx.toFixed(1)}" y="${(cy - ry - 4).toFixed(1)}" fill="${safeStroke}" font-size="10" font-weight="600" text-anchor="middle">${escapeXml(gate.name)}</text>`;
+    const dispPts = isRaw
+      ? sampleRawEllipseDisplayPoints(gate.cx, gate.cy, gate.rx, gate.ry, gate.angleRad, xTx, yTx)
+      : sampleEllipseDisplayPoints(gate.cx, gate.cy, gate.rx, gate.ry, gate.angleRad);
+    if (dispPts.some(([dx, dy]) => !allFinite(dx, dy))) return '';
+    const svgPts = dispPts.map(([dx, dy]) => [pxRaw(dx), pyRaw(dy)] as const);
+    if (svgPts.some(([sx, sy]) => !allFinite(sx, sy))) return '';
+    const pts = svgPts.map(([sx, sy]) => `${sx.toFixed(1)},${sy.toFixed(1)}`).join(' ');
+    const dcx = toDisplayCoord(gate.cx, xTx, isRaw);
+    if (!Number.isFinite(dcx)) return '';
+    const cx = px(dcx);
+    const rawTopY = Math.min(...svgPts.map(([, sy]) => sy));
+    const labelY = Math.max(padT + 10, Math.min(padT + ph - 4, rawTopY - 4));
+    if (!allFinite(cx, labelY)) return '';
+    return `<polygon points="${pts}" clip-path="url(#plot-clip)" fill="${safeStroke}" fill-opacity="0.10" stroke="${safeStroke}" stroke-width="1.6"/>
+    <text x="${cx.toFixed(1)}" y="${labelY.toFixed(1)}" fill="${safeStroke}" font-size="10" font-weight="600" text-anchor="middle">${escapeXml(gate.name)}</text>`;
   }
   if (gate.type === 'quadrant' && matchesX(gate.xChannel) && matchesY(gate.yChannel)) {
-    const cx = px(toDisplayCoord(gate.cx, gxTx, isRaw));
-    const cy = py(toDisplayCoord(gate.cy, gyTx, isRaw));
+    const dcx = toDisplayCoord(gate.cx, xTx, isRaw);
+    const dcy = toDisplayCoord(gate.cy, yTx, isRaw);
+    if (!allFinite(dcx, dcy)) return '';
+    const cx = px(dcx);
+    const cy = py(dcy);
+    if (!allFinite(cx, cy)) return '';
     return `<line x1="${px(0).toFixed(1)}" y1="${cy.toFixed(1)}" x2="${px(1).toFixed(1)}" y2="${cy.toFixed(1)}" stroke="${safeStroke}" stroke-width="1.2" stroke-dasharray="4 3"/>
     <line x1="${cx.toFixed(1)}" y1="${py(0).toFixed(1)}" x2="${cx.toFixed(1)}" y2="${py(1).toFixed(1)}" stroke="${safeStroke}" stroke-width="1.2" stroke-dasharray="4 3"/>`;
   }
   if (gate.type === 'range' && matchesX(gate.xChannel)) {
-    const x1 = px(toDisplayCoord(gate.min, gxTx, isRaw));
-    const x2 = px(toDisplayCoord(gate.max, gxTx, isRaw));
+    const d1 = boundToDisplayCoord(gate.min, xTx, isRaw);
+    const d2 = boundToDisplayCoord(gate.max, xTx, isRaw);
+    if (!allFinite(d1, d2)) return '';
+    const x1 = px(d1);
+    const x2 = px(d2);
     const midY = (py(0) + py(1)) / 2;
+    if (!allFinite(x1, x2, midY)) return '';
     return `<line x1="${x1.toFixed(1)}" y1="${midY.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${midY.toFixed(1)}" stroke="${safeStroke}" stroke-width="2"/>
     <line x1="${x1.toFixed(1)}" y1="${(midY - 8).toFixed(1)}" x2="${x1.toFixed(1)}" y2="${(midY + 8).toFixed(1)}" stroke="${safeStroke}" stroke-width="2"/>
     <line x1="${x2.toFixed(1)}" y1="${(midY - 8).toFixed(1)}" x2="${x2.toFixed(1)}" y2="${(midY + 8).toFixed(1)}" stroke="${safeStroke}" stroke-width="2"/>`;
@@ -543,6 +570,8 @@ export function exportPlotSvg(dataset: FcsDataset, options: PlotExportOptions): 
 
   const px = (nx: number) => padL + Math.max(0, Math.min(1, nx)) * pw;
   const py = (ny: number) => padT + (1 - Math.max(0, Math.min(1, ny))) * ph;
+  const pxRaw = (nx: number) => padL + nx * pw;
+  const pyRaw = (ny: number) => padT + (1 - ny) * ph;
 
   const elements: string[] = [];
   let yLabelText: string | undefined;
@@ -599,8 +628,8 @@ export function exportPlotSvg(dataset: FcsDataset, options: PlotExportOptions): 
     });
 
     if (plotType === 'contour') {
-      const smooth = smoothGrid2D(binned.counts, bins, bins, 1.4);
-      const contours = extractContourLevels(smooth, bins, bins);
+      const smooth = smoothGrid2D(binned.counts, binned.width, binned.height, 1.4);
+      const contours = extractContourLevels(smooth, binned.width, binned.height);
       for (const c of contours) {
         const [r, g, b] = sampleColormap(colormap, c.quantile);
         const pathParts: string[] = [];
@@ -614,17 +643,17 @@ export function exportPlotSvg(dataset: FcsDataset, options: PlotExportOptions): 
         }
       }
     } else {
-      const cellW = pw / bins;
-      const cellH = ph / bins;
+      const cellW = pw / binned.width;
+      const cellH = ph / binned.height;
       const logMax = Math.log1p(Math.max(1, binned.maxCount));
-      for (let by = 0; by < bins; by++) {
-        for (let bx = 0; bx < bins; bx++) {
-          const c = binned.counts[by * bins + bx];
+      for (let by = 0; by < binned.height; by++) {
+        for (let bx = 0; bx < binned.width; bx++) {
+          const c = binned.counts[by * binned.width + bx];
           if (c === 0) continue;
           const t = Math.log1p(c) / logMax;
           const [r, g, b] = sampleColormap(colormap, t);
           const rx = padL + bx * cellW;
-          const ry = padT + (bins - 1 - by) * cellH;
+          const ry = padT + (binned.height - 1 - by) * cellH;
           elements.push(
             `<rect x="${rx.toFixed(1)}" y="${ry.toFixed(1)}" width="${(cellW + 0.3).toFixed(1)}" height="${(cellH + 0.3).toFixed(1)}" fill="rgb(${r},${g},${b})"/>`,
           );
@@ -697,6 +726,10 @@ export function exportPlotSvg(dataset: FcsDataset, options: PlotExportOptions): 
         resolvedYTx,
         px,
         py,
+        pxRaw,
+        pyRaw,
+        padT,
+        ph,
         resolvedColor,
       );
       if (svg) elements.push(svg);
@@ -708,6 +741,9 @@ export function exportPlotSvg(dataset: FcsDataset, options: PlotExportOptions): 
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" font-family="Inter, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif">
+  <defs>
+    <clipPath id="plot-clip"><rect x="${padL}" y="${padT}" width="${pw}" height="${ph}"/></clipPath>
+  </defs>
   <rect width="${width}" height="${height}" fill="${bg}"/>
   <text x="${(padL + pw / 2).toFixed(1)}" y="22" fill="${fg}" font-size="13" font-weight="600" text-anchor="middle">${escapeXml(title)}</text>
   <rect x="${padL}" y="${padT}" width="${pw}" height="${ph}" fill="${panelBg}" stroke="${muted}" stroke-width="1"/>
@@ -767,6 +803,8 @@ export function exportPlotPdf(dataset: FcsDataset, options: PlotExportOptions): 
   // PDF origin is bottom-left!
   const px = (nx: number) => padL + Math.max(0, Math.min(1, nx)) * pw;
   const py = (ny: number) => padB + Math.max(0, Math.min(1, ny)) * ph;
+  const pxRaw = (nx: number) => padL + nx * pw;
+  const pyRaw = (ny: number) => padB + ny * ph;
 
   const bgRgb = theme === 'dark' ? '0.059 0.090 0.165' : '1 1 1';
   const panelRgb = theme === 'dark' ? '0.067 0.094 0.153' : '0.973 0.980 0.988';
@@ -821,12 +859,12 @@ export function exportPlotPdf(dataset: FcsDataset, options: PlotExportOptions): 
       xTransform: xTx,
       yTransform: yTx,
     });
-    const cellW = pw / bins;
-    const cellH = ph / bins;
+    const cellW = pw / binned.width;
+    const cellH = ph / binned.height;
     const logMax = Math.log1p(Math.max(1, binned.maxCount));
-    for (let by = 0; by < bins; by++) {
-      for (let bx = 0; bx < bins; bx++) {
-        const c = binned.counts[by * bins + bx];
+    for (let by = 0; by < binned.height; by++) {
+      for (let bx = 0; bx < binned.width; bx++) {
+        const c = binned.counts[by * binned.width + bx];
         if (c === 0) continue;
         const [r, g, b] = sampleColormap(colormap, Math.log1p(c) / logMax);
         cmds.push(
@@ -869,68 +907,86 @@ export function exportPlotPdf(dataset: FcsDataset, options: PlotExportOptions): 
   }
 
   // Gate overlays (polygon/rectangle/ellipse/quadrant/range with raw->display projection & channel resolution)
-  if (options.gates) {
-    const matchesX = (ch: string) => tryFindChannelIndex(dataset, ch) === xIdx;
+  if (options.gates && options.gates.length > 0) {
+    const matchesX = (ch: string) => resolveChannelIndex(dataset, ch) === xIdx;
     const matchesY = (ch: string) =>
-      resolvedYIdx !== undefined && tryFindChannelIndex(dataset, ch) === resolvedYIdx;
-    cmds.push('0.008 0.518 0.780 RG 1.5 w');
+      resolvedYIdx !== undefined && resolveChannelIndex(dataset, ch) === resolvedYIdx;
+    const defaultGateRgb = '0.008 0.518 0.780';
+    cmds.push(`q ${padL} ${padB} ${pw} ${ph} re W n 1.5 w`);
     for (const g of options.gates) {
       const isRaw = g.coordinateSpace === 'raw';
-      const gxTx = g.xTransform ?? xTx;
-      const gyTx = g.yTransform ?? resolvedYTx;
-      if (g.color) {
-        cmds.push(`${hexToPdfRgb(sanitizeSvgColor(g.color, '#2563eb'), '0.008 0.518 0.780')} RG`);
-      }
+      const gateRgb = g.color
+        ? hexToPdfRgb(sanitizeSvgColor(g.color, '#2563eb'), defaultGateRgb)
+        : defaultGateRgb;
+
       if (g.type === 'polygon' && matchesX(g.xChannel) && matchesY(g.yChannel) && g.vertices.length >= 3) {
-        const [x0, y0] = g.vertices[0];
-        cmds.push(
-          `${px(toDisplayCoord(x0, gxTx, isRaw)).toFixed(2)} ${py(toDisplayCoord(y0, gyTx, isRaw)).toFixed(2)} m`,
-        );
-        for (let i = 1; i < g.vertices.length; i++) {
-          cmds.push(
-            `${px(toDisplayCoord(g.vertices[i][0], gxTx, isRaw)).toFixed(2)} ${py(toDisplayCoord(g.vertices[i][1], gyTx, isRaw)).toFixed(2)} l`,
-          );
+        const dispVerts = g.vertices.map(([vx, vy]) => [
+          toDisplayCoord(vx, xTx, isRaw),
+          toDisplayCoord(vy, resolvedYTx, isRaw),
+        ]);
+        if (dispVerts.some(([dx, dy]) => !allFinite(dx, dy))) continue;
+        const pdfPts = dispVerts.map(([dx, dy]) => [pxRaw(dx), pyRaw(dy)] as const);
+        if (pdfPts.some(([x, y]) => !allFinite(x, y))) continue;
+        cmds.push(`${gateRgb} RG`);
+        cmds.push(`${pdfPts[0][0].toFixed(2)} ${pdfPts[0][1].toFixed(2)} m`);
+        for (let i = 1; i < pdfPts.length; i++) {
+          cmds.push(`${pdfPts[i][0].toFixed(2)} ${pdfPts[i][1].toFixed(2)} l`);
         }
         cmds.push('s');
       } else if (g.type === 'rectangle' && matchesX(g.xChannel) && matchesY(g.yChannel)) {
-        const x1 = px(toDisplayCoord(g.xMin, gxTx, isRaw));
-        const x2 = px(toDisplayCoord(g.xMax, gxTx, isRaw));
-        const y1 = py(toDisplayCoord(g.yMin, gyTx, isRaw));
-        const y2 = py(toDisplayCoord(g.yMax, gyTx, isRaw));
+        const dx1 = boundToDisplayCoord(g.xMin, xTx, isRaw);
+        const dx2 = boundToDisplayCoord(g.xMax, xTx, isRaw);
+        const dy1 = boundToDisplayCoord(g.yMin, resolvedYTx, isRaw);
+        const dy2 = boundToDisplayCoord(g.yMax, resolvedYTx, isRaw);
+        if (!allFinite(dx1, dx2, dy1, dy2)) continue;
+        const x1 = px(dx1);
+        const x2 = px(dx2);
+        const y1 = py(dy1);
+        const y2 = py(dy2);
+        if (!allFinite(x1, x2, y1, y2)) continue;
         const rx = Math.min(x1, x2);
         const ry = Math.min(y1, y2);
         const rw = Math.abs(x2 - x1);
         const rh = Math.abs(y2 - y1);
+        cmds.push(`${gateRgb} RG`);
         cmds.push(`${rx.toFixed(2)} ${ry.toFixed(2)} ${rw.toFixed(2)} ${rh.toFixed(2)} re S`);
-      } else if (g.type === 'ellipse' && matchesX(g.xChannel) && matchesY(g.yChannel) && gyTx) {
+      } else if (g.type === 'ellipse' && matchesX(g.xChannel) && matchesY(g.yChannel) && resolvedYTx) {
+        if (!allFinite(g.cx, g.cy, g.rx, g.ry, g.angleRad) || g.rx <= 0 || g.ry <= 0) continue;
         const pts = isRaw
-          ? sampleRawEllipseDisplayPoints(g.cx, g.cy, g.rx, g.ry, g.angleRad, gxTx, gyTx)
-          : Array.from({ length: 48 }, (_, i) => {
-              const t = (i / 48) * Math.PI * 2;
-              const ex = g.rx * Math.cos(t);
-              const ey = g.ry * Math.sin(t);
-              return [
-                g.cx + ex * Math.cos(g.angleRad) - ey * Math.sin(g.angleRad),
-                g.cy + ex * Math.sin(g.angleRad) + ey * Math.cos(g.angleRad),
-              ] as [number, number];
-            });
-        cmds.push(`${px(pts[0][0]).toFixed(2)} ${py(pts[0][1]).toFixed(2)} m`);
-        for (let i = 1; i < pts.length; i++) {
-          cmds.push(`${px(pts[i][0]).toFixed(2)} ${py(pts[i][1]).toFixed(2)} l`);
+          ? sampleRawEllipseDisplayPoints(g.cx, g.cy, g.rx, g.ry, g.angleRad, xTx, resolvedYTx)
+          : sampleEllipseDisplayPoints(g.cx, g.cy, g.rx, g.ry, g.angleRad);
+        if (pts.some(([dx, dy]) => !allFinite(dx, dy))) continue;
+        const pdfPts = pts.map(([dx, dy]) => [pxRaw(dx), pyRaw(dy)] as const);
+        if (pdfPts.some(([x, y]) => !allFinite(x, y))) continue;
+        cmds.push(`${gateRgb} RG`);
+        cmds.push(`${pdfPts[0][0].toFixed(2)} ${pdfPts[0][1].toFixed(2)} m`);
+        for (let i = 1; i < pdfPts.length; i++) {
+          cmds.push(`${pdfPts[i][0].toFixed(2)} ${pdfPts[i][1].toFixed(2)} l`);
         }
         cmds.push('s');
       } else if (g.type === 'quadrant' && matchesX(g.xChannel) && matchesY(g.yChannel)) {
-        const cx = px(toDisplayCoord(g.cx, gxTx, isRaw));
-        const cy = py(toDisplayCoord(g.cy, gyTx, isRaw));
+        const dcx = toDisplayCoord(g.cx, xTx, isRaw);
+        const dcy = toDisplayCoord(g.cy, resolvedYTx, isRaw);
+        if (!allFinite(dcx, dcy)) continue;
+        const cx = px(dcx);
+        const cy = py(dcy);
+        if (!allFinite(cx, cy)) continue;
+        cmds.push(`${gateRgb} RG`);
         cmds.push(`${px(0).toFixed(2)} ${cy.toFixed(2)} m ${px(1).toFixed(2)} ${cy.toFixed(2)} l S`);
         cmds.push(`${cx.toFixed(2)} ${py(0).toFixed(2)} m ${cx.toFixed(2)} ${py(1).toFixed(2)} l S`);
       } else if (g.type === 'range' && matchesX(g.xChannel)) {
-        const x1 = px(toDisplayCoord(g.min, gxTx, isRaw));
-        const x2 = px(toDisplayCoord(g.max, gxTx, isRaw));
+        const d1 = boundToDisplayCoord(g.min, xTx, isRaw);
+        const d2 = boundToDisplayCoord(g.max, xTx, isRaw);
+        if (!allFinite(d1, d2)) continue;
+        const x1 = px(d1);
+        const x2 = px(d2);
         const midY = (py(0) + py(1)) / 2;
+        if (!allFinite(x1, x2, midY)) continue;
+        cmds.push(`${gateRgb} RG`);
         cmds.push(`${x1.toFixed(2)} ${midY.toFixed(2)} m ${x2.toFixed(2)} ${midY.toFixed(2)} l S`);
       }
     }
+    cmds.push('Q');
   }
 
   // Plot frame + X ticks + labels
@@ -1030,12 +1086,12 @@ export function renderAsciiPlot(
   const logMax = Math.log1p(Math.max(1, binned.maxCount));
   const lines: string[] = [
     `${dataset.sampleName} | ${xCh.label} (x) vs ${yCh.label} (y) [n=${binned.totalPlotted}]`,
-    '┌' + '─'.repeat(width) + '┐',
+    '┌' + '─'.repeat(binned.width) + '┐',
   ];
-  for (let row = height - 1; row >= 0; row--) {
+  for (let row = binned.height - 1; row >= 0; row--) {
     let line = '│';
-    for (let col = 0; col < width; col++) {
-      const c = binned.counts[row * width + col];
+    for (let col = 0; col < binned.width; col++) {
+      const c = binned.counts[row * binned.width + col];
       if (c === 0) {
         line += ' ';
       } else {
@@ -1046,6 +1102,6 @@ export function renderAsciiPlot(
     line += '│';
     lines.push(line);
   }
-  lines.push('└' + '─'.repeat(width) + '┘');
+  lines.push('└' + '─'.repeat(binned.width) + '┘');
   return lines.join('\n');
 }

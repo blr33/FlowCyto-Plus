@@ -1,4 +1,9 @@
-import { generatePbmcStarterBundle, generateSpectralAuroraBundle, SeededRng } from '@flowcyto/cyto-data';
+import {
+  generatePbmcStarterBundle,
+  generateSpectralAuroraBundle,
+  SeededRng,
+  type GatingTemplatePack,
+} from '@flowcyto/cyto-data';
 import { describe, expect, it } from 'vitest';
 import {
   analyzeCellCycle,
@@ -8,6 +13,7 @@ import {
   applyGateTemplate,
   bin1D,
   bin2D,
+  checkFmoBoundary,
   computeChannelStats,
   computeSpilloverFromControls,
   computeSpilloverSpreadingMatrix,
@@ -20,6 +26,8 @@ import {
   forwardTransformValue,
   generateAxisTicks,
   interpolate4PL,
+  inverseTransformColumn,
+  inverseTransformValue,
   invertMatrix,
   LogicleScale,
   parseFcs,
@@ -32,6 +40,7 @@ import {
   sampleColormap,
   smoothGrid2D,
   solveNnlsFromGram,
+  subsampleIndices,
   symmetricEigenvalues,
   transformColumn,
   unmixSpectral,
@@ -148,6 +157,76 @@ describe('Math & Scientific Engine Adversarial Regressions', () => {
         expect(Number.isFinite(col[0])).toBe(true);
         expect(Number.isFinite(col[1])).toBe(true);
       }
+    });
+
+    it('post-fix: guards log10 floor <= 0/non-finite and degenerate log10/linear spans without Infinity*0 NaNs', () => {
+      // Non-positive or non-finite log10 floor falls back cleanly to 10**minDecade (or 1e-12)
+      for (const badFloor of [0, -10, Number.NaN, Number.POSITIVE_INFINITY]) {
+        const spec = { type: 'log10' as const, minDecade: 1, maxDecade: 5, floor: badFloor };
+        expect(forwardTransformValue(-50, spec)).toBeCloseTo(0, 6);
+        const col = transformColumn(new Float32Array([-50, 1000, Number.NaN]), spec);
+        expect(col[0]).toBeCloseTo(0, 5);
+        expect(col[1]).toBeCloseTo(0.5, 5);
+        expect(Number.isNaN(col[2])).toBe(true);
+      }
+
+      // Underflowing 10**minDecade falls back to 1e-12 cleanly
+      const deepSpec = { type: 'log10' as const, minDecade: -400, maxDecade: 5, floor: 0 };
+      const deepVal = forwardTransformValue(-1, deepSpec);
+      expect(Number.isFinite(deepVal)).toBe(true);
+      expect(deepVal).toBeCloseTo((-12 - -400) / 405, 8);
+
+      // Degenerate log10 spans (span <= 0 or non-finite) match NaN->NaN, finite/Infinity->0
+      for (const degLogSpec of [
+        { type: 'log10' as const, minDecade: 3, maxDecade: 3 },
+        { type: 'log10' as const, minDecade: 5, maxDecade: 2 },
+        { type: 'log10' as const, minDecade: Number.NaN, maxDecade: 5 },
+        { type: 'log10' as const, minDecade: Number.NEGATIVE_INFINITY, maxDecade: 5 },
+      ]) {
+        expect(forwardTransformValue(100, degLogSpec)).toBe(0);
+        expect(Number.isNaN(forwardTransformValue(Number.NaN, degLogSpec))).toBe(true);
+        const colOut = transformColumn(
+          new Float32Array([Number.NaN, 100, Number.POSITIVE_INFINITY]),
+          degLogSpec,
+        );
+        expect(Number.isNaN(colOut[0])).toBe(true);
+        expect(colOut[1]).toBe(0);
+        expect(colOut[2]).toBe(0);
+      }
+
+      // Degenerate log10 inverse returns 10**minDecade cleanly even for y = Infinity
+      const degInvLog = { type: 'log10' as const, minDecade: 2, maxDecade: 2 };
+      expect(inverseTransformValue(Number.POSITIVE_INFINITY, degInvLog)).toBe(100);
+      expect(Number.isNaN(inverseTransformValue(Number.NaN, degInvLog))).toBe(true);
+      const invLogCol = inverseTransformColumn(
+        new Float32Array([Number.NaN, 0.5, Number.POSITIVE_INFINITY]),
+        degInvLog,
+      );
+      expect(Number.isNaN(invLogCol[0])).toBe(true);
+      expect(invLogCol[1]).toBe(100);
+      expect(invLogCol[2]).toBe(100);
+
+      // Degenerate linear (max === min) must not produce Infinity*0=NaN in transformColumn or inverse
+      const degLin = { type: 'linear' as const, min: 5000, max: 5000 };
+      expect(forwardTransformValue(Number.POSITIVE_INFINITY, degLin)).toBe(0);
+      expect(Number.isNaN(forwardTransformValue(Number.NaN, degLin))).toBe(true);
+      const linCol = transformColumn(
+        new Float32Array([Number.NaN, 5000, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]),
+        degLin,
+      );
+      expect(Number.isNaN(linCol[0])).toBe(true);
+      expect(linCol[1]).toBe(0);
+      expect(linCol[2]).toBe(0);
+      expect(linCol[3]).toBe(0);
+
+      expect(inverseTransformValue(Number.POSITIVE_INFINITY, degLin)).toBe(5000);
+      const invLinCol = inverseTransformColumn(
+        new Float32Array([Number.NaN, 0.5, Number.POSITIVE_INFINITY]),
+        degLin,
+      );
+      expect(Number.isNaN(invLinCol[0])).toBe(true);
+      expect(invLinCol[1]).toBe(5000);
+      expect(invLinCol[2]).toBe(5000);
     });
   });
 
@@ -408,6 +487,53 @@ describe('Math & Scientific Engine Adversarial Regressions', () => {
       expect(xNan[0]).toBe(0);
       expect(xNan[1]).toBe(0);
     });
+
+    it('post-fix: filters non-finite events in compensation controls, quantiles, and SSM', () => {
+      const n = 220;
+      const rng = new SeededRng(909);
+      const makeCtrl = (primaryIdx: 0 | 1) => {
+        const c0 = new Float32Array(n);
+        const c1 = new Float32Array(n);
+        for (let i = 0; i < n; i++) {
+          if (i % 25 === 0) {
+            // Scattered NaN and Infinity must not poison negIndices, medianOf, or quantileOf
+            c0[i] = i % 50 === 0 ? Number.NaN : Number.POSITIVE_INFINITY;
+            c1[i] = i % 50 === 0 ? Number.POSITIVE_INFINITY : Number.NaN;
+            continue;
+          }
+          const isPos = i >= n / 2;
+          const main = isPos ? rng.normal(50000, 1000) : rng.normal(200, 30);
+          const spill = isPos ? 200 + 0.2 * (main - 200) : rng.normal(200, 30);
+          if (primaryIdx === 0) {
+            c0[i] = main;
+            c1[i] = spill;
+          } else {
+            c1[i] = main;
+            c0[i] = spill;
+          }
+        }
+        return makeDataset([{ name: 'FITC-A' }, { name: 'PE-A' }], [c0, c1]);
+      };
+
+      const comp = computeSpilloverFromControls({
+        singleStains: { 'FITC-A': makeCtrl(0), 'PE-A': makeCtrl(1) },
+        channels: ['FITC-A', 'PE-A'],
+      });
+      expect(comp.spillover[0][1]).toBeGreaterThan(0.15);
+      expect(comp.spillover[0][1]).toBeLessThan(0.25);
+      expect(comp.spillover[1][0]).toBeGreaterThan(0.15);
+      expect(comp.spillover[1][0]).toBeLessThan(0.25);
+
+      // SSM with NaN/Infinity events in primary and secondary channels produces finite entries
+      const ssmCtrl = makeCtrl(0);
+      const ssm = computeSpilloverSpreadingMatrix(
+        { 'FITC-A': ssmCtrl, 'PE-A': makeCtrl(1) },
+        comp,
+      );
+      for (const row of ssm) {
+        for (const v of row) expect(Number.isFinite(v)).toBe(true);
+      }
+    });
   });
 
   describe('dimred.ts (H-10, H-16, M-19)', () => {
@@ -542,6 +668,51 @@ describe('Math & Scientific Engine Adversarial Regressions', () => {
         }
         expect(Math.abs(activeZSum)).toBeLessThan(1e-9);
       }
+    });
+
+    it('post-fix: clamps maxEvents <= 0 / fractional / NaN in subsampleIndices and nNeighbors in UMAP/Leiden', () => {
+      // subsampleIndices edge cases
+      expect(subsampleIndices(50, 0).length).toBe(0);
+      expect(subsampleIndices(50, -5).length).toBe(0);
+      expect(subsampleIndices(50, 0.5).length).toBe(0);
+      expect(subsampleIndices(50, Number.NaN).length).toBe(0);
+      expect(subsampleIndices(50, 3.8).length).toBe(3);
+
+      const strata = new Int32Array(20).map((_, i) => i % 2);
+      expect(subsampleIndices(20, 0, { strata }).length).toBe(0);
+      expect(subsampleIndices(20, -4, { strata }).length).toBe(0);
+      expect(subsampleIndices(20, 4.9, { strata }).length).toBe(4);
+
+      const rng = new SeededRng(555);
+      const n = 25;
+      const ds = makeDataset(
+        [
+          { name: 'M1', isScatterOrTime: false },
+          { name: 'M2', isScatterOrTime: false },
+        ],
+        [
+          Float32Array.from({ length: n }, () => rng.normal(5000, 1000)),
+          Float32Array.from({ length: n }, () => rng.normal(8000, 1500)),
+        ],
+      );
+
+      for (const badK of [0, -5, 2.7, Number.NaN]) {
+        const umap = runUmap(ds, { channels: ['M1', 'M2'], nNeighbors: badK, nEpochs: 5 });
+        expect(umap.embedding[0].length).toBe(n);
+        expect(Array.from(umap.embedding[0]).every(Number.isFinite)).toBe(true);
+
+        const leiden = runLeidenClustering(ds, { channels: ['M1', 'M2'], nNeighbors: badK });
+        expect(leiden.clusterIds.length).toBe(n);
+        expect(leiden.clusterCount).toBeGreaterThanOrEqual(1);
+      }
+
+      // Single-event Leiden clustering returns 1 cluster cleanly without Infinity kNN distances
+      const oneMask = new Uint8Array(n);
+      oneMask[0] = 1;
+      const singleLeiden = runLeidenClustering(ds, { channels: ['M1', 'M2'], mask: oneMask });
+      expect(singleLeiden.clusterCount).toBe(1);
+      expect(singleLeiden.clusterSizes).toEqual([1]);
+      expect(Array.from(singleLeiden.clusterIds)).toEqual([0]);
     });
   });
 
@@ -686,6 +857,145 @@ describe('Math & Scientific Engine Adversarial Regressions', () => {
         [new Float32Array(0), new Float32Array(0), new Float32Array(0)],
       );
       expect(proposeGatingStrategy(emptyDs)).toEqual([]);
+    });
+
+    it('post-fix: ignores NaN/Infinity in scatter/lymph polygons, FMO check, and quadrant template parentIds', () => {
+      const rng = new SeededRng(4242);
+      const n = 300;
+      const fsc = new Float32Array(n);
+      const ssc = new Float32Array(n);
+      const cd3 = new Float32Array(n);
+      const cd4 = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        if (i < 15) {
+          fsc[i] = i % 2 === 0 ? Number.NaN : Number.POSITIVE_INFINITY;
+          ssc[i] = i % 3 === 0 ? Number.NaN : 60000;
+          cd3[i] = i % 2 === 0 ? Number.NaN : 500;
+          cd4[i] = 1000;
+        } else {
+          const isLymph = i < 180;
+          fsc[i] = isLymph ? rng.normal(90000, 8000) : rng.normal(140000, 12000);
+          ssc[i] = isLymph ? rng.normal(35000, 5000) : rng.normal(150000, 15000);
+          cd3[i] = isLymph ? rng.normal(25000, 3000) : rng.normal(200, 40);
+          cd4[i] = isLymph && i % 2 === 0 ? rng.normal(20000, 2000) : rng.normal(150, 30);
+        }
+      }
+      const scatterDs = makeDataset(
+        [
+          { name: 'FSC-A', isScatterOrTime: true },
+          { name: 'SSC-A', isScatterOrTime: true },
+          { name: 'FITC-A', stain: 'CD3', isScatterOrTime: false },
+          { name: 'PE-A', stain: 'CD4', isScatterOrTime: false },
+        ],
+        [fsc, ssc, cd3, cd4],
+      );
+
+      // fitScatterCellsPolygon & fitLymphocyteScatterPolygon must never emit NaN polygon vertices
+      const proposed = proposeGatingStrategy(scatterDs);
+      expect(proposed.length).toBeGreaterThan(0);
+      for (const p of proposed) {
+        if (p.gate.type === 'polygon') {
+          for (const [vx, vy] of p.gate.vertices) {
+            expect(Number.isFinite(vx)).toBe(true);
+            expect(Number.isFinite(vy)).toBe(true);
+          }
+        }
+      }
+      const evProp = evaluateGateDag(
+        scatterDs,
+        proposed.map((p) => p.gate),
+      );
+      expect(evProp.counts.get(proposed[0].gate.id)).toBeGreaterThan(200);
+
+      // checkFmoBoundary filters non-finite raw values before sorting (no comparator NaN poisoning)
+      const fmoCol = Float32Array.from({ length: 120 }, (_, i) =>
+        i < 20 ? (i % 2 === 0 ? Number.NaN : Number.POSITIVE_INFINITY) : 100 + (i - 20) * 10,
+      );
+      const fmoDs = makeDataset(
+        [{ name: 'PE-A', stain: 'CCR7', range: 2000, isScatterOrTime: false }],
+        [fmoCol],
+      );
+      const fmoRes = checkFmoBoundary({
+        fmoDataset: fmoDs,
+        gate: {
+          id: 'ccr7_pos',
+          name: 'CCR7+',
+          parentId: null,
+          type: 'range',
+          xChannel: 'PE-A',
+          min: 1050,
+          max: 2000,
+          coordinateSpace: 'raw',
+        },
+        maxAllowedPct: 5,
+      });
+      expect(Number.isFinite(fmoRes.suggestedThresholdRaw)).toBe(true);
+      expect(Number.isFinite(fmoRes.suggestedThresholdDisplay)).toBe(true);
+      expect(fmoRes.suggestedThresholdRaw).toBeGreaterThanOrEqual(1000);
+      expect(fmoRes.suggestedThresholdRaw).toBeLessThanOrEqual(1090);
+
+      // Quadrant template step only creates `${step.id}_q1..q4`, never registers `step.id` in validIds
+      const packWithBadAndGoodQuadChildren: GatingTemplatePack = {
+        id: 'quad-ref-check',
+        name: 'Quad Ref Check',
+        version: '1.0.0',
+        modality: 'conventional',
+        description: 'Verify quadrant step IDs cannot be referenced directly as parentId',
+        recommendedTransform: 'logicle',
+        steps: [
+          {
+            id: 'valid_q2_child',
+            name: 'Valid Q2 Child',
+            parentId: 'mem_quad_q2',
+            xMarker: 'FSC-A',
+            gateType: 'range',
+            description: 'Valid child of Q2 listed out of order',
+            defaultBounds: { xMin: 0.1, xMax: 0.9 },
+          },
+          {
+            id: 'invalid_unexpanded_child',
+            name: 'Invalid Unexpanded Child',
+            parentId: 'mem_quad',
+            xMarker: 'FSC-A',
+            gateType: 'range',
+            description: 'Mistakenly references unexpanded quadrant step ID',
+            defaultBounds: { xMin: 0.1, xMax: 0.9 },
+          },
+          {
+            id: 'invalid_unexpanded_bool',
+            name: 'Invalid Unexpanded Bool',
+            parentId: null,
+            xMarker: 'FSC-A',
+            gateType: 'boolean',
+            booleanOp: 'AND',
+            booleanRefs: ['mem_quad'],
+            description: 'Mistakenly references unexpanded quadrant step ID in booleanRefs',
+          },
+          {
+            id: 'mem_quad',
+            name: 'CD3/CD4 Quadrant',
+            parentId: null,
+            xMarker: 'CD3',
+            yMarker: 'CD4',
+            gateType: 'quadrant',
+            description: 'Quadrant split',
+          },
+        ],
+      };
+
+      const appliedPack = applyGateTemplate(scatterDs, packWithBadAndGoodQuadChildren);
+      expect(appliedPack.skippedSteps).toEqual([
+        'invalid_unexpanded_child',
+        'invalid_unexpanded_bool',
+      ]);
+      const emittedIds = appliedPack.gates.map((g) => g.id);
+      expect(emittedIds).toContain('mem_quad_q1');
+      expect(emittedIds).toContain('mem_quad_q2');
+      expect(emittedIds).toContain('mem_quad_q3');
+      expect(emittedIds).toContain('mem_quad_q4');
+      expect(emittedIds).toContain('valid_q2_child');
+      expect(emittedIds).not.toContain('mem_quad');
+      expect(() => evaluateGateDag(scatterDs, appliedPack.gates)).not.toThrow();
     });
   });
 
@@ -857,6 +1167,59 @@ describe('Math & Scientific Engine Adversarial Regressions', () => {
       expect(Number.isNaN(evaluate4PL(10, { a: 100, b: 2, c: -50, d: 50000 }))).toBe(true);
       expect(Number.isNaN(evaluate4PL(10, { a: 100, b: 1.2, c: 0, d: 50000 }))).toBe(true);
       expect(interpolate4PL(Number.NaN, { a: 100, b: 1.2, c: 50, d: 50000 })).toBeUndefined();
+    });
+
+    it('post-fix: handles x <= 0 in evaluate4PL for b < 0 / b = 0 and filters NaN/Infinity in multiplex beads', () => {
+      // b > 0: x->0+ gives a, x->+Inf gives d
+      expect(evaluate4PL(0, { a: 10, b: 1.5, c: 100, d: 5000 })).toBe(10);
+      expect(evaluate4PL(-5, { a: 10, b: 1.5, c: 100, d: 5000 })).toBe(10);
+      // b < 0: x->0+ gives d, matching limit of d + (a - d)/(1 + (x/c)^b) as x->0+
+      expect(evaluate4PL(0, { a: 10, b: -1.5, c: 100, d: 5000 })).toBe(5000);
+      expect(evaluate4PL(-5, { a: 10, b: -1.5, c: 100, d: 5000 })).toBe(5000);
+      expect(evaluate4PL(Number.POSITIVE_INFINITY, { a: 10, b: -1.5, c: 100, d: 5000 })).toBe(10);
+      // b === 0: constant midpoint 0.5 * (a + d)
+      expect(evaluate4PL(0, { a: 10, b: 0, c: 100, d: 5000 })).toBe(2505);
+      expect(evaluate4PL(Number.POSITIVE_INFINITY, { a: 10, b: 0, c: 100, d: 5000 })).toBe(2505);
+
+      // Multiplex beads with Infinity/NaN in APC, PE, and FSC
+      const n = 90;
+      const apc = new Float32Array(n);
+      const pe = new Float32Array(n);
+      const fsc = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        if (i < 10) {
+          apc[i] = i % 2 === 0 ? Number.POSITIVE_INFINITY : Number.NaN;
+          pe[i] = 500;
+          fsc[i] = 100000;
+        } else if (i < 50) {
+          apc[i] = 1000;
+          pe[i] = 200;
+          fsc[i] = i < 15 ? Number.NaN : 80000;
+        } else {
+          apc[i] = 50000;
+          pe[i] = i === 50 ? Number.POSITIVE_INFINITY : 4000;
+          fsc[i] = i === 51 ? Number.POSITIVE_INFINITY : 160000;
+        }
+      }
+      const beadDs = makeDataset(
+        [
+          { name: 'FSC-A', isScatterOrTime: true },
+          { name: 'APC-A', isScatterOrTime: false },
+          { name: 'PE-A', isScatterOrTime: false },
+        ],
+        [fsc, apc, pe],
+      );
+      const beads = analyzeMultiplexBeads(beadDs, { analyteCount: 2 });
+      expect(beads.analytes).toHaveLength(2);
+      expect(beads.totalEvents).toBe(79); // 80 finite APC/PE events minus PE=Infinity at i=50
+      expect(beads.analytes[0].sizeClass).toBe('A');
+      expect(beads.analytes[1].sizeClass).toBe('B');
+      for (const a of beads.analytes) {
+        expect(Number.isFinite(a.apcMedian)).toBe(true);
+        expect(Number.isFinite(a.peMedian)).toBe(true);
+        expect(Number.isFinite(a.peGMFI)).toBe(true);
+        expect(Number.isFinite(a.peRCV)).toBe(true);
+      }
     });
   });
 

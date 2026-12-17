@@ -9,11 +9,15 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   CanvasWsBridge,
   FlowCytoMcpEngine,
+  isAllowedHost,
   isAllowedOrigin,
+  pushWsBridgeEvent,
   resolveSafeWorkspacePath,
   resolveWsBridgeEndpoint,
+  runMcpCli,
   startHttpMcpServer,
   verifyBearerToken,
+  WsBridgeClientRelay,
 } from '../src/index.js';
 
 function makeTempDir(prefix: string): string {
@@ -301,12 +305,541 @@ describe('@flowcyto/mcp-server adversarial hardening', () => {
           sock.write(Buffer.from([0x81, 0x02, 0x7b, 0x7d]));
           return;
         }
-        if (buf.length >= 4 && (buf[0] & 0x0f) === 0x8) {
+    if (buf.length >= 4 && (buf[0] & 0x0f) === 0x8) {
           const code = buf.readUInt16BE(2);
           expect(code).toBe(1002);
           resolve();
         }
       });
     });
+  });
+
+  it('validates CLI args (--flag=val, empty/missing --token, ports), non-existent symlinked roots, and strict Host header', async () => {
+    await expect(runMcpCli(['--no-ws', '--token'])).rejects.toThrow(/Missing value for --token/i);
+    await expect(runMcpCli(['--no-ws', '--token', '--http'])).rejects.toThrow(/Missing value for --token/i);
+    await expect(runMcpCli(['--no-ws', '--token='])).rejects.toThrow(/--token must not be empty/i);
+    await expect(runMcpCli(['--no-ws', '--token=   '])).rejects.toThrow(/--token must not be empty/i);
+    await expect(runMcpCli(['--no-ws', '--port=0'])).rejects.toThrow(/between 1 and 65535/i);
+    await expect(runMcpCli(['--no-ws', '--port', '65536'])).rejects.toThrow(/between 1 and 65535/i);
+    await expect(runMcpCli(['--no-ws', '--ws-port=abc'])).rejects.toThrow(/Invalid port/i);
+
+    // isAllowedHost rejects missing/empty/invalid port and normalizes IPv6 [::1]
+    expect(isAllowedHost(undefined)).toBe(false);
+    expect(isAllowedHost('')).toBe(false);
+    expect(isAllowedHost('   ')).toBe(false);
+    expect(isAllowedHost([])).toBe(false);
+    expect(isAllowedHost('localhost:0')).toBe(false);
+    expect(isAllowedHost('127.0.0.1:65536')).toBe(false);
+    expect(isAllowedHost('127.0.0.1:080')).toBe(false);
+    expect(isAllowedHost('[::1]:0')).toBe(false);
+    expect(isAllowedHost('::1')).toBe(false);
+    expect(isAllowedHost('[::1]')).toBe(true);
+    expect(isAllowedHost('[::1]:47831')).toBe(true);
+    expect(isAllowedHost('[0:0:0:0:0:0:0:1]:47831')).toBe(true);
+    expect(isAllowedHost('localhost:47832')).toBe(true);
+
+    // Non-existent workspaceRoot under symlinked parent resolves cleanly instead of false 403
+    const realTmp = makeTempDir('flowcyto-mcp-nonexist-');
+    const symParent = `${realTmp}-sym`;
+    fs.symlinkSync(realTmp, symParent);
+    cleanups.push(() => {
+      fs.rmSync(symParent, { force: true });
+      fs.rmSync(realTmp, { recursive: true, force: true });
+    });
+    const nonExistentRoot = path.join(symParent, 'does', 'not', 'exist');
+    const resolvedOut = resolveSafeWorkspacePath(nonExistentRoot, 'sub/report.csv');
+    expect(resolvedOut).toBe(path.join(fs.realpathSync(realTmp), 'does', 'not', 'exist', 'sub', 'report.csv'));
+  });
+
+  it('handles pipelined WS frames, pushWsBridgeEvent Ping/broadcast filtering, relay ordering, and IPv6 ::1 endpoints', async () => {
+    expect(resolveWsBridgeEndpoint({ wsUrl: 'ws://[::1]:48123' })).toEqual({
+      host: '::1',
+      port: 48123,
+      url: 'ws://[::1]:48123',
+    });
+    expect(resolveWsBridgeEndpoint({ host: '[::1]', port: 48124 })).toEqual({
+      host: '::1',
+      port: 48124,
+      url: 'ws://[::1]:48124',
+    });
+
+    const received: string[] = [];
+    const bridge = new CanvasWsBridge({
+      port: 0,
+      maxPayloadBytes: 200,
+      onMessage: (m) => received.push(m.type),
+    });
+    const port = await bridge.start();
+    cleanups.push(() => bridge.stop());
+
+    // Pipelined legal frames whose combined size exceeds maxPayloadBytes + 64 must not trigger 1009
+    const makeMaskedText = (txt: string): Buffer => {
+      const payload = Buffer.from(txt, 'utf8');
+      const mask = crypto.randomBytes(4);
+      const header = Buffer.from([0x81, 0x80 | payload.length]);
+      const masked = Buffer.alloc(payload.length);
+      for (let i = 0; i < payload.length; i++) masked[i] = payload[i] ^ mask[i & 3];
+      return Buffer.concat([header, mask, masked]);
+    };
+
+    const f1 = makeMaskedText(JSON.stringify({ type: 'plot:focus', payload: { p: 'a'.repeat(55) } }));
+    const f2 = makeMaskedText(JSON.stringify({ type: 'qc:highlight', payload: { p: 'b'.repeat(55) } }));
+    const f3 = makeMaskedText(JSON.stringify({ type: 'workspace:update', payload: { p: 'c'.repeat(55) } }));
+    const combined = Buffer.concat([f1, f2, f3]);
+    expect(combined.length).toBeGreaterThan(264);
+
+    await new Promise<void>((resolve, reject) => {
+      const sock = net.createConnection({ host: '127.0.0.1', port });
+      cleanups.push(() => sock.destroy());
+      let upgraded = false;
+      let rx = Buffer.alloc(0);
+      let acks = 0;
+      sock.on('error', reject);
+      sock.on('connect', () => {
+        sock.write(
+          [
+            'GET / HTTP/1.1',
+            `Host: 127.0.0.1:${port}`,
+            'Upgrade: websocket',
+            'Connection: Upgrade',
+            `Sec-WebSocket-Key: ${crypto.randomBytes(16).toString('base64')}`,
+            'Sec-WebSocket-Version: 13',
+            '\r\n',
+          ].join('\r\n'),
+        );
+      });
+      sock.on('data', (chunk) => {
+        rx = Buffer.concat([rx, chunk]);
+        if (!upgraded) {
+          const end = rx.indexOf('\r\n\r\n');
+          if (end < 0) return;
+          upgraded = true;
+          rx = rx.subarray(end + 4);
+          sock.write(combined);
+          return;
+        }
+        while (rx.length >= 2) {
+          const opcode = rx[0] & 0x0f;
+          let len = rx[1] & 0x7f;
+          let off = 2;
+          if (len === 126) {
+            if (rx.length < 4) break;
+            len = rx.readUInt16BE(2);
+            off = 4;
+          } else if (len === 127) {
+            if (rx.length < 10) break;
+            len = Number(rx.readBigUInt64BE(2));
+            off = 10;
+          }
+          if (rx.length < off + len) break;
+          rx = rx.subarray(off + len);
+          if (opcode === 0x8) reject(new Error('Unexpected close frame on pipelined legal frames'));
+          if (opcode === 0x1) {
+            acks++;
+            if (acks === 3) resolve();
+          }
+        }
+      });
+    });
+    expect(received).toEqual(['plot:focus', 'qc:highlight', 'workspace:update']);
+
+    // WsBridgeClientRelay serializes sample:load before gate:propose
+    received.length = 0;
+    const relay = new WsBridgeClientRelay({ host: '127.0.0.1', port });
+    relay.broadcast({ type: 'sample:load', payload: { seq: 1 } });
+    relay.broadcast({ type: 'gate:propose', payload: { seq: 2 } });
+    relay.broadcast({ type: 'workspace:update', payload: { seq: 3 } });
+    await relay.flush();
+    expect(received).toEqual(['sample:load', 'gate:propose', 'workspace:update']);
+
+    // pushWsBridgeEvent handles server Ping (0x9 -> Pong 0xA), ignores broadcasts, and resolves on ack
+    const mockSocks = new Set<net.Socket>();
+    const mockSrv = net.createServer((sock) => {
+      mockSocks.add(sock);
+      sock.on('close', () => mockSocks.delete(sock));
+      let buf = Buffer.alloc(0);
+      let upgraded = false;
+      let sawPong = false;
+      sock.on('data', (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        if (!upgraded) {
+          const end = buf.indexOf('\r\n\r\n');
+          if (end < 0) return;
+          const head = buf.subarray(0, end).toString('utf8');
+          const keyMatch = /Sec-WebSocket-Key:\s*(.+)/i.exec(head);
+          const accept = crypto
+            .createHash('sha1')
+            .update((keyMatch?.[1] ?? '').trim() + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11')
+            .digest('base64');
+          upgraded = true;
+          buf = buf.subarray(end + 4);
+          sock.write(
+            `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+          );
+          return;
+        }
+        while (buf.length >= 2) {
+          const opcode = buf[0] & 0x0f;
+          const len = buf[1] & 0x7f;
+          if (buf.length < 6 + len) break;
+          buf = buf.subarray(6 + len);
+          if (opcode === 0x1) {
+            // Send Ping (0x9), then a non-ack broadcast, then wait for Pong before sending ack
+            const pingPayload = Buffer.from('hb');
+            sock.write(Buffer.concat([Buffer.from([0x89, pingPayload.length]), pingPayload]));
+            const broadcast = Buffer.from(JSON.stringify({ type: 'plot:focus', payload: {} }));
+            sock.write(Buffer.concat([Buffer.from([0x81, broadcast.length]), broadcast]));
+          } else if (opcode === 0xA && !sawPong) {
+            sawPong = true;
+            const ack = Buffer.from(JSON.stringify({ type: 'ack', event: 'ping', status: 'ok' }));
+            sock.write(Buffer.concat([Buffer.from([0x81, ack.length]), ack]));
+          }
+        }
+      });
+    });
+    await new Promise<void>((r) => mockSrv.listen(0, '127.0.0.1', r));
+    cleanups.push(() => {
+      for (const s of mockSocks) s.destroy();
+      return new Promise<void>((r) => mockSrv.close(() => r()));
+    });
+    const mockPort = (mockSrv.address() as net.AddressInfo).port;
+    const pingRes = await pushWsBridgeEvent({ type: 'ping' }, { host: '127.0.0.1', port: mockPort });
+    expect(pingRes.ok).toBe(true);
+    expect(pingRes.ack?.type).toBe('ack');
+
+    // Live IPv6 ::1 bridge + pushWsBridgeEvent roundtrip (when host supports IPv6 loopback)
+    const v6Bridge = new CanvasWsBridge({ host: '[::1]', port: 0 });
+    try {
+      const v6Port = await v6Bridge.start();
+      cleanups.push(() => v6Bridge.stop());
+      const v6Res = await pushWsBridgeEvent(
+        { type: 'ping' },
+        { wsUrl: `ws://[::1]:${v6Port}` },
+      );
+      expect(v6Res.ok).toBe(true);
+      expect(v6Res.statusCode).toBe(101);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'EADDRNOTAVAIL' && code !== 'EAFNOSUPPORT') throw err;
+    }
+  });
+
+  it('enforces save_workspace/convert targets, path-collision isolation, load_workspace reset, PNG plot transforms, and WS emit filtering', async () => {
+    const tmp = makeTempDir('flowcyto-mcp-tools-adv-');
+    cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+    const pbmc = generatePbmcStarterBundle(200);
+    fs.mkdirSync(path.join(tmp, 'run1'), { recursive: true });
+    fs.mkdirSync(path.join(tmp, 'run2'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'run1', 'donor1.fcs'), pbmc.files['PBMC_Healthy_Donor1.fcs']);
+    fs.writeFileSync(path.join(tmp, 'run2', 'donor1.fcs'), pbmc.files['PBMC_Stimulated_Donor1.fcs']);
+    fs.writeFileSync(path.join(tmp, 'secret.txt'), 'TOP_SECRET');
+    fs.writeFileSync(path.join(tmp, 'existing_file'), 'not-a-dir');
+
+    const emitted: Array<{ type: string; payload: any }> = [];
+    const mockBridge = {
+      broadcast(msg: any) {
+        emitted.push(msg);
+        return 1;
+      },
+    };
+    const engine = new FlowCytoMcpEngine({
+      workspaceRoot: tmp,
+      wsBridge: mockBridge,
+      preloadStarterFixture: false,
+    });
+
+    // Collision-safe sampleIds for run1/donor1.fcs vs run2/donor1.fcs
+    const folderRes: any = engine.handleRequest({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'load_folder', arguments: { dir: '.', recursive: true } },
+    });
+    expect(folderRes.result.structuredContent.loadedCount).toBe(2);
+    expect(engine.context.datasets.has('donor1.fcs')).toBe(true);
+    expect(engine.context.datasets.has('run2/donor1.fcs')).toBe(true);
+
+    // Diff between identical-basename files compares distinct datasets cleanly
+    const diffRes: any = engine.handleRequest({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: {
+        name: 'diff',
+        arguments: { kind: 'fcs', leftId: 'run1/donor1.fcs', rightId: 'run2/donor1.fcs' },
+      },
+    });
+    expect(diffRes.error).toBeUndefined();
+    expect(diffRes.result.structuredContent.equal).toBe(false);
+
+    // save_workspace rejects dot-segments and non-.flowcyto extensions, allows .flowcyto
+    const badSaveDot: any = engine.handleRequest({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'save_workspace', arguments: { filePath: '.hidden/ws.flowcyto.json' } },
+    });
+    expect(badSaveDot.error?.code).toBe(-32003);
+
+    const badSaveJson: any = engine.handleRequest({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: { name: 'save_workspace', arguments: { filePath: 'package.json' } },
+    });
+    expect(badSaveJson.error?.code).toBe(-32003);
+
+    const goodSaveAlt: any = engine.handleRequest({
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'tools/call',
+      params: { name: 'save_workspace', arguments: { filePath: 'study.flowcyto' } },
+    });
+    expect(goodSaveAlt.error).toBeUndefined();
+
+    // Per-target convert outPath rules (validated before execution)
+    const badCsvPy: any = engine.handleRequest({
+      jsonrpc: '2.0',
+      id: 6,
+      method: 'tools/call',
+      params: { name: 'convert', arguments: { sampleId: 'donor1.fcs', to: 'csv', outPath: 'evil.py' } },
+    });
+    expect(badCsvPy.error?.code).toBe(-32003);
+
+    const badAnnDataJson: any = engine.handleRequest({
+      jsonrpc: '2.0',
+      id: 7,
+      method: 'tools/call',
+      params: { name: 'convert', arguments: { sampleId: 'donor1.fcs', to: 'anndata', outPath: 'package.json' } },
+    });
+    expect(badAnnDataJson.error?.code).toBe(-32003);
+
+    const badAnnDataFile: any = engine.handleRequest({
+      jsonrpc: '2.0',
+      id: 8,
+      method: 'tools/call',
+      params: { name: 'convert', arguments: { sampleId: 'donor1.fcs', to: 'anndata', outPath: 'existing_file' } },
+    });
+    expect(badAnnDataFile.error?.code).toBe(-32003);
+
+    const goodGml: any = engine.handleRequest({
+      jsonrpc: '2.0',
+      id: 9,
+      method: 'tools/call',
+      params: { name: 'convert', arguments: { sampleId: 'donor1.fcs', to: 'gatingml', outPath: 'out.gml' } },
+    });
+    expect(goodGml.error).toBeUndefined();
+
+    // PNG plot validates xChannel, supports sampleName fallback, and applies transforms
+    const badPng: any = engine.handleRequest({
+      jsonrpc: '2.0',
+      id: 10,
+      method: 'tools/call',
+      params: { name: 'plot', arguments: { sampleId: 'donor1.fcs', format: 'png' } },
+    });
+    expect(badPng.error).toBeDefined();
+
+    const ds1Name = engine.context.datasets.get('donor1.fcs')!.sampleName;
+    const goodPng: any = engine.handleRequest({
+      jsonrpc: '2.0',
+      id: 11,
+      method: 'tools/call',
+      params: {
+        name: 'plot',
+        arguments: {
+          sampleId: ds1Name,
+          xChannel: 'FSC-A',
+          yChannel: 'SSC-A',
+          format: 'png',
+          xTransform: { type: 'linear', min: 0, max: 262144 },
+        },
+      },
+    });
+    expect(goodPng.error).toBeUndefined();
+    expect(goodPng.result.structuredContent.format).toBe('png');
+
+    // inspect emits absolute samplePath; read-only calls skip workspace:update; compensate includes compensationMatrix
+    emitted.length = 0;
+    engine.handleRequest({
+      jsonrpc: '2.0',
+      id: 12,
+      method: 'tools/call',
+      params: { name: 'inspect', arguments: { sampleId: 'donor1.fcs' } },
+    });
+    const inspectEvt = emitted.find((e) => e.type === 'sample:load');
+    expect(inspectEvt?.payload.samplePath).toBe(fs.realpathSync(path.join(tmp, 'run1', 'donor1.fcs')));
+
+    emitted.length = 0;
+    engine.handleRequest({
+      jsonrpc: '2.0',
+      id: 13,
+      method: 'tools/call',
+      params: { name: 'gate', arguments: { sampleId: 'donor1.fcs', action: 'evaluate' } },
+    });
+    engine.handleRequest({
+      jsonrpc: '2.0',
+      id: 14,
+      method: 'tools/call',
+      params: {
+        name: 'apply_template',
+        arguments: { sampleId: 'donor1.fcs', templateId: 'pbmc-10color-standard', applyToWorkspace: false },
+      },
+    });
+    expect(emitted.some((e) => e.type === 'workspace:update')).toBe(false);
+
+    engine.handleRequest({
+      jsonrpc: '2.0',
+      id: 15,
+      method: 'tools/call',
+      params: { name: 'compensate', arguments: { sampleId: 'donor1.fcs' } },
+    });
+    const compEvt = emitted.find((e) => e.type === 'workspace:update');
+    expect(compEvt?.payload.compensationMatrix).toBeDefined();
+
+    // load_workspace clears stale datasets and skips non-.fcs/.lmd sample files
+    const badWs = createEmptyWorkspace('Clean');
+    badWs.samples.push({
+      id: 'bad_txt',
+      name: 'bad',
+      filePath: 'secret.txt',
+      groupId: 'all',
+      modality: 'conventional',
+      eventCount: 1,
+    });
+    fs.writeFileSync(path.join(tmp, 'clean.flowcyto.json'), serializeWorkspaceJson(badWs));
+    const loadClean: any = engine.handleRequest({
+      jsonrpc: '2.0',
+      id: 16,
+      method: 'tools/call',
+      params: { name: 'load_workspace', arguments: { filePath: 'clean.flowcyto.json' } },
+    });
+    expect(engine.context.datasets.size).toBe(0);
+    expect(engine.context.activeSampleId).toBeUndefined();
+    expect(loadClean.result.structuredContent.warnings.length).toBe(1);
+
+    // prompts/list documents wls alongside ols/nnls
+    const promptsRes: any = engine.handleRequest({ jsonrpc: '2.0', id: 17, method: 'prompts/list' });
+    const unmixPrompt = promptsRes.result.prompts.find((p: any) => p.name === 'spectral-unmixing-workflow');
+    expect(unmixPrompt.description).toMatch(/wls/i);
+  });
+
+  it('supports JSON-RPC 2.0 batches, strict jsonrpc="2.0", CORS headers, DELETE /mcp, 202 empty body, session FIFO cap, and loopback host check', async () => {
+    const tmp = makeTempDir('flowcyto-mcp-http-spec-');
+    cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+    await expect(startHttpMcpServer({ host: '0.0.0.0', port: 0, workspaceRoot: tmp })).rejects.toThrow(
+      /non-loopback/i,
+    );
+
+    const srv = await startHttpMcpServer({
+      port: 0,
+      workspaceRoot: tmp,
+      preloadStarterFixture: false,
+    });
+    cleanups.push(() => srv.close());
+    const base = `http://127.0.0.1:${srv.port}`;
+
+    // CORS headers include Expose-Headers, MCP-Protocol-Version, DELETE
+    const optResp = await fetch(`${base}/mcp`, {
+      method: 'OPTIONS',
+      headers: { Origin: 'http://localhost:5173' },
+    });
+    expect(optResp.status).toBe(204);
+    expect(optResp.headers.get('access-control-expose-headers')).toContain('Mcp-Session-Id');
+    expect(optResp.headers.get('access-control-allow-headers')).toContain('MCP-Protocol-Version');
+    expect(optResp.headers.get('access-control-allow-methods')).toContain('DELETE');
+
+    // Missing jsonrpc: "2.0" returns -32600 and does NOT mint Mcp-Session-Id
+    const badInit = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 1, method: 'initialize', params: {} }),
+    });
+    expect(badInit.status).toBe(200);
+    expect(badInit.headers.get('mcp-session-id')).toBeNull();
+    expect((await badInit.json()).error.code).toBe(-32600);
+
+    // Notification initialize (no id) returns 202 with NO Content-Type and NO Mcp-Session-Id
+    const notifInit = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', method: 'initialize', params: {} }),
+    });
+    expect(notifInit.status).toBe(202);
+    expect(notifInit.headers.get('content-type')).toBeNull();
+    expect(notifInit.headers.get('mcp-session-id')).toBeNull();
+    expect(await notifInit.text()).toBe('');
+
+    // All-notification batch returns 202 with empty body & no Content-Type
+    const batchNotif = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify([
+        { jsonrpc: '2.0', method: 'notifications/initialized' },
+        { jsonrpc: '2.0', method: 'ping' },
+      ]),
+    });
+    expect(batchNotif.status).toBe(202);
+    expect(batchNotif.headers.get('content-type')).toBeNull();
+    expect(await batchNotif.text()).toBe('');
+
+    // Mixed batch returns array of responses (skipping notifications)
+    const mixedBatch = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify([
+        { jsonrpc: '2.0', id: 1, method: 'ping' },
+        { jsonrpc: '2.0', method: 'notifications/initialized' },
+        { jsonrpc: '2.0', id: 2, method: 'tools/list' },
+      ]),
+    });
+    expect(mixedBatch.status).toBe(200);
+    const mixedJson = await mixedBatch.json();
+    expect(Array.isArray(mixedJson)).toBe(true);
+    expect(mixedJson).toHaveLength(2);
+
+    // Session lifecycle + DELETE /mcp
+    const initResp = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'initialize', params: {} }),
+    });
+    const sid = initResp.headers.get('mcp-session-id');
+    expect(sid).toBeTruthy();
+
+    const delResp = await fetch(`${base}/mcp`, {
+      method: 'DELETE',
+      headers: { 'Mcp-Session-Id': sid! },
+    });
+    expect(delResp.status).toBe(204);
+
+    const postAfterDel = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sid! },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'ping' }),
+    });
+    expect(postAfterDel.status).toBe(404);
+
+    // FIFO eviction at 1024 sessions
+    const firstInit = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 20, method: 'initialize', params: {} }),
+    });
+    const firstSid = firstInit.headers.get('mcp-session-id')!;
+    for (let k = 0; k < 1024; k++) {
+      await fetch(`${base}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 100 + k, method: 'initialize', params: {} }),
+      });
+    }
+    const evictedCheck = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': firstSid },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2000, method: 'ping' }),
+    });
+    expect(evictedCheck.status).toBe(404);
   });
 });

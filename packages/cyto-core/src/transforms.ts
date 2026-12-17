@@ -251,6 +251,27 @@ function safeArcsinhCofactor(cofactor: number): number {
   return Number.isFinite(cofactor) && cofactor > 0 ? cofactor : 5;
 }
 
+function resolveLog10Params(spec: Extract<TransformSpec, { type: 'log10' }>): {
+  minD: number;
+  span: number;
+  floor: number;
+  degenerate: boolean;
+} {
+  const minD = spec.minDecade ?? 0;
+  const maxD = spec.maxDecade ?? 5.5;
+  const span = maxD - minD;
+  if (!Number.isFinite(span) || span <= 0) {
+    return { minD, span, floor: 1, degenerate: true };
+  }
+  const powMinD = Math.pow(10, minD);
+  const fallbackFloor = Number.isFinite(powMinD) && powMinD > 0 ? powMinD : 1e-12;
+  const floor =
+    spec.floor !== undefined && Number.isFinite(spec.floor) && spec.floor > 0
+      ? spec.floor
+      : fallbackFloor;
+  return { minD, span, floor, degenerate: false };
+}
+
 /**
  * Scalar forward transform: raw data value -> normalized display coordinate (typically in [0, 1]).
  */
@@ -261,23 +282,22 @@ export function forwardTransformValue(x: number, spec: TransformSpec): number {
       const min = spec.min ?? 0;
       const max = spec.max ?? 262144;
       const span = max - min;
-      return span !== 0 ? (x - min) / span : 0;
+      return Number.isFinite(span) && span !== 0 ? (x - min) / span : 0;
     }
     case 'log10': {
-      const minD = spec.minDecade ?? 0;
-      const maxD = spec.maxDecade ?? 5.5;
-      const floor = spec.floor ?? Math.pow(10, minD);
+      const { minD, span, floor, degenerate } = resolveLog10Params(spec);
+      if (degenerate) return 0;
       const val = Math.max(x, floor);
-      return (Math.log10(val) - minD) / (maxD - minD);
+      return (Math.log10(val) - minD) / span;
     }
     case 'arcsinh': {
       const cf = safeArcsinhCofactor(spec.cofactor);
       const raw = Math.asinh(x / cf);
       if (spec.min !== undefined && spec.max !== undefined) {
-        if (spec.max !== spec.min) {
-          const lo = Math.asinh(spec.min / cf);
-          const hi = Math.asinh(spec.max / cf);
-          return (raw - lo) / (hi - lo);
+        const lo = Math.asinh(spec.min / cf);
+        const span = Math.asinh(spec.max / cf) - lo;
+        if (Number.isFinite(span) && span !== 0) {
+          return (raw - lo) / span;
         }
         return 0;
       }
@@ -298,22 +318,28 @@ export function inverseTransformValue(y: number, spec: TransformSpec): number {
     case 'linear': {
       const min = spec.min ?? 0;
       const max = spec.max ?? 262144;
-      return min + y * (max - min);
+      const span = max - min;
+      if (!Number.isFinite(span) || span === 0) {
+        return Number.isFinite(min) ? min : 0;
+      }
+      return min + y * span;
     }
     case 'log10': {
-      const minD = spec.minDecade ?? 0;
-      const maxD = spec.maxDecade ?? 5.5;
-      return Math.pow(10, minD + y * (maxD - minD));
+      const { minD, span, degenerate } = resolveLog10Params(spec);
+      if (degenerate) {
+        return Number.isFinite(minD) ? Math.pow(10, minD) : Number.NaN;
+      }
+      return Math.pow(10, minD + y * span);
     }
     case 'arcsinh': {
       const cf = safeArcsinhCofactor(spec.cofactor);
       if (spec.min !== undefined && spec.max !== undefined) {
-        if (spec.max !== spec.min) {
-          const lo = Math.asinh(spec.min / cf);
-          const hi = Math.asinh(spec.max / cf);
-          return cf * Math.sinh(lo + y * (hi - lo));
+        const lo = Math.asinh(spec.min / cf);
+        const span = Math.asinh(spec.max / cf) - lo;
+        if (Number.isFinite(span) && span !== 0) {
+          return cf * Math.sinh(lo + y * span);
         }
-        return spec.min;
+        return Number.isFinite(spec.min) ? spec.min : 0;
       }
       return cf * Math.sinh(y);
     }
@@ -338,17 +364,28 @@ export function transformColumn(
     case 'linear': {
       const min = spec.min ?? 0;
       const max = spec.max ?? 262144;
-      const invSpan = max !== min ? 1 / (max - min) : 0;
-      for (let i = 0; i < n; i++) {
-        out[i] = (src[i] - min) * invSpan;
+      const span = max - min;
+      if (!Number.isFinite(span) || span === 0) {
+        for (let i = 0; i < n; i++) {
+          out[i] = Number.isNaN(src[i]) ? Number.NaN : 0;
+        }
+      } else {
+        const invSpan = 1 / span;
+        for (let i = 0; i < n; i++) {
+          out[i] = (src[i] - min) * invSpan;
+        }
       }
       break;
     }
     case 'log10': {
-      const minD = spec.minDecade ?? 0;
-      const maxD = spec.maxDecade ?? 5.5;
-      const floor = spec.floor ?? Math.pow(10, minD);
-      const invSpan = 1 / (maxD - minD);
+      const { minD, span, floor, degenerate } = resolveLog10Params(spec);
+      if (degenerate) {
+        for (let i = 0; i < n; i++) {
+          out[i] = Number.isNaN(src[i]) ? Number.NaN : 0;
+        }
+        break;
+      }
+      const invSpan = 1 / span;
       for (let i = 0; i < n; i++) {
         const raw = src[i];
         if (Number.isNaN(raw)) {
@@ -364,9 +401,10 @@ export function transformColumn(
       const cf = safeArcsinhCofactor(spec.cofactor);
       const invCf = 1 / cf;
       if (spec.min !== undefined && spec.max !== undefined) {
-        if (spec.max !== spec.min) {
-          const lo = Math.asinh(spec.min * invCf);
-          const invSpan = 1 / (Math.asinh(spec.max * invCf) - lo);
+        const lo = Math.asinh(spec.min * invCf);
+        const span = Math.asinh(spec.max * invCf) - lo;
+        if (Number.isFinite(span) && span !== 0) {
+          const invSpan = 1 / span;
           for (let i = 0; i < n; i++) {
             out[i] = (Math.asinh(src[i] * invCf) - lo) * invSpan;
           }
@@ -408,31 +446,45 @@ export function inverseTransformColumn(
     case 'linear': {
       const min = spec.min ?? 0;
       const span = (spec.max ?? 262144) - min;
-      for (let i = 0; i < n; i++) {
-        out[i] = min + src[i] * span;
+      if (!Number.isFinite(span) || span === 0) {
+        const val = Number.isFinite(min) ? min : 0;
+        for (let i = 0; i < n; i++) {
+          out[i] = Number.isNaN(src[i]) ? Number.NaN : val;
+        }
+      } else {
+        for (let i = 0; i < n; i++) {
+          out[i] = min + src[i] * span;
+        }
       }
       break;
     }
     case 'log10': {
-      const minD = spec.minDecade ?? 0;
-      const span = (spec.maxDecade ?? 5.5) - minD;
-      for (let i = 0; i < n; i++) {
-        out[i] = Math.pow(10, minD + src[i] * span);
+      const { minD, span, degenerate } = resolveLog10Params(spec);
+      if (degenerate) {
+        const val = Number.isFinite(minD) ? Math.pow(10, minD) : Number.NaN;
+        for (let i = 0; i < n; i++) {
+          out[i] = Number.isNaN(src[i]) ? Number.NaN : val;
+        }
+      } else {
+        for (let i = 0; i < n; i++) {
+          out[i] = Math.pow(10, minD + src[i] * span);
+        }
       }
       break;
     }
     case 'arcsinh': {
       const cf = safeArcsinhCofactor(spec.cofactor);
       if (spec.min !== undefined && spec.max !== undefined) {
-        if (spec.max !== spec.min) {
-          const lo = Math.asinh(spec.min / cf);
-          const span = Math.asinh(spec.max / cf) - lo;
+        const lo = Math.asinh(spec.min / cf);
+        const span = Math.asinh(spec.max / cf) - lo;
+        if (Number.isFinite(span) && span !== 0) {
           for (let i = 0; i < n; i++) {
             out[i] = cf * Math.sinh(lo + src[i] * span);
           }
         } else {
+          const val = Number.isFinite(spec.min) ? spec.min : 0;
           for (let i = 0; i < n; i++) {
-            out[i] = Number.isNaN(src[i]) ? Number.NaN : spec.min;
+            out[i] = Number.isNaN(src[i]) ? Number.NaN : val;
           }
         }
       } else {

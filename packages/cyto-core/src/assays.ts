@@ -461,7 +461,7 @@ export function evaluate4PL(x: number, params: FourPLParams): number {
     return Number.NaN;
   }
   if (Number.isNaN(x)) return Number.NaN;
-  if (x <= 0) return a;
+  if (x <= 0) return b > 0 ? a : b < 0 ? d : 0.5 * (a + d);
   if (!Number.isFinite(x)) {
     return b > 0 ? d : b < 0 ? a : 0.5 * (a + d);
   }
@@ -538,7 +538,9 @@ export function analyzeMultiplexBeads(
   const indices: number[] = [];
   for (let i = 0; i < dataset.eventCount; i++) {
     if (mask && mask[i] === 0) continue;
-    if (apcCol[i] > 1 && peCol[i] > 0) indices.push(i);
+    const apc = apcCol[i];
+    const pe = peCol[i];
+    if (Number.isFinite(apc) && Number.isFinite(pe) && apc > 1 && pe > 0) indices.push(i);
   }
   const n = indices.length;
   const k = options.analyteCount ?? options.analyteNames?.length ?? 6;
@@ -596,8 +598,15 @@ export function analyzeMultiplexBeads(
   // Determine FSC midpoint to label sizeClass A vs B
   let fscMid = 120000;
   if (fscCol) {
-    const fscVals = Float64Array.from(indices, (idx) => fscCol[idx]).sort();
-    fscMid = fscVals[Math.floor(n / 2)];
+    const fscFinite: number[] = [];
+    for (let i = 0; i < n; i++) {
+      const v = fscCol[indices[i]];
+      if (Number.isFinite(v)) fscFinite.push(v);
+    }
+    if (fscFinite.length > 0) {
+      fscFinite.sort((a, b) => a - b);
+      fscMid = fscFinite[Math.floor(fscFinite.length / 2)];
+    }
   }
 
   const analytes: BeadAnalyteResult[] = order.map((clusterIdx, rank) => {
@@ -612,7 +621,10 @@ export function analyzeMultiplexBeads(
       const pe = peCol[e];
       peVals.push(pe);
       if (pe > 0) logPeSum += Math.log(pe);
-      if (fscCol) fscVals.push(fscCol[e]);
+      if (fscCol) {
+        const fsc = fscCol[e];
+        if (Number.isFinite(fsc)) fscVals.push(fsc);
+      }
     }
     apcVals.sort((a, b) => a - b);
     peVals.sort((a, b) => a - b);

@@ -120,7 +120,7 @@ export function parseCompensationMatrixText(
   const hasRowLabels =
     header[0] === '' ||
     /^(channel|fluorophore|detector|parameter|name|spillover)/i.test(header[0]) ||
-    Number.isNaN(Number.parseFloat(firstRow[0]));
+    !/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?%?$/i.test((firstRow[0] ?? '').trim());
 
   const channels = hasRowLabels ? header.slice(1) : header;
   const n = channels.length;

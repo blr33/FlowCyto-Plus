@@ -2,7 +2,11 @@ import { deflateRawSync } from 'node:zlib';
 import { generatePbmcStarterBundle, generateSpectralAuroraBundle } from '@flowcyto/cyto-data';
 import { describe, expect, it } from 'vitest';
 import {
+  CYTO_TOOLS,
+  LogicleScale,
+  computePopulationStats,
   crc32,
+  createEmptyWorkspace,
   createZipArchive,
   exportEventsCsv,
   exportPlotPdf,
@@ -11,6 +15,8 @@ import {
   extractZipArchive,
   inflateRaw,
   migrateWorkspace,
+  normalizeLogicleParams,
+  parseAcs,
   parseAcsTocXml,
   parseCompensationMatrixText,
   parseFcs,
@@ -22,10 +28,13 @@ import {
   parseXml,
   serializeWorkspaceJson,
   unmixSpectral,
+  writeAcs,
   writeFcs,
+  writeGatingMl,
   writeMultiDatasetFcs,
   writeWsp,
   getAttr,
+  type CytoToolContext,
   type FcsDataset,
   type GateNode,
   type PopulationStats,
@@ -828,6 +837,589 @@ describe('Codecs & Export Adversarial Regression Suite', () => {
       expect(parsed.primaryIndex).toBe(0);
       expect(parsed.primary.version).toBe('FCS3.0');
       expect(parsed.primary.dataType).toBe('F');
+    });
+  });
+
+  describe('Post-audit regression suite (FCS, Export, Gating-ML, WSP, ACS, Matrices, Tools, Stats)', () => {
+    it('fcs.ts: parses NUL-padded TEXT segments while still rejecting real unpaired keywords', () => {
+      const nulTail = enc.encode('/$PAR/1/$TOT/0/\0\0\0\0');
+      expect(parseFcsTextSegment(nulTail).keywords).toEqual({ $PAR: '1', $TOT: '0' });
+
+      const nulToken = enc.encode('/$PAR/1/$TOT/0/\0\0/');
+      expect(parseFcsTextSegment(nulToken).keywords).toEqual({ $PAR: '1', $TOT: '0' });
+
+      const spaceToken = enc.encode('/$PAR/1/$TOT/0/   /');
+      expect(parseFcsTextSegment(spaceToken).keywords).toEqual({ $PAR: '1', $TOT: '0' });
+
+      const realOrphan = enc.encode('/$PAR/1/ORPHAN\0/');
+      expect(() => parseFcsTextSegment(realOrphan)).toThrow(/unpaired keyword "ORPHAN"/i);
+    });
+
+    it('fcs.ts: clears stale spillover aliases, coerces "" values, auto-picks safe delimiter, handles 0 events, converges offsets, and clamps 64-bit ints', () => {
+      const baseDs: FcsDataset = {
+        version: 'FCS3.1',
+        keywords: {
+          $spillover: '2,A,B,1,0,0,1',
+          $spill: '2,A,B,1,0,0,1',
+          spill: '2,A,B,1,0,0,1',
+          EMPTY_KW: '',
+          LEADING_SLASH: '/data/runs/sample_01',
+        },
+        channels: [
+          {
+            index: 1,
+            name: 'FSC-A',
+            stain: '',
+            label: 'FSC-A',
+            range: 262144,
+            bits: 32,
+            amplification: [0, 0],
+            gain: 1,
+            isScatterOrTime: true,
+          },
+          {
+            index: 2,
+            name: 'FITC-A',
+            stain: 'CD3',
+            label: 'CD3 (FITC-A)',
+            range: 262144,
+            bits: 32,
+            amplification: [0, 0],
+            gain: 1,
+            isScatterOrTime: false,
+          },
+        ],
+        columns: [new Float32Array([1000, 2000]), new Float32Array([50, 500])],
+        eventCount: 2,
+        modality: 'conventional',
+        byteOrder: 'LE',
+        dataType: 'F',
+        delimiter: '/',
+        sampleName: 'SpillClean.fcs',
+      };
+
+      // 1. Removed spillover must strip all three aliases ($SPILLOVER/$SPILL/SPILL)
+      const clearedBytes = writeFcs(baseDs);
+      const clearedParsed = parseFcs(clearedBytes);
+      expect(clearedParsed.spillover).toBeUndefined();
+      const clearedUpperKeys = Object.keys(clearedParsed.keywords).map((k) => k.toUpperCase());
+      expect(clearedUpperKeys).not.toContain('$SPILLOVER');
+      expect(clearedUpperKeys).not.toContain('$SPILL');
+      expect(clearedUpperKeys).not.toContain('SPILL');
+
+      // 2. Empty string value coerced to " " & leading "/" triggers safe delimiter auto-selection
+      expect(clearedParsed.keywords.EMPTY_KW).toBe(' ');
+      expect(clearedParsed.keywords.LEADING_SLASH).toBe('/data/runs/sample_01');
+      expect(clearedParsed.delimiter).not.toBe('/');
+
+      // 3. Updated spillover keeps only the active keyword (no stale $SPILL / SPILL)
+      const updatedBytes = writeFcs({
+        ...baseDs,
+        spillover: {
+          channels: ['FSC-A', 'FITC-A'],
+          matrix: [
+            [1, 0.25],
+            [0.05, 1],
+          ],
+          sourceKeyword: '$SPILLOVER',
+        },
+      });
+      const updatedParsed = parseFcs(updatedBytes);
+      expect(updatedParsed.spillover?.matrix).toEqual([
+        [1, 0.25],
+        [0.05, 1],
+      ]);
+      const updatedUpperKeys = Object.keys(updatedParsed.keywords).map((k) => k.toUpperCase());
+      expect(updatedUpperKeys).toContain('$SPILLOVER');
+      expect(updatedUpperKeys).not.toContain('$SPILL');
+      expect(updatedUpperKeys).not.toContain('SPILL');
+
+      // 4. Offset convergence: TEXT $BEGINDATA/$ENDDATA must match header offsets even across 999->1000 digit boundary
+      const padDs: FcsDataset = {
+        ...baseDs,
+        keywords: {
+          PAD_NOTE: 'x'.repeat(280),
+        },
+      };
+      const convBytes = writeFcs(padDs);
+      const convHeader = new TextDecoder().decode(convBytes.subarray(0, 58));
+      const hdrBeginText = Number.parseInt(convHeader.slice(10, 18).trim(), 10);
+      const hdrEndText = Number.parseInt(convHeader.slice(18, 26).trim(), 10);
+      const hdrBeginData = Number.parseInt(convHeader.slice(26, 34).trim(), 10);
+      const hdrEndData = Number.parseInt(convHeader.slice(34, 42).trim(), 10);
+      const convParsed = parseFcs(convBytes);
+      expect(hdrEndText + 1).toBe(hdrBeginData);
+      expect(Number.parseInt(convParsed.keywords.$BEGINDATA, 10)).toBe(hdrBeginData);
+      expect(Number.parseInt(convParsed.keywords.$ENDDATA, 10)).toBe(hdrEndData);
+      expect(hdrBeginText).toBe(256);
+
+      // 5. Zero-event dataset ($TOT = 0) sets beginData = 0, endData = 0 and allocates exact textEnd + 1 bytes
+      const zeroBytes = writeFcs({
+        ...baseDs,
+        keywords: {},
+        columns: [new Float32Array(0), new Float32Array(0)],
+        eventCount: 0,
+      });
+      const zeroHeader = new TextDecoder().decode(zeroBytes.subarray(0, 58));
+      const zeroEndText = Number.parseInt(zeroHeader.slice(18, 26).trim(), 10);
+      expect(Number.parseInt(zeroHeader.slice(26, 34).trim(), 10)).toBe(0);
+      expect(Number.parseInt(zeroHeader.slice(34, 42).trim(), 10)).toBe(0);
+      expect(zeroBytes.length).toBe(zeroEndText + 1);
+      const zeroParsed = parseFcs(zeroBytes);
+      expect(zeroParsed.eventCount).toBe(0);
+      expect(zeroParsed.keywords.$BEGINDATA).toBe('0');
+      expect(zeroParsed.keywords.$ENDDATA).toBe('0');
+
+      // 6. 64-bit integer writer clamps negative, NaN, Infinity, >2^64, and log-amplified >ch.range values cleanly
+      const int64Ds: FcsDataset = {
+        version: 'FCS3.1',
+        keywords: {},
+        channels: [
+          {
+            index: 1,
+            name: 'LIN64',
+            stain: '',
+            label: 'LIN64',
+            range: 4294967297,
+            bits: 64,
+            amplification: [0, 0],
+            gain: 1,
+            isScatterOrTime: true,
+          },
+          {
+            index: 2,
+            name: 'LOG64',
+            stain: '',
+            label: 'LOG64',
+            range: 1000,
+            bits: 64,
+            amplification: [4, 1],
+            gain: 1,
+            isScatterOrTime: false,
+          },
+        ],
+        columns: [
+          new Float32Array([-500, Number.NaN, 1e25, 5000000000]),
+          new Float32Array([0.1, 100, 1e9, Number.POSITIVE_INFINITY]),
+        ],
+        eventCount: 4,
+        modality: 'conventional',
+        byteOrder: 'LE',
+        dataType: 'I',
+        delimiter: '/',
+        sampleName: 'Int64Clamp.fcs',
+      };
+      const int64Bytes = writeFcs(int64Ds, { dataType: 'I', byteOrder: 'LE' });
+      const int64Parsed = parseFcs(int64Bytes);
+      const linHdr = new TextDecoder().decode(int64Bytes.subarray(0, 58));
+      const dStart64 = Number.parseInt(linHdr.slice(26, 34).trim(), 10);
+      const dv64 = new DataView(int64Bytes.buffer, int64Bytes.byteOffset + dStart64);
+      // Row 0: -500 -> 0n; Row 1: NaN -> 0n; Row 2: 1e25 -> 0xffffffffffffffffn
+      expect(dv64.getBigUint64(0, true)).toBe(0n);
+      expect(dv64.getBigUint64(16, true)).toBe(0n);
+      expect(dv64.getBigUint64(32, true)).toBe(0xffffffffffffffffn);
+      // LOG64 ($P2R=1000, $P2E=4,1): row 2 (1e9) & row 3 (Infinity -> 0n)
+      expect(dv64.getBigUint64(40, true)).toBe(999n);
+      expect(dv64.getBigUint64(56, true)).toBe(0n);
+      expect(int64Parsed.columns[0][3]).toBeCloseTo(5000000000, -2);
+    });
+
+    it('export.ts: resolves channels via resolveChannelIndex, projects raw gates with plot transforms, renders clipped display ellipses, skips non-finite gates, isolates PDF stroke colors, and uses binned dimensions', () => {
+      const bundle = generatePbmcStarterBundle(150);
+      const ds = parseFcs(bundle.files['PBMC_Healthy_Donor1.fcs']);
+
+      // 1. Raw gate with misleading gate.xTransform must use plot's xTx/yTx
+      const rawRectWithWrongTx: GateNode = {
+        id: 'raw_override',
+        name: 'RawRect',
+        parentId: null,
+        type: 'rectangle',
+        xChannel: 'Unmixed-CD3',
+        yChannel: 'SSC-A',
+        xMin: 131072,
+        xMax: 262144,
+        yMin: 65536,
+        yMax: 196608,
+        coordinateSpace: 'raw',
+        xTransform: { type: 'linear', min: 0, max: 1000 },
+        yTransform: { type: 'linear', min: 0, max: 1000 },
+      };
+
+      // 2. Display-space rotated ellipse extending slightly past x=1 should emit <polygon> with <clipPath> (not <ellipse>)
+      const displayEllipse: GateNode = {
+        id: 'disp_ell',
+        name: 'RotatedEllipse',
+        parentId: null,
+        type: 'ellipse',
+        xChannel: 'FITC-A',
+        yChannel: 'SSC-A',
+        cx: 0.75,
+        cy: 0.4,
+        rx: 0.35,
+        ry: 0.1,
+        angleRad: Math.PI / 4,
+        coordinateSpace: 'display',
+        color: '#ff0000',
+      };
+
+      // 3. Non-finite gates must be skipped cleanly in both SVG and PDF
+      const nanPoly: GateNode = {
+        id: 'nan_poly',
+        name: 'NaNPoly',
+        parentId: null,
+        type: 'polygon',
+        xChannel: 'FITC-A',
+        yChannel: 'SSC-A',
+        vertices: [
+          [0.1, 0.1],
+          [Number.NaN, 0.5],
+          [0.5, Number.POSITIVE_INFINITY],
+        ],
+        coordinateSpace: 'display',
+      };
+      const badEllipse: GateNode = {
+        id: 'bad_ell',
+        name: 'BadEll',
+        parentId: null,
+        type: 'ellipse',
+        xChannel: 'FITC-A',
+        yChannel: 'SSC-A',
+        cx: Number.POSITIVE_INFINITY,
+        cy: 0.5,
+        rx: 0.1,
+        ry: 0.1,
+        angleRad: 0,
+        coordinateSpace: 'display',
+      };
+
+      // 4. Non-matching gate with distinct color should NOT bleed into subsequent default-color gate in PDF
+      const offPlotGate: GateNode = {
+        id: 'off_plot',
+        name: 'OffPlot',
+        parentId: null,
+        type: 'rectangle',
+        xChannel: 'APC-A',
+        yChannel: 'BV605-A',
+        xMin: 0.1,
+        xMax: 0.9,
+        yMin: 0.1,
+        yMax: 0.9,
+        color: '#00ff00',
+      };
+      const defaultColorGate: GateNode = {
+        id: 'def_rect',
+        name: 'DefaultColorRect',
+        parentId: null,
+        type: 'rectangle',
+        xChannel: 'FITC-A',
+        yChannel: 'SSC-A',
+        xMin: 0.1,
+        xMax: 0.3,
+        yMin: 0.1,
+        yMax: 0.3,
+      };
+
+      const plotOpts = {
+        xChannel: 'FITC-A',
+        yChannel: 'SSC-A',
+        xTransform: { type: 'linear' as const, min: 0, max: 262144 },
+        yTransform: { type: 'linear' as const, min: 0, max: 262144 },
+        width: 520,
+        height: 460,
+        gates: [rawRectWithWrongTx, displayEllipse, offPlotGate, defaultColorGate, nanPoly, badEllipse],
+      };
+
+      const svg = exportPlotSvg(ds, plotOpts);
+      expect(svg).toContain('<clipPath id="plot-clip">');
+      expect(svg).not.toContain('<ellipse');
+      expect(svg).toContain('clip-path="url(#plot-clip)"');
+      expect(svg).not.toContain('NaN');
+      expect(svg).not.toContain('Infinity');
+
+      // RawRect with xMin=131072..262144 on linear(0, 262144) must start around nx=0.5 (width ~ pw*0.5 = 216), NOT clamped to 0!
+      const rectMatches = [...svg.matchAll(/<rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)"[^>]*fill-opacity="0\.10"/g)];
+      expect(rectMatches.length).toBe(2);
+      expect(Number.parseFloat(rectMatches[0][3])).toBeCloseTo(216, 0);
+
+      // Verify rotated ellipse SVG polygon preserves upward-right (+45 deg -> smaller SVG y at larger x) and extends unclamped beyond padL+pw
+      const ellPolyMatch = /<polygon points="([^"]+)" clip-path="url\(#plot-clip\)" fill="#ff0000"/.exec(svg);
+      expect(ellPolyMatch).not.toBeNull();
+      const ellCoords = ellPolyMatch![1].split(' ').map((pair) => pair.split(',').map(Number));
+      // t=0 vertex is at cx + rx*cos(pi/4), cy + rx*sin(pi/4) => nx ≈ 0.9975, ny ≈ 0.6475; max x across samples exceeds 1.0 (unclamped > padL+pw = 496)
+      expect(Math.max(...ellCoords.map(([x]) => x))).toBeGreaterThan(496);
+      // t=0 vertex (first point) has higher x AND smaller SVG y (higher display y) than center
+      const centerSvgY = 36 + (1 - 0.4) * (460 - 36 - 52);
+      expect(ellCoords[0][0]).toBeGreaterThan(64 + 0.75 * 432);
+      expect(ellCoords[0][1]).toBeLessThan(centerSvgY);
+
+      // PDF assertions: no NaN/Infinity, no green off-plot RG bleed, explicit reset to default blue RG
+      const pdfStr = new TextDecoder().decode(exportPlotPdf(ds, plotOpts));
+      expect(pdfStr).not.toContain('NaN');
+      expect(pdfStr).not.toContain('Infinity');
+      expect(pdfStr).not.toContain('0.000 1.000 0.000 RG');
+      expect(pdfStr).toContain('1.000 0.000 0.000 RG');
+      const redIdx = pdfStr.indexOf('1.000 0.000 0.000 RG');
+      const resetIdx = pdfStr.indexOf('0.008 0.518 0.780 RG', redIdx);
+      expect(redIdx).toBeGreaterThan(-1);
+      expect(resetIdx).toBeGreaterThan(redIdx);
+
+      // Non-integer / zero bins must use binned.width & binned.height cleanly without Infinity/crash
+      const svgZeroBins = exportPlotSvg(ds, {
+        xChannel: 'FSC-A',
+        yChannel: 'SSC-A',
+        bins: 0,
+      });
+      expect(svgZeroBins).not.toContain('Infinity');
+      expect(svgZeroBins).not.toContain('NaN');
+
+      const svgFracContour = exportPlotSvg(ds, {
+        xChannel: 'FSC-A',
+        yChannel: 'SSC-A',
+        plotType: 'contour',
+        bins: 12.7,
+      });
+      expect(svgFracContour).toContain('<svg');
+
+      const pdfZeroBins = new TextDecoder().decode(
+        exportPlotPdf(ds, {
+          xChannel: 'FSC-A',
+          yChannel: 'SSC-A',
+          bins: 0,
+        }),
+      );
+      expect(pdfZeroBins).not.toContain('Infinity');
+      expect(pdfZeroBins).not.toContain('NaN');
+    });
+
+    it('gatingml.ts, wsp.ts, stats.ts: defaults 2D RectangleGate omitted bounds to +/-Infinity, caps Logicle M/A safely, parses WSP <flog T>, validates transform params, and uses null-prototype maps', () => {
+      // 1. 2D RectangleGate in display space with omitted bounds defaults to -Infinity / Infinity and roundtrips cleanly
+      const gmlDisplayOpen = `<?xml version="1.0" encoding="UTF-8"?>
+<gating:Gating-ML
+  xmlns:gating="http://www.isac-net.org/std/Gating-ML/v2.0/gating"
+  xmlns:data-type="http://www.isac-net.org/std/Gating-ML/v2.0/datatypes"
+  xmlns:transforms="http://www.isac-net.org/std/Gating-ML/v2.0/transformations">
+  <transforms:transformations>
+    <transforms:transformation transforms:id="__proto__">
+      <transforms:flog transforms:T="0.1" transforms:M="2"/>
+    </transforms:transformation>
+    <transforms:transformation transforms:id="bad_fasinh">
+      <transforms:fasinh transforms:T="-10" transforms:M="NaN" transforms:A="NaN" transforms:cofactor="0"/>
+    </transforms:transformation>
+    <transforms:transformation transforms:id="bad_flin">
+      <transforms:flin transforms:T="-50" transforms:A="NaN"/>
+    </transforms:transformation>
+  </transforms:transformations>
+  <gating:RectangleGate gating:id="open_disp" data-type:coordinateSpace="display">
+    <gating:dimension gating:min="0.4"><data-type:fcs-dimension data-type:name="FITC-A"/></gating:dimension>
+    <gating:dimension gating:max="0.7"><data-type:fcs-dimension data-type:name="PE-A"/></gating:dimension>
+  </gating:RectangleGate>
+</gating:Gating-ML>`;
+
+      const parsedGml = parseGatingMl(gmlDisplayOpen);
+      const rect = parsedGml.gates[0];
+      expect(rect.type).toBe('rectangle');
+      if (rect.type === 'rectangle') {
+        expect(rect.coordinateSpace).toBe('display');
+        expect(rect.xMin).toBe(0.4);
+        expect(rect.xMax).toBe(Infinity);
+        expect(rect.yMin).toBe(-Infinity);
+        expect(rect.yMax).toBe(0.7);
+      }
+      // Roundtrip through writeGatingMl -> parseGatingMl preserves +/-Infinity
+      const rtRect = parseGatingMl(writeGatingMl(parsedGml.gates)).gates[0];
+      expect(rtRect.type === 'rectangle' && rtRect.xMax).toBe(Infinity);
+      expect(rtRect.type === 'rectangle' && rtRect.yMin).toBe(-Infinity);
+
+      // Prototype-safe transforms map & T=0.1 flog support & NaN/non-positive fallbacks
+      expect(Object.getPrototypeOf(parsedGml.transforms)).toBeNull();
+      expect(Object.prototype.hasOwnProperty.call(Object.prototype, 'type')).toBe(false);
+      const protoTx = parsedGml.transforms['__proto__'];
+      expect(protoTx).toEqual({ type: 'log10', minDecade: -3, maxDecade: -1 });
+      expect(parsedGml.transforms.bad_fasinh).toEqual({
+        type: 'arcsinh',
+        cofactor: 5,
+        min: 0,
+        max: 10000,
+      });
+      expect(parsedGml.transforms.bad_flin).toEqual({
+        type: 'linear',
+        min: 0,
+        max: 262144,
+      });
+
+      // 2. normalizeLogicleParams across extreme/adversarial inputs always constructs a valid LogicleScale
+      const extremeCases: Array<[number, number, number, number]> = [
+        [262144, 0.5, 500, 100],
+        [262144, -100, 500, 50],
+        [262144, -100, 0.0005, 0],
+        [262144, -100, 1e-12, 5],
+        [262144, 10, 0.02, 10],
+        [Number.NaN, Number.NaN, Number.NaN, Number.NaN],
+        [-1, -50, -3, Number.POSITIVE_INFINITY],
+      ];
+      for (const [T, W, M, A] of extremeCases) {
+        const norm = normalizeLogicleParams(T, W, M, A);
+        expect(norm.M).toBeGreaterThan(0);
+        expect(norm.M).toBeLessThanOrEqual(150);
+        expect(norm.M + norm.A).toBeLessThanOrEqual(150);
+        expect(() => new LogicleScale(norm)).not.toThrow();
+      }
+
+      // 3. wsp.ts <transforms:flog T=...> parity with gatingml.ts + null-prototype map + NaN fallbacks
+      const wspXml = `<?xml version="1.0" encoding="UTF-8"?>
+<Workspace version="20.0"
+  xmlns:transforms="http://www.isac-net.org/std/Gating-ML/v2.0/transformations"
+  xmlns:data-type="http://www.isac-net.org/std/Gating-ML/v2.0/datatypes">
+  <SampleList>
+    <Sample>
+      <DataSet uri="file:///S1.fcs" sampleID="1"/>
+      <Transformations>
+        <transforms:flog transforms:T="0.1" transforms:M="2"><data-type:parameter data-type:name="__proto__"/></transforms:flog>
+        <transforms:fasinh transforms:T="0" transforms:M="-2" transforms:A="NaN"><data-type:parameter data-type:name="PE-A"/></transforms:fasinh>
+        <transforms:flin transforms:T="-1" transforms:A="NaN"><data-type:parameter data-type:name="FSC-A"/></transforms:flin>
+      </Transformations>
+      <SampleNode name="S1.fcs" sampleID="1"/>
+    </Sample>
+  </SampleList>
+</Workspace>`;
+      const parsedWsp = parseWsp(wspXml);
+      expect(Object.getPrototypeOf(parsedWsp.transforms)).toBeNull();
+      expect(parsedWsp.transforms['__proto__']).toEqual({
+        type: 'log10',
+        minDecade: -3,
+        maxDecade: -1,
+      });
+      expect(parsedWsp.transforms['PE-A'].type).toBe('arcsinh');
+      expect((parsedWsp.transforms['PE-A'] as { max?: number }).max).toBe(10000);
+      expect(parsedWsp.transforms['FSC-A']).toEqual({ type: 'linear', min: 0, max: 262144 });
+
+      // 4. stats.ts uses null-prototype channel map for untrusted channel names
+      const protoDs: FcsDataset = {
+        version: 'FCS3.1',
+        keywords: {},
+        channels: [
+          {
+            index: 1,
+            name: '__proto__',
+            stain: 'CD3',
+            label: 'CD3',
+            range: 1000,
+            bits: 32,
+            amplification: [0, 0],
+            gain: 1,
+            isScatterOrTime: false,
+          },
+        ],
+        columns: [new Float32Array([10, 20, 30])],
+        eventCount: 3,
+        modality: 'conventional',
+        byteOrder: 'LE',
+        dataType: 'F',
+        delimiter: '/',
+        sampleName: 'ProtoStats.fcs',
+      };
+      const st = computePopulationStats(protoDs, []);
+      expect(Object.getPrototypeOf(st[0].channels)).toBeNull();
+      expect(st[0].channels['__proto__'].mean).toBeCloseTo(20, 5);
+    });
+
+    it('acs.ts & tools.ts: sanitizes sampleName in convert->acs, skips case-insensitive toc.xml, validates ZIP names in writeAcs, and cascades gate removal across DAG & boolean refs', () => {
+      // 1. writeAcs skips toc.xml case-insensitively and rejects traversal/drive/NUL entry names
+      const acsDedup = writeAcs({
+        'toc.xml': enc.encode('<fake/>'),
+        'TOC.XML': enc.encode('<fake2/>'),
+        'sample.fcs': enc.encode('fcsdata'),
+      });
+      const parsedAcs = parseAcs(acsDedup);
+      expect(parsedAcs.tocEntries.map((e) => e.uri)).toEqual(['sample.fcs']);
+
+      for (const badEntry of ['../../evil.fcs', 'C:\\evil.fcs', '/etc/passwd', 'a\0b.fcs']) {
+        expect(() => writeAcs({ [badEntry]: enc.encode('x') })).toThrow(/Invalid ZIP entry name/i);
+      }
+
+      // 2. CYTO_TOOLS.convert({ to: 'acs' }) sanitizes malicious sampleName to safe .fcs basename
+      const bundle = generatePbmcStarterBundle(80);
+      const rawDs = parseFcs(bundle.files['PBMC_Healthy_Donor1.fcs']);
+      const maliciousDs: FcsDataset = {
+        ...rawDs,
+        sampleName: 'C:\\Users\\evil\\..\\../TOC.xml',
+      };
+      const ws = createEmptyWorkspace('ToolTest');
+      const ctx: CytoToolContext = {
+        datasets: new Map([['bad', maliciousDs]]),
+        activeSampleId: 'bad',
+        workspace: ws,
+      };
+      const convRes = CYTO_TOOLS.convert.execute({ sampleId: 'bad', to: 'acs' }, ctx) as {
+        format: string;
+        bytes: Uint8Array;
+      };
+      const parsedConverted = parseAcs(convRes.bytes);
+      expect(parsedConverted.tocEntries.map((e) => e.uri)).toEqual(['TOC.xml.fcs', 'gating.xml']);
+      expect(parseFcs(parsedConverted.files['TOC.xml.fcs']).eventCount).toBe(80);
+
+      // Also test empty / traversal-only sampleName fallback -> 'sample.fcs'
+      ctx.datasets.set('emptyName', { ...rawDs, sampleName: '../../..' });
+      const fallbackRes = CYTO_TOOLS.convert.execute({ sampleId: 'emptyName', to: 'acs' }, ctx) as {
+        bytes: Uint8Array;
+      };
+      expect(parseAcs(fallbackRes.bytes).tocEntries.map((e) => e.uri)).toEqual([
+        'sample.fcs',
+        'gating.xml',
+      ]);
+
+      // 3. CYTO_TOOLS.gate({ action: 'remove' }) cascades to children AND boolean refs + downstream children
+      ctx.workspace.gates = [
+        { id: 'root_a', name: 'Root A', parentId: null, type: 'range', xChannel: 'FSC-A', min: 0.1, max: 0.9 },
+        { id: 'child_b', name: 'Child B', parentId: 'root_a', type: 'range', xChannel: 'SSC-A', min: 0.1, max: 0.9 },
+        { id: 'grand_c', name: 'Grand C', parentId: 'child_b', type: 'range', xChannel: 'FITC-A', min: 0.2, max: 0.9 },
+        { id: 'other_x', name: 'Other X', parentId: null, type: 'range', xChannel: 'PE-A', min: 0.2, max: 0.9 },
+        { id: 'bool_d', name: 'C AND X', parentId: null, type: 'boolean', op: 'AND', refs: ['grand_c', 'other_x'] },
+        { id: 'child_of_bool', name: 'After Bool', parentId: 'bool_d', type: 'range', xChannel: 'APC-A', min: 0.3, max: 0.9 },
+      ];
+
+      const removeRes = CYTO_TOOLS.gate.execute(
+        { sampleId: 'bad', action: 'remove', gateId: 'root_a' },
+        ctx,
+      ) as { order: string[]; gateCount: number };
+      expect(ctx.workspace.gates.map((g) => g.id)).toEqual(['other_x']);
+      expect(removeRes.gateCount).toBe(1);
+      expect(removeRes.order).toEqual(['other_x']);
+    });
+
+    it('matrices.ts: detects row labels starting with digits (e.g. 355nm-A, 405nm-A) while treating numeric first cells as matrix data', () => {
+      const wavelengthCsv = [
+        'Matrix,355nm-A,405nm-A,488nm-A',
+        '355nm-A,1.0,0.12,0.01',
+        '405nm-A,0.03,1.0,0.08',
+        '488nm-A,0.0,0.04,1.0',
+      ].join('\n');
+      const parsedLabeled = parseCompensationMatrixText(wavelengthCsv, 'csv');
+      expect(parsedLabeled.channels).toEqual(['355nm-A', '405nm-A', '488nm-A']);
+      expect(parsedLabeled.matrix[0]).toEqual([1.0, 0.12, 0.01]);
+      expect(parsedLabeled.matrix[1]).toEqual([0.03, 1.0, 0.08]);
+
+      const unlabeledCsv = [
+        '355nm-A,405nm-A',
+        '1.0,0.15',
+        '0.02,1.0',
+      ].join('\n');
+      const parsedUnlabeled = parseCompensationMatrixText(unlabeledCsv, 'csv');
+      expect(parsedUnlabeled.channels).toEqual(['355nm-A', '405nm-A']);
+      expect(parsedUnlabeled.matrix).toEqual([
+        [1.0, 0.15],
+        [0.02, 1.0],
+      ]);
+
+      const pctUnlabeledCsv = [
+        'A,B',
+        '100%,15%',
+        '2%,100%',
+      ].join('\n');
+      const parsedPct = parseCompensationMatrixText(pctUnlabeledCsv, 'csv');
+      expect(parsedPct.channels).toEqual(['A', 'B']);
+      expect(parsedPct.matrix[0][0]).toBeCloseTo(1.0, 5);
+      expect(parsedPct.matrix[0][1]).toBeCloseTo(0.15, 5);
     });
   });
 });

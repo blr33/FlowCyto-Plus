@@ -43,7 +43,7 @@ export function Overlays() {
   ];
   const filtered = actions.filter(
     ([v]) =>
-      (!popout || (!v.startsWith('Go to ') && v !== 'Open Bio/Cyto console')) &&
+      (!popout || (!v.startsWith('Go to ') && v !== 'Open Bio/Cyto console' && v !== 'Import / Migrate')) &&
       v.toLowerCase().includes(query.toLowerCase()),
   );
   const choose = (i: number) => {
@@ -99,7 +99,7 @@ export function Overlays() {
           Drop local events and an optional workspace here. A workspace alone applies gates to the current
           sample. Importing events opens a new session.
         </p>
-        {window.__TAURI__ && <DesktopActions />}
+        {window.__TAURI__ && !popout && <DesktopActions />}
         <label>
           Source{' '}
           <select
@@ -124,13 +124,13 @@ export function Overlays() {
         >
           <Icon name="import" size={30} />
           <strong>Drop files or click to browse</strong>
-          <span>FCS · LMD · ACS · WSP · XML · CSV · TSV · MTX · flowcyto.json</span>
+          <span>FCS · LMD · ACS · WSP · XML · CSV · TSV · MTX · flowcyto · flowcyto.json</span>
           <input
             className="sr-only"
             data-testid="file-input"
             type="file"
             multiple
-            accept=".fcs,.lmd,.acs,.wsp,.xml,.csv,.tsv,.mtx,.json"
+            accept=".fcs,.lmd,.acs,.wsp,.xml,.csv,.tsv,.mtx,.json,.flowcyto"
             onChange={(e) => {
               if (e.target.files?.length) s.upload(e.target.files, source);
               e.target.value = '';

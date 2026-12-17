@@ -512,11 +512,15 @@ fn create_timestamped_backup(original: &Path) -> Result<PathBuf, InstallerError>
         }
     };
 
-    if let Err(err) = (|| -> Result<(), std::io::Error> {
+    let res = (|| -> Result<(), std::io::Error> {
         backup_file.write_all(&orig_bytes)?;
+        backup_file.flush()?;
         backup_file.sync_all()?;
         Ok(())
-    })() {
+    })();
+    drop(backup_file);
+
+    if let Err(err) = res {
         let _ = fs::remove_file(&backup_path);
         return Err(InstallerError::Io(err));
     }
@@ -552,9 +556,11 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), InstallerError> {
 
     let res = (|| -> Result<(), std::io::Error> {
         tmp_file.write_all(bytes)?;
+        tmp_file.flush()?;
         tmp_file.sync_all()?;
         Ok(())
     })();
+    drop(tmp_file);
 
     if let Err(err) = res {
         let _ = fs::remove_file(&tmp_path);

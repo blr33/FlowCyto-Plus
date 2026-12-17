@@ -181,18 +181,30 @@ export function buildCompensationMatrix(
   };
 }
 
+function extractFiniteSorted(arr: Float32Array | number[]): Float64Array {
+  const n = arr.length;
+  if (n === 0) return new Float64Array(0);
+  const out = new Float64Array(n);
+  let k = 0;
+  for (let i = 0; i < n; i++) {
+    const v = arr[i];
+    if (Number.isFinite(v)) out[k++] = v;
+  }
+  const view = k === n ? out : out.subarray(0, k);
+  view.sort();
+  return view;
+}
+
 function medianOf(arr: Float32Array | number[]): number {
-  if (arr.length === 0) return 0;
-  const copy = Float64Array.from(arr);
-  copy.sort();
+  const copy = extractFiniteSorted(arr);
+  if (copy.length === 0) return 0;
   const mid = copy.length >>> 1;
   return copy.length % 2 === 1 ? copy[mid] : 0.5 * (copy[mid - 1] + copy[mid]);
 }
 
 function quantileOf(arr: Float32Array | number[], q: number): number {
-  if (arr.length === 0) return 0;
-  const copy = Float64Array.from(arr);
-  copy.sort();
+  const copy = extractFiniteSorted(arr);
+  if (copy.length === 0) return 0;
   const pos = Math.max(0, Math.min(copy.length - 1, q * (copy.length - 1)));
   const lo = Math.floor(pos);
   const hi = Math.min(copy.length - 1, lo + 1);
@@ -212,7 +224,7 @@ function trimmedOtsuThreshold(values: Float32Array): number {
   let total = 0;
   for (let i = 0; i < n; i++) {
     const v = values[i];
-    if (v < lo || v > hi) continue;
+    if (!Number.isFinite(v) || v < lo || v > hi) continue;
     const b = Math.max(0, Math.min(bins - 1, Math.floor((v - lo) * scale)));
     hist[b]++;
     total++;
@@ -273,7 +285,10 @@ function splitControlPositiveNegative(
   const thresh = split.isBimodal ? split.threshold : trimmedOtsuThreshold(txVals);
 
   for (let e = 0; e < n; e++) {
-    if (txVals[e] >= thresh) posIndices.push(e);
+    const raw = values[e];
+    const txVal = txVals[e];
+    if (!Number.isFinite(raw) || !Number.isFinite(txVal)) continue;
+    if (txVal >= thresh) posIndices.push(e);
     else negIndices.push(e);
   }
   return { posIndices, negIndices };
@@ -336,7 +351,8 @@ export function computeSpilloverFromControls(options: {
       const q75 = quantileOf(primaryCol, 0.75);
       posIndices.length = 0;
       for (let e = 0; e < ctrl.eventCount; e++) {
-        if (primaryCol[e] >= q75) posIndices.push(e);
+        const v = primaryCol[e];
+        if (Number.isFinite(v) && v >= q75) posIndices.push(e);
       }
     }
 
@@ -490,8 +506,10 @@ export function computeSpilloverSpreadingMatrix(
     const posIdx: number[] = [];
     const negIdx: number[] = [];
     for (let e = 0; e < ds.eventCount; e++) {
-      if (pCol[e] >= q80) posIdx.push(e);
-      else if (pCol[e] <= q20) negIdx.push(e);
+      const v = pCol[e];
+      if (!Number.isFinite(v)) continue;
+      if (v >= q80) posIdx.push(e);
+      else if (v <= q20) negIdx.push(e);
     }
     if (posIdx.length < 10 || negIdx.length < 10) continue;
 
@@ -508,10 +526,17 @@ export function computeSpilloverSpreadingMatrix(
         continue;
       }
       const sCol = ds.columns[getChannelIdx(ds, channels[j])];
-      const sPos = new Float32Array(posIdx.length);
-      const sNeg = new Float32Array(negIdx.length);
-      for (let u = 0; u < posIdx.length; u++) sPos[u] = sCol[posIdx[u]];
-      for (let u = 0; u < negIdx.length; u++) sNeg[u] = sCol[negIdx[u]];
+      const sPos: number[] = [];
+      const sNeg: number[] = [];
+      for (let u = 0; u < posIdx.length; u++) {
+        const v = sCol[posIdx[u]];
+        if (Number.isFinite(v)) sPos.push(v);
+      }
+      for (let u = 0; u < negIdx.length; u++) {
+        const v = sCol[negIdx[u]];
+        if (Number.isFinite(v)) sNeg.push(v);
+      }
+      if (sPos.length === 0 || sNeg.length === 0) continue;
 
       const sigmaPos = Math.max(0, quantileOf(sPos, 0.8413) - medianOf(sPos));
       const sigmaNeg = Math.max(0, quantileOf(sNeg, 0.8413) - medianOf(sNeg));
@@ -583,7 +608,8 @@ export function extractSpectralSignatures(options: {
       const q75 = quantileOf(energy, 0.75);
       posIdx.length = 0;
       for (let e = 0; e < ctrl.eventCount; e++) {
-        if (energy[e] >= q75) posIdx.push(e);
+        const v = energy[e];
+        if (Number.isFinite(v) && v >= q75) posIdx.push(e);
       }
     }
 

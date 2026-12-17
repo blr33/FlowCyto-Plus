@@ -21,27 +21,92 @@ function resolveRealPathSafe(p: string): string {
   }
 }
 
-export async function runMcpCli(argv: string[]): Promise<void> {
-  const isHttp = argv.includes('--http');
-  const getArg = (flag: string): string | undefined => {
-    const idx = argv.indexOf(flag);
-    return idx >= 0 && idx + 1 < argv.length ? argv[idx + 1] : undefined;
-  };
+function parsePortFlag(raw: string, flagName: string): number {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid port for ${flagName}: "${raw}"`);
+  }
+  const n = Number(trimmed);
+  if (!Number.isInteger(n) || n < 1 || n > 65535) {
+    throw new Error(`Port for ${flagName} must be between 1 and 65535, got "${raw}"`);
+  }
+  return n;
+}
 
-  const port = Number.parseInt(getArg('--port') ?? '47832', 10);
-  const wsPortFlag = getArg('--ws-port');
+function formatUrlHost(host: string): string {
+  const clean = host.replace(/^\[|\]$/g, '');
+  return clean.includes(':') ? `[${clean}]` : clean;
+}
+
+export async function runMcpCli(argv: string[]): Promise<void> {
+  const valueFlags = new Set([
+    '--token',
+    '--port',
+    '--ws-port',
+    '--ws-url',
+    '--workspace-root',
+  ]);
+  const flagValues = new Map<string, string>();
+  const boolFlags = new Set<string>();
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--') break;
+    if (!arg.startsWith('--')) continue;
+    const eqIdx = arg.indexOf('=');
+    if (eqIdx > 2) {
+      const flag = arg.slice(0, eqIdx);
+      const val = arg.slice(eqIdx + 1);
+      if (valueFlags.has(flag)) {
+        flagValues.set(flag, val);
+      }
+      continue;
+    }
+    if (valueFlags.has(arg)) {
+      if (i + 1 >= argv.length || argv[i + 1].startsWith('--')) {
+        throw new Error(`Missing value for ${arg}`);
+      }
+      flagValues.set(arg, argv[++i]);
+      continue;
+    }
+    boolFlags.add(arg);
+  }
+
+  const rawToken = flagValues.get('--token');
+  if (rawToken !== undefined && rawToken.trim().length === 0) {
+    throw new Error('--token must not be empty');
+  }
+
+  const isHttp = boolFlags.has('--http');
+  const rawPort = flagValues.get('--port');
+  const port = rawPort !== undefined ? parsePortFlag(rawPort, '--port') : 47832;
+  const rawWsPort = flagValues.get('--ws-port');
+  const wsPort = rawWsPort !== undefined ? parsePortFlag(rawWsPort, '--ws-port') : undefined;
+  const rawWsUrl = flagValues.get('--ws-url');
+  if (rawWsUrl !== undefined && rawWsUrl.trim().length === 0) {
+    throw new Error('--ws-url must not be empty');
+  }
+  const rawWorkspaceRoot = flagValues.get('--workspace-root');
+  if (rawWorkspaceRoot !== undefined && rawWorkspaceRoot.trim().length === 0) {
+    throw new Error('--workspace-root must not be empty');
+  }
+
   const wsEndpoint = resolveWsBridgeEndpoint({
-    port: wsPortFlag !== undefined ? Number.parseInt(wsPortFlag, 10) : undefined,
-    wsUrl: getArg('--ws-url'),
+    port: wsPort,
+    wsUrl: rawWsUrl,
   });
-  const workspaceRoot = getArg('--workspace-root') ?? process.cwd();
+  const workspaceRoot = rawWorkspaceRoot ?? process.cwd();
   const hasEnvToken = Object.prototype.hasOwnProperty.call(process.env, 'FLOWCYTO_MCP_TOKEN');
-  const token = getArg('--token') ?? (hasEnvToken ? process.env.FLOWCYTO_MCP_TOKEN : undefined);
-  const noWs = argv.includes('--no-ws');
+  const token = rawToken ?? (hasEnvToken ? process.env.FLOWCYTO_MCP_TOKEN : undefined);
+  const noWs = boolFlags.has('--no-ws');
   const noFixtures =
-    argv.includes('--no-fixtures') ||
+    boolFlags.has('--no-fixtures') ||
     process.env.FLOWCYTO_NO_FIXTURES === '1' ||
     process.env.FLOWCYTO_NO_FIXTURES === 'true';
+
+  if (isHttp && token !== undefined && token.trim().length === 0) {
+    throw new Error('FLOWCYTO_MCP_TOKEN must not be empty');
+  }
 
   let wsBridge: WsBridgeBroadcaster | undefined;
   if (!noWs) {
@@ -51,13 +116,14 @@ export async function runMcpCli(argv: string[]): Promise<void> {
         port: wsEndpoint.port,
       });
       wsBridge = resolved.bridge;
+      const wsDisplayHost = formatUrlHost(resolved.host);
       if (resolved.mode === 'server') {
         process.stderr.write(
-          `[flowcyto-mcp] Canvas WS bridge listening on ws://${resolved.host}:${resolved.port}\n`,
+          `[flowcyto-mcp] Canvas WS bridge listening on ws://${wsDisplayHost}:${resolved.port}\n`,
         );
       } else {
         process.stderr.write(
-          `[flowcyto-mcp] Canvas WS bridge already hosted on ws://${resolved.host}:${resolved.port}; relaying live updates in client mode\n`,
+          `[flowcyto-mcp] Canvas WS bridge already hosted on ws://${wsDisplayHost}:${resolved.port}; relaying live updates in client mode\n`,
         );
       }
     } catch (err) {
@@ -77,7 +143,7 @@ export async function runMcpCli(argv: string[]): Promise<void> {
       preloadStarterFixture: !noFixtures,
     });
     process.stderr.write(
-      `[flowcyto-mcp] Streamable HTTP MCP listening on http://${srv.host}:${srv.port}/mcp\n`,
+      `[flowcyto-mcp] Streamable HTTP MCP listening on http://${formatUrlHost(srv.host)}:${srv.port}/mcp\n`,
     );
   } else {
     startStdioMcpServer({

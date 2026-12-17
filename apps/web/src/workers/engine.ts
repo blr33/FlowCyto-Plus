@@ -160,11 +160,11 @@ function migrate(files: Upload[], study: Study, current: number, sourceType?: c.
       raw.push(archive.primary, ...archive.datasets.filter((_, i) => i !== archive.primaryIndex));
     } else if (/\.acs$/i.test(name)) {
       for (const [path, content] of Object.entries(c.parseAcs(bytes).files))
-        if (/\.(fcs|lmd|wsp|flowcyto.json|xml)$/i.test(path) && !/toc.xml/i.test(path))
+        if (/\.(fcs|lmd|wsp|flowcyto\.json|flowcyto|xml)$/i.test(path) && !/toc\.xml/i.test(path))
           read({ name: path, bytes: content });
     } else {
       const content = new TextDecoder().decode(bytes);
-      if (/\.json$/i.test(name)) workspace = c.parseWorkspaceJson(content);
+      if (/\.(json|flowcyto)$/i.test(name)) workspace = c.parseWorkspaceJson(content);
       else {
         const report = c.migrateWorkspace({
           sourceType: sourceType === 'fcs-express' && !content.trim().startsWith('<') ? 'matrix' : sourceType,

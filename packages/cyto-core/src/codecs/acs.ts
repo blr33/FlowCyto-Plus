@@ -675,11 +675,15 @@ export function writeAcs(
   const zipEntries: ZipEntry[] = [];
 
   for (const [name, data] of Object.entries(files)) {
-    if (name === 'TOC.xml') continue;
+    if (name.toLowerCase() === 'toc.xml') continue;
+    validateZipEntryName(name);
     tocEntries.push({
       uri: name,
       mimeType: inferMimeType(name),
-      description: descriptions?.[name],
+      description:
+        descriptions && Object.prototype.hasOwnProperty.call(descriptions, name)
+          ? descriptions[name]
+          : undefined,
     });
     zipEntries.push({ name, data });
   }

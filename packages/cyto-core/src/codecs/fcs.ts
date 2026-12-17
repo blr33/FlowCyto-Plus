@@ -63,15 +63,18 @@ export function parseFcsTextSegment(segment: Uint8Array): {
       i++;
     }
   }
-  // Handle trailing non-delimited value gracefully (some older FCS 2.0 files)
+  // Handle trailing non-delimited value gracefully (some older FCS 2.0 files) and ignore trailing NUL padding
   if (buf.length > 0) {
-    const tail = textDecoder.decode(new Uint8Array(buf)).trim();
+    const tail = textDecoder.decode(new Uint8Array(buf)).replace(/\0+$/g, '').trim();
     if (tail.length > 0) tokens.push(tail);
   }
 
-  if (tokens.length % 2 !== 0 && tokens[tokens.length - 1].trim().length > 0) {
+  if (
+    tokens.length % 2 !== 0 &&
+    tokens[tokens.length - 1].replace(/\0/g, '').trim().length > 0
+  ) {
     throw new Error(
-      `Invalid FCS TEXT segment: unpaired keyword "${tokens[tokens.length - 1].trim()}"`,
+      `Invalid FCS TEXT segment: unpaired keyword "${tokens[tokens.length - 1].replace(/\0/g, '').trim()}"`,
     );
   }
 
@@ -688,7 +691,7 @@ function serializeSingleFcs(dataset: FcsDataset, options: WriteFcsOptions = {}):
   const version: FcsVersion = options.version ?? dataset.version ?? 'FCS3.1';
   const dataType: FcsDataType = options.dataType ?? dataset.dataType ?? 'F';
   const byteOrder: FcsByteOrder = options.byteOrder ?? dataset.byteOrder ?? 'LE';
-  const delimiter = options.delimiter ?? dataset.delimiter ?? '/';
+  let delimiter = options.delimiter ?? dataset.delimiter ?? '/';
   if (delimiter.length !== 1 || delimiter.charCodeAt(0) === 0 || delimiter.charCodeAt(0) > 127) {
     throw new Error(`FCS delimiter must be a single ASCII character (1..127), got "${delimiter}"`);
   }
@@ -752,6 +755,9 @@ function serializeSingleFcs(dataset: FcsDataset, options: WriteFcsOptions = {}):
     setKw('$TIMESTEP', String(dataset.timestep));
   }
 
+  deleteKw('$SPILLOVER');
+  deleteKw('$SPILL');
+  deleteKw('SPILL');
   if (dataset.spillover) {
     const spillKey = dataset.spillover.sourceKeyword === '$SPILL' ? '$SPILL' : '$SPILLOVER';
     setKw(spillKey, formatSpilloverKeyword(dataset.spillover));
@@ -858,8 +864,22 @@ function serializeSingleFcs(dataset: FcsDataset, options: WriteFcsOptions = {}):
             rawCode = writeGains[c] === 1 ? val : val * writeGains[c];
           }
           if (b === 8) {
-            const safeVal = Number.isFinite(rawCode) ? Math.max(0, Math.round(rawCode)) : 0;
-            view.setBigUint64(off, BigInt(safeVal), isLittleEndian);
+            const maxCodeBig =
+              f1 > 0 && ch.range > 0 && Number.isFinite(ch.range)
+                ? BigInt(Math.max(1, Math.round(ch.range))) - 1n
+                : 0xffffffffffffffffn;
+            const cappedMaxBig = maxCodeBig > 0xffffffffffffffffn ? 0xffffffffffffffffn : maxCodeBig;
+            let bigCode: bigint;
+            if (!Number.isFinite(rawCode) || rawCode <= 0) {
+              bigCode = 0n;
+            } else if (rawCode >= 18446744073709551616) {
+              bigCode = cappedMaxBig;
+            } else {
+              bigCode = BigInt(Math.round(rawCode));
+              if (bigCode < 0n) bigCode = 0n;
+              else if (bigCode > cappedMaxBig) bigCode = cappedMaxBig;
+            }
+            view.setBigUint64(off, bigCode, isLittleEndian);
           } else {
             const bitMax = b === 1 ? 0xff : b === 2 ? 0xffff : b === 3 ? 0xffffff : 0xffffffff;
             const maxCode = f1 > 0 && ch.range > 0 ? Math.min(bitMax, ch.range - 1) : bitMax;
@@ -890,30 +910,71 @@ function serializeSingleFcs(dataset: FcsDataset, options: WriteFcsOptions = {}):
     }
   }
 
+  // Coerce empty keyword values "" to " " per FCS 3.1 §3.2.4 so // is never parsed as an escaped delimiter
+  for (const key of Object.keys(kw)) {
+    if (key.length === 0) {
+      delete kw[key];
+    } else if (kw[key] === '') {
+      kw[key] = ' ';
+    }
+  }
+  setKw('$BEGINDATA', '0');
+  setKw('$ENDDATA', '0');
+
+  // If delimiter was not explicitly requested and any serialized token starts with delimiter, pick a safe ASCII delimiter
+  const allTokens = [...Object.keys(kw), ...Object.values(kw), '$BEGINDATA', '$ENDDATA'];
+  if (options.delimiter === undefined && allTokens.some((s) => s.startsWith(delimiter))) {
+    const candidates = ['/', '\x0c', '|', '\x1e', '\x1f', '!', '^', '~', '\\'];
+    const completelyUnused = candidates.find((d) => allTokens.every((s) => !s.includes(d)));
+    const safeStart =
+      completelyUnused ?? candidates.find((d) => allTokens.every((s) => !s.startsWith(d)));
+    if (safeStart) {
+      delimiter = safeStart;
+    }
+  }
+
   const escapeStr = (s: string): string => s.replaceAll(delimiter, delimiter + delimiter);
 
   const textStart = 256;
   let beginData = 0;
   let endData = 0;
+  let textEnd = textStart;
   let textBytes: Uint8Array = new Uint8Array(0);
 
-  // Iterate until $BEGINDATA / $ENDDATA lengths stabilize
-  for (let pass = 0; pass < 4; pass++) {
-    setKw('$BEGINDATA', String(beginData));
-    setKw('$ENDDATA', String(endData));
+  if (dataBytes.length === 0) {
+    setKw('$BEGINDATA', '0');
+    setKw('$ENDDATA', '0');
     let text = delimiter;
     for (const [k, v] of Object.entries(kw)) {
-      text += `${escapeStr(k)}${delimiter}${escapeStr(v)}${delimiter}`;
+      const safeVal = v === '' ? ' ' : v;
+      text += `${escapeStr(k)}${delimiter}${escapeStr(safeVal)}${delimiter}`;
     }
-    // Encode TEXT segment as UTF-8 so Unicode marker labels (IFN-γ, TNF-α, µL) roundtrip losslessly
     textBytes = textEncoder.encode(text);
-    const textEnd = textStart + textBytes.length - 1;
-    beginData = textEnd + 1;
-    endData = dataBytes.length > 0 ? beginData + dataBytes.length - 1 : beginData;
+    textEnd = textStart + textBytes.length - 1;
+  } else {
+    // Converge $BEGINDATA / $ENDDATA and only break after textBytes is encoded using converged offsets
+    for (let pass = 0; pass < 10; pass++) {
+      setKw('$BEGINDATA', String(beginData));
+      setKw('$ENDDATA', String(endData));
+      let text = delimiter;
+      for (const [k, v] of Object.entries(kw)) {
+        const safeVal = v === '' ? ' ' : v;
+        text += `${escapeStr(k)}${delimiter}${escapeStr(safeVal)}${delimiter}`;
+      }
+      // Encode TEXT segment as UTF-8 so Unicode marker labels (IFN-γ, TNF-α, µL) roundtrip losslessly
+      textBytes = textEncoder.encode(text);
+      textEnd = textStart + textBytes.length - 1;
+      const nextBegin = textEnd + 1;
+      const nextEnd = nextBegin + dataBytes.length - 1;
+      if (nextBegin === beginData && nextEnd === endData) {
+        break;
+      }
+      beginData = nextBegin;
+      endData = nextEnd;
+    }
   }
 
-  const textEnd = textStart + textBytes.length - 1;
-  const totalLen = beginData + dataBytes.length;
+  const totalLen = dataBytes.length > 0 ? beginData + dataBytes.length : textEnd + 1;
   const out = new Uint8Array(totalLen);
 
   const headerStr = formatFcsHeader(version, textStart, textEnd, beginData, endData, 0, 0);
@@ -921,7 +982,9 @@ function serializeSingleFcs(dataset: FcsDataset, options: WriteFcsOptions = {}):
   out.set(headerBytes, 0);
   out.fill(0x20, headerBytes.length, textStart);
   out.set(textBytes, textStart);
-  out.set(dataBytes, beginData);
+  if (dataBytes.length > 0) {
+    out.set(dataBytes, beginData);
+  }
   return out;
 }
 
