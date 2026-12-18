@@ -10,6 +10,7 @@ import type { View } from '../../store/model';
 import { getState } from '../../store/windowManager';
 import { viewFor, type Studio } from '../../store/workspaceStore';
 import { num, pct } from '../UI';
+import { fromScreen, toScreen } from '../../store/zoom';
 
 type Pt = [number, number];
 type Shape = Exclude<GateNode, { type: 'boolean' }>;
@@ -253,11 +254,15 @@ function geometry(g: Shape) {
 }
 // Gate membership always uses the saved coordinates. When viewing a different
 // scale, project the outline and map pointer motion back to those coordinates.
+// A zoomed view adds a final affine step between display space and the screen.
 function projection(g: Shape | undefined, saved: View, current: View) {
   const raw = g?.coordinateSpace === 'raw';
-  const changed = raw || JSON.stringify([saved.tx, saved.ty]) !== JSON.stringify([current.tx, current.ty]);
+  const zoom = current.zoom;
+  const rescaled =
+    raw || JSON.stringify([saved.tx, saved.ty]) !== JSON.stringify([current.tx, current.ty]);
+  const changed = rescaled || !!zoom;
   function project(v: number, source: TransformSpec, target: TransformSpec, reverse: boolean) {
-    if (!changed) return v;
+    if (!rescaled) return v;
     try {
       if (reverse) {
         const x = inverseTransformValue(v, target);
@@ -268,11 +273,19 @@ function projection(g: Shape | undefined, saved: View, current: View) {
       return v;
     }
   }
-  function map([x, y]: Pt, reverse = false): Pt {
+  // Saved gate coordinates <-> unzoomed display coordinates of the current view.
+  function unzoomedMap([x, y]: Pt, reverse = false): Pt {
     return [
       project(x, saved.tx, current.tx, reverse),
       g?.type === 'range' ? 0.5 : project(y, saved.ty, current.ty, reverse),
     ];
+  }
+  // Saved gate coordinates <-> screen fraction of the (possibly zoomed) plot.
+  function map(p: Pt, reverse = false): Pt {
+    if (!zoom) return unzoomedMap(p, reverse);
+    if (reverse) return unzoomedMap(fromScreen(zoom, p), true);
+    const [x, y] = toScreen(zoom, unzoomedMap(p));
+    return [x, g?.type === 'range' ? 0.5 : y];
   }
   function outline(target: Shape) {
     if (!changed) return geometry(target);
@@ -303,7 +316,9 @@ function projection(g: Shape | undefined, saved: View, current: View) {
     }
     return <polygon points={path.map(point).join(' ')} />;
   }
-  return { map, outline, changed };
+  // Full-scale bounds in saved coordinates, independent of zoom, so a gate larger
+  // than the zoom window can still be dragged.
+  return { map, outline, changed, bounds: viewBoundsInSaved(unzoomedMap) };
 }
 function anchorFor(g: Shape, mapFn: (p: Pt, reverse?: boolean) => Pt): Pt | null {
   switch (g.type) {
@@ -361,7 +376,7 @@ function viewBoundsInSaved(map: (p: Pt, reverse?: boolean) => Pt): Bounds {
   return { minX: 0, maxX: 1, minY: 0, maxY: 1 };
 }
 export function nudge(g: Shape, saved: View, current: View, key: string, step: number) {
-  const { map } = projection(g, saved, current);
+  const { map, bounds } = projection(g, saved, current);
   const anchor = handles(g)[0],
     [x, y] = map(anchor);
   return translateGate(
@@ -374,7 +389,7 @@ export function nudge(g: Shape, saved: View, current: View, key: string, step: n
       ],
       true,
     ),
-    viewBoundsInSaved(map),
+    bounds,
   );
 }
 let activeGateDrags = 0;
@@ -398,7 +413,11 @@ export function GateOverlay({
   saved: View;
   current: View;
 }) {
-  const { map, outline } = projection(gate, saved, current);
+  const { map, outline, bounds } = projection(gate, saved, current);
+  const zoom = current.zoom;
+  // Screen fraction <-> unzoomed display coordinates (identity when not zoomed).
+  const toData = (p: Pt): Pt => fromScreen(zoom, p);
+  const toView = (p: Pt): Pt => toScreen(zoom, p);
   const ds = s?.data ?? data;
   const hist = current.type === 'histogram' || current.type === 'ridge';
   const tool = s?.tool ?? 'select';
@@ -517,7 +536,11 @@ export function GateOverlay({
       clip = (v: number) => Math.max(0, Math.min(1, v));
     return [clip((e.clientX - r.left) / r.width), clip(1 - (e.clientY - r.top) / r.height)];
   }
-  function shape(a: Pt, b: Pt): Shape {
+  // a and b are screen fractions; gates are stored in unzoomed display coordinates.
+  // Polygon vertices come from `points`, which are already in display coordinates.
+  function shape(sa: Pt, sb: Pt): Shape {
+    const a = toData(sa),
+      b = toData(sb);
     const { x, y, tx, ty } = s!.view;
     const base = {
       id: 'gate_' + Date.now(),
@@ -585,15 +608,17 @@ export function GateOverlay({
     if (e.button !== 0) return;
     const from = position(e);
     if (tool === 'polygon') {
-      if (points.length >= 3 && Math.hypot(points[0][0] - from[0], points[0][1] - from[1]) <= 0.025) {
-        s.add(shape(points[0], points[1]));
+      const first = points.length ? toView(points[0]) : null;
+      if (first && points.length >= 3 && Math.hypot(first[0] - from[0], first[1] - from[1]) <= 0.025) {
+        s.add(shape(from, from));
         setPoints([]);
         setHoverPt(null);
         lastPolyAddRef.current = null;
         return;
       }
-      if (!points.length || Math.hypot(points.at(-1)![0] - from[0], points.at(-1)![1] - from[1]) > 0.005) {
-        setPoints([...points, from]);
+      const last = points.length ? toView(points.at(-1)!) : null;
+      if (!last || Math.hypot(last[0] - from[0], last[1] - from[1]) > 0.005) {
+        setPoints([...points, toData(from)]);
         lastPolyAddRef.current = { time: Date.now(), clientX: e.clientX, clientY: e.clientY };
       }
       return;
@@ -670,7 +695,7 @@ export function GateOverlay({
       if (d.moveBody) setDraggingBody(true);
     }
     if (d.moveBody && d.gate) {
-      const nextShape = translateGate(d.gate, d.fromSaved, map(p, true), viewBoundsInSaved(map));
+      const nextShape = translateGate(d.gate, d.fromSaved, map(p, true), bounds);
       d.liveGate = nextShape;
       lastDragGatesRef.current = s.edit(nextShape, end, d.before);
     } else if (d.index >= 0 && d.gate) {
@@ -689,11 +714,12 @@ export function GateOverlay({
     if (end) cancelDrag(false);
   }
 
+  const screenPoints = points.map(toView);
   const snapPolyClose =
     tool === 'polygon' &&
-    points.length >= 3 &&
+    screenPoints.length >= 3 &&
     hoverPt !== null &&
-    Math.hypot(points[0][0] - hoverPt[0], points[0][1] - hoverPt[1]) <= 0.025;
+    Math.hypot(screenPoints[0][0] - hoverPt[0], screenPoints[0][1] - hoverPt[1]) <= 0.025;
 
   const pillItems = s
     ? [
@@ -787,7 +813,7 @@ export function GateOverlay({
           ) {
             finalPoints = finalPoints.slice(0, -1);
           }
-          const poly = shape(finalPoints[0], finalPoints[1]);
+          const poly = shape(hoverPt ?? [0, 0], hoverPt ?? [0, 0]);
           if (poly.type === 'polygon') poly.vertices = finalPoints;
           s?.add(poly);
           setPoints([]);
@@ -822,13 +848,13 @@ export function GateOverlay({
           );
         })}
         {gate && outline(gate)}
-        {preview && geometry(preview)}
-        {points.length > 0 && <polyline points={points.map(point).join(' ')} />}
-        {tool === 'polygon' && points.length > 0 && hoverPt && (
+        {preview && (zoom ? projection(preview, current, current).outline(preview) : geometry(preview))}
+        {screenPoints.length > 0 && <polyline points={screenPoints.map(point).join(' ')} />}
+        {tool === 'polygon' && screenPoints.length > 0 && hoverPt && (
           <line
             className="rubberBand"
-            x1={points.at(-1)![0] * 1000}
-            y1={(1 - points.at(-1)![1]) * 1000}
+            x1={screenPoints.at(-1)![0] * 1000}
+            y1={(1 - screenPoints.at(-1)![1]) * 1000}
             x2={hoverPt[0] * 1000}
             y2={(1 - hoverPt[1]) * 1000}
           />
@@ -891,7 +917,7 @@ export function GateOverlay({
               />
             ) : null,
           )}
-      {points.map(([x, y], i) => (
+      {screenPoints.map(([x, y], i) => (
         <span
           className={'handle' + (i === 0 && snapPolyClose ? ' snapClose' : '')}
           key={i}
@@ -918,10 +944,10 @@ export function GateOverlay({
       {!drag.current && hoverPt && s && (
         <code className={'cursorCoords' + (gate?.type === 'quadrant' ? ' quad-active' : '')}>
           {hist
-            ? fmtCoord(safeInverse(hoverPt[0], current.tx))
-            : fmtCoord(safeInverse(hoverPt[0], current.tx)) +
+            ? fmtCoord(safeInverse(toData(hoverPt)[0], current.tx))
+            : fmtCoord(safeInverse(toData(hoverPt)[0], current.tx)) +
               ' × ' +
-              fmtCoord(safeInverse(hoverPt[1], current.ty))}
+              fmtCoord(safeInverse(toData(hoverPt)[1], current.ty))}
         </code>
       )}
     </div>

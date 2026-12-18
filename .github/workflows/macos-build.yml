@@ -1,0 +1,71 @@
+name: macOS installer (zoom build)
+
+# Builds only the macOS universal .dmg and attaches it to the run as a downloadable artifact.
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feature/gating-plot-zoom
+
+permissions:
+  contents: read
+
+jobs:
+  macos-dmg:
+    name: Build macOS universal DMG
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Build workspace packages and bundle desktop resources
+        run: |
+          npm run build
+          npm run bundle-resources -w @flowcyto/desktop
+
+      - name: Run web unit tests
+        run: npx vitest run apps/web/test
+
+      - name: Build macOS universal app bundle and DMG
+        shell: bash
+        run: |
+          set -euo pipefail
+          PKG_VER=$(node -p "require('./package.json').version")
+          npm run build -w @flowcyto/desktop -- --bundles app --target universal-apple-darwin
+          APP_PATH="apps/desktop/src-tauri/target/universal-apple-darwin/release/bundle/macos/FlowCyto.app"
+          test -d "$APP_PATH"
+          lipo -info "$APP_PATH/Contents/MacOS/flowcyto-desktop"
+          STAGE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$STAGE_DIR"' EXIT
+          cp -R "$APP_PATH" "$STAGE_DIR/"
+          ln -s /Applications "$STAGE_DIR/Applications"
+          mkdir -p release-artifacts
+          hdiutil create -volname "FlowCyto" -srcfolder "$STAGE_DIR" -ov -format UDZO "release-artifacts/FlowCyto-macOS-zoom-${PKG_VER}.dmg"
+
+      - name: Upload DMG
+        uses: actions/upload-artifact@v4
+        with:
+          name: FlowCyto-macOS-zoom
+          path: release-artifacts/*.dmg
+          if-no-files-found: error
+          retention-days: 30

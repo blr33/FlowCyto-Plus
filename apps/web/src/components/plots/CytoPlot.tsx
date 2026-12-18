@@ -16,6 +16,16 @@ import { useStudio, viewFor } from '../../store/workspaceStore';
 import { isValidTransform } from '../GateInspector';
 import { GateOverlay } from './GateOverlay';
 import { quadrantLabels } from '../../store/gates';
+import {
+  fromScreen,
+  normalizeZoom,
+  panZoom,
+  toScreen,
+  zoomAbout,
+  zoomFactor,
+  type Pt,
+  type Zoom,
+} from '../../store/zoom';
 
 type Raster = ReturnType<typeof jobs.plot>;
 export function paint(canvas: HTMLCanvasElement, r: Raster, lutName: ColormapName, v: View, light: boolean) {
@@ -90,10 +100,46 @@ export function paint(canvas: HTMLCanvasElement, r: Raster, lutName: ColormapNam
     });
   }
 }
-function Ticks({ spec, y = false, small }: { spec: TransformSpec; y?: boolean; small: boolean }) {
+function fmtTick(v: number): string {
+  const a = Math.abs(v);
+  if (a === 0) return '0';
+  if (a >= 1e4 || a < 0.01) return v.toExponential(0).replace('e+', 'e');
+  return String(Number(v.toPrecision(2)));
+}
+function Ticks({
+  spec,
+  y = false,
+  small,
+  range,
+}: {
+  spec: TransformSpec;
+  y?: boolean;
+  small: boolean;
+  /** Visible window in normalized display space when zoomed. */
+  range?: [number, number];
+}) {
   let rawTicks: ReturnType<typeof generateAxisTicks>;
   try {
-    rawTicks = generateAxisTicks(spec);
+    if (range && spec.type === 'linear') {
+      // A zoomed linear axis is itself a linear axis: regenerate clean ticks for the window.
+      const lo = spec.min ?? 0,
+        span = (spec.max ?? 262144) - lo;
+      rawTicks = generateAxisTicks({ ...spec, min: lo + range[0] * span, max: lo + range[1] * span });
+    } else {
+      rawTicks = generateAxisTicks(spec);
+      if (range && range[1] > range[0]) {
+        const span = range[1] - range[0];
+        const visible = rawTicks
+          .map((t) => ({ ...t, position: (t.position - range[0]) / span }))
+          .filter((t) => t.position >= -1e-6 && t.position <= 1 + 1e-6);
+        // Deep zoom on a log-like axis can leave fewer than two labelled ticks;
+        // promote minor ticks and label them with their value.
+        rawTicks =
+          visible.filter((t) => t.major).length >= 2
+            ? visible
+            : visible.map((t) => (t.major ? t : { ...t, major: true, label: fmtTick(t.value) }));
+      }
+    }
   } catch {
     return null;
   }
@@ -180,6 +226,90 @@ export function CytoPlot({
   const drawParentId = plottedParentId;
   const original = viewFor(data, gate);
 
+  // Zoom is local to this plot and never changes gates. It resets when the axes,
+  // scales, plot dimensionality, or plotted population change.
+  const surface = useRef<HTMLDivElement>(null);
+  const [zoomState, setZoomState] = useState<Zoom | undefined>();
+  const [boxZoom, setBoxZoom] = useState(false);
+  const [box, setBox] = useState<{ a: Pt; b: Pt } | null>(null);
+  const zoomKey = JSON.stringify([v.x, v.y, v.tx, v.ty, hist, plottedParentId]);
+  useEffect(() => {
+    setZoomState(undefined);
+    setBoxZoom(false);
+    setBox(null);
+  }, [zoomKey]);
+  useEffect(() => {
+    if (s.tool !== 'select') setBoxZoom(false);
+  }, [s.tool]);
+  const zoom = small ? undefined : zoomState;
+  const setZoom = (next: Zoom | undefined) =>
+    setZoomState(normalizeZoom(next && hist ? { x: next.x, y: [0, 1] } : next));
+  const zv: View = zoom ? { ...v, zoom } : v;
+  const zoomBy = (factor: number, center?: Pt) => {
+    const c = center ?? (zoom ? fromScreen(zoom, [0.5, 0.5]) : ([0.5, 0.5] as Pt));
+    setZoom(zoomAbout(zoom, c, factor, hist ? 1 : factor));
+  };
+  const zoomRef = useRef({ zoom, hist, setZoom });
+  zoomRef.current = { zoom, hist, setZoom };
+  // Ctrl/Cmd + wheel (and trackpad pinch) zooms about the cursor; plain wheel pans once zoomed.
+  // Native listener because React wheel handlers are passive and cannot preventDefault.
+  useEffect(() => {
+    const el = surface.current;
+    if (!el || small) return;
+    const onWheel = (e: WheelEvent) => {
+      const { zoom: z, hist: h, setZoom: set } = zoomRef.current;
+      const r = el.getBoundingClientRect();
+      if (!r.width || !r.height) return;
+      const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? r.height : 1;
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        const p: Pt = [(e.clientX - r.left) / r.width, 1 - (e.clientY - r.top) / r.height];
+        const f = Math.exp(Math.max(-1, Math.min(1, e.deltaY * unit * 0.01)));
+        set(zoomAbout(z, fromScreen(z, p), f, h ? 1 : f));
+      } else if (z) {
+        e.preventDefault();
+        const dx = e.shiftKey && !e.deltaX ? e.deltaY : e.deltaX;
+        const dy = e.shiftKey && !e.deltaX ? 0 : e.deltaY;
+        set(panZoom(z, (dx * unit) / r.width, h ? 0 : (-dy * unit) / r.height));
+      }
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [small]);
+  useEffect(() => {
+    if (!boxZoom) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setBoxZoom(false);
+        setBox(null);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [boxZoom]);
+  const boxPoint = (e: React.PointerEvent<HTMLDivElement>): Pt => {
+    const r = e.currentTarget.getBoundingClientRect();
+    const clip = (n: number) => Math.max(0, Math.min(1, n));
+    return [clip((e.clientX - r.left) / r.width), clip(1 - (e.clientY - r.top) / r.height)];
+  };
+  const finishBox = () => {
+    if (box) {
+      const [a, b] = [fromScreen(zoom, box.a), fromScreen(zoom, box.b)];
+      const wide = Math.abs(box.a[0] - box.b[0]) > 0.01;
+      const tall = hist || Math.abs(box.a[1] - box.b[1]) > 0.01;
+      if (wide && tall) {
+        setZoom({
+          x: [Math.min(a[0], b[0]), Math.max(a[0], b[0])],
+          y: hist ? [0, 1] : [Math.min(a[1], b[1]), Math.max(a[1], b[1])],
+        });
+        setBoxZoom(false);
+      }
+    }
+    setBox(null);
+  };
+
   const visibleGates = s.gates.filter(
     (g): g is Exclude<GateNode, { type: 'boolean' }> =>
       (g.parentId ?? null) === plottedParentId && isGateCompatible(data, g, v),
@@ -212,16 +342,16 @@ export function CytoPlot({
         ? run(
             'plot',
             data,
-            v,
+            zv,
             mask,
             overlaySelected,
             !small && (v.type === 'density' || v.type === 'dot') ? 512 : 256,
           )
         : undefined,
-    [data, ready, small, JSON.stringify(v), mask, overlaySelected ?? null],
+    [data, ready, small, JSON.stringify(zv), mask, overlaySelected ?? null],
   );
   useEffect(() => {
-    if (canvas.current && value) paint(canvas.current, value, lut, v, light);
+    if (canvas.current && value) paint(canvas.current, value, lut, zv, light);
   }, [value, lut, light]);
 
   // Zero-click hover backgating over the active density canvas (computed in worker using cached columns).
@@ -230,8 +360,8 @@ export function CytoPlot({
       ? s.mask(s.hoveredGateId)
       : undefined;
   const backgateRes = useResult(
-    async () => (hoveredMask ? run('backgate', data, v, hoveredMask, mask, 256) : undefined),
-    [hoveredMask ?? null, mask ?? null, data, v.x, v.y, JSON.stringify(v.tx), JSON.stringify(v.ty)],
+    async () => (hoveredMask ? run('backgate', data, zv, hoveredMask, mask, 256) : undefined),
+    [hoveredMask ?? null, mask ?? null, data, v.x, v.y, JSON.stringify(v.tx), JSON.stringify(v.ty), JSON.stringify(zoom ?? null)],
   );
   useEffect(() => {
     const el = backgateCanvas.current;
@@ -385,10 +515,10 @@ export function CytoPlot({
 
   return (
     <div className={'plot ' + (small ? 'small' : '')} data-testid={small ? 'mini-plot' : 'primary-plot'}>
-      <div className="surface">
+      <div className="surface" ref={surface}>
         <svg className="ticks absolute inset-0 w-full h-full">
-          <Ticks spec={v.tx} small={small} />
-          {!hist && <Ticks spec={v.ty} y small={small} />}
+          <Ticks spec={v.tx} small={small} range={zoom?.x} />
+          {!hist && <Ticks spec={v.ty} y small={small} range={zoom?.y} />}
         </svg>
         <canvas
           data-events={value?.events}
@@ -398,6 +528,7 @@ export function CytoPlot({
         />
         {hoveredMask && <canvas ref={backgateCanvas} aria-hidden className="backgateCanvas absolute inset-0 w-full h-full pointer-events-none" />}
         {!small &&
+          !zoom &&
           value &&
           value.events > 0 &&
           (value.edgeX > value.events * 0.01 || (!hist && value.edgeY > value.events * 0.01)) && (
@@ -426,7 +557,9 @@ export function CytoPlot({
           Number.isFinite(fmo.pos) &&
           !(fmo.axis === 'y' && hist) && (() => {
             const offScale = fmo.pos < 0 || fmo.pos > 1;
-            const clamped = Math.max(0, Math.min(1, fmo.pos)) * 100;
+            const pos = zoom ? toScreen(zoom, [fmo.pos, fmo.pos])[fmo.axis === 'x' ? 0 : 1] : fmo.pos;
+            if (zoom && !offScale && (pos < 0 || pos > 1)) return null;
+            const clamped = Math.max(0, Math.min(1, pos)) * 100;
             return fmo.axis === 'x' ? (
               <div className="threshold vertical" style={{ left: clamped + '%' }}>
                 <span>{fmo.label} · P99{offScale ? ' (off-scale)' : ''}</span>
@@ -457,13 +590,85 @@ export function CytoPlot({
           )}
         <GateOverlay
           saved={original}
-          current={v}
+          current={zv}
           gate={shown}
           siblings={siblings}
           parentId={drawParentId}
           data={data}
           studio={small ? undefined : s}
         />
+        {boxZoom && !small && (
+          <div
+            className="zoomBoxLayer"
+            data-testid="zoom-box-layer"
+            onPointerDown={(e) => {
+              if (e.button !== 0) return;
+              const p = boxPoint(e);
+              setBox({ a: p, b: p });
+              try {
+                e.currentTarget.setPointerCapture(e.pointerId);
+              } catch {
+                /* Synthetic pointer event */
+              }
+            }}
+            onPointerMove={(e) => box && setBox({ a: box.a, b: boxPoint(e) })}
+            onPointerUp={finishBox}
+            onPointerCancel={() => setBox(null)}
+          >
+            {box && (
+              <div
+                className="zoomBox"
+                style={{
+                  left: Math.min(box.a[0], box.b[0]) * 100 + '%',
+                  width: Math.abs(box.a[0] - box.b[0]) * 100 + '%',
+                  bottom: hist ? 0 : Math.min(box.a[1], box.b[1]) * 100 + '%',
+                  height: hist ? '100%' : Math.abs(box.a[1] - box.b[1]) * 100 + '%',
+                }}
+              />
+            )}
+          </div>
+        )}
+        {!small && (
+          <div className="zoomBar" data-testid="zoom-bar" onPointerDown={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              className={'flat' + (boxZoom ? ' active' : '')}
+              aria-pressed={boxZoom}
+              title="Zoom to area: drag a box on the plot (Esc to cancel)"
+              onClick={() => {
+                if (!boxZoom && s.tool !== 'select') s.setTool('select');
+                setBoxZoom(!boxZoom);
+                setBox(null);
+              }}
+            >
+              ⬚
+            </button>
+            <button type="button" className="flat" title="Zoom in (Ctrl/⌘ + scroll)" onClick={() => zoomBy(0.5)}>
+              +
+            </button>
+            <button
+              type="button"
+              className="flat"
+              title="Zoom out"
+              disabled={!zoom}
+              onClick={() => zoomBy(2)}
+            >
+              −
+            </button>
+            {zoom && (
+              <button
+                type="button"
+                className="flat"
+                title="Reset zoom to full scale. Scroll to pan while zoomed."
+                onClick={() => setZoom(undefined)}
+              >
+                {zoomFactor(zoom, hist).toFixed(1)}×
+                <br />
+                Reset
+              </button>
+            )}
+          </div>
+        )}
         {small ? (
           <b className="xlabel">{axes(x.name, x.stain)}</b>
         ) : (

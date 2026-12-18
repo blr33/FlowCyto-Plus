@@ -1,4 +1,5 @@
 import type * as c from '@flowcyto/cyto-core';
+import type { Zoom } from './zoom';
 import type {
   FcsDataset as Data,
   GateNode as Gate,
@@ -41,6 +42,8 @@ export type View = {
   tx: TransformSpec;
   ty: TransformSpec;
   type: c.WorkspacePlotSpec['plotType'];
+  /** Visible window in normalized display space; absent means the full scale. View-only, never saved into gates. */
+  zoom?: Zoom;
 };
 export type Derived = { name: string; indices: number[]; ids: number[] };
 export type Layout = {

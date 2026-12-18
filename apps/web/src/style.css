@@ -2796,3 +2796,51 @@ input[type='number'],
   align-items: center;
   gap: 4px;
 }
+
+/* Plot zoom controls */
+.zoomBar {
+  /* Right edge, vertically centred: corners hold quadrant badges, top centre the edge pill. */
+  position: absolute;
+  top: 50%;
+  right: 6px;
+  transform: translateY(-50%);
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--panel) 88%, transparent);
+  border: 1px solid var(--line);
+  opacity: 0.55;
+  transition: opacity 0.12s ease;
+}
+.plot:hover .zoomBar,
+.zoomBar:focus-within {
+  opacity: 1;
+}
+.zoomBar button {
+  min-height: 0;
+  min-width: 22px;
+  padding: 1px 6px;
+  font-size: 12px;
+  line-height: 1.4;
+  font-family: var(--font-mono);
+}
+.zoomBar button.active {
+  background: color-mix(in srgb, var(--gate, var(--ink)) 16%, transparent);
+}
+.zoomBoxLayer {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  cursor: zoom-in;
+  touch-action: none;
+}
+.zoomBox {
+  position: absolute;
+  border: 1px dashed var(--ink);
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+  pointer-events: none;
+}

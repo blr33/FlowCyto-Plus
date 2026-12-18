@@ -12,6 +12,7 @@ import type {
 } from '@flowcyto/cyto-core';
 
 import { fixtures, snapshot, type View, type Study, type Sample, type Fixture } from '../store/model';
+import { toScreen } from '../store/zoom';
 export type { View, Study, Sample, Fixture } from '../store/model';
 export const label = (s: string, isLocal = false) => {
   const base = s
@@ -525,14 +526,35 @@ function plot(ds: Data, v: View, mask?: Uint8Array, selected?: Uint8Array, bins 
     density: undefined,
     contours: undefined,
   };
-  if (v.type === 'histogram' || v.type === 'ridge') {
-    const hist = (m?: Uint8Array) => c.bin1D(x, m, { range: [0, 1], bins: 160, kdeSigma: 2 });
+  const is1D = v.type === 'histogram' || v.type === 'ridge';
+  // Zoom: bin only events inside the visible window. bin1D/bin2D clamp out-of-range
+  // values into the edge bins, so events outside the window must be masked out first.
+  const z = v.zoom;
+  const win = (m?: Uint8Array): Uint8Array | undefined => {
+    if (!z) return m;
+    const out = new Uint8Array(x.length);
+    for (let i = 0; i < x.length; i++) {
+      if (m && !m[i]) continue;
+      const xv = x[i];
+      if (!(xv >= z.x[0] && xv <= z.x[1])) continue;
+      if (!is1D) {
+        const yv = y[i];
+        if (!(yv >= z.y[0] && yv <= z.y[1])) continue;
+      }
+      out[i] = 1;
+    }
+    return out;
+  };
+  const xRange: [number, number] = z ? z.x : [0, 1];
+  const yRange: [number, number] = z && !is1D ? z.y : [0, 1];
+  if (is1D) {
+    const hist = (m?: Uint8Array) => c.bin1D(x, win(m), { range: xRange, bins: 160, kdeSigma: 2 });
     return {
       ...info,
       lines: v.type === 'ridge' ? [hist(), hist(mask), hist(selected ?? mask)] : [hist(mask)],
     };
   }
-  const bin = (m?: Uint8Array) => c.bin2D(x, y, m, { bins, xRange: [0, 1], yRange: [0, 1] });
+  const bin = (m?: Uint8Array) => c.bin2D(x, y, win(m), { bins, xRange, yRange });
   const { counts } = bin(mask);
   if (v.type === 'dot') return { ...info, counts, overlay: bin(selected ?? mask).counts };
   const density = c.smoothGrid2D(counts, bins, bins, v.type === 'density' ? 1.1 : 2.4);
@@ -552,9 +574,13 @@ function backgate(ds: Data, v: View, hoveredMask: Uint8Array, parentMask?: Uint8
   const grid = new Uint8Array(bins * bins);
   for (let i = 0; i < hoveredMask.length; i++) {
     if (!hoveredMask[i] || (parentMask && !parentMask[i])) continue;
-    const nx = x[i],
+    let nx = x[i],
       ny = y[i];
     if (!Number.isFinite(nx) || !Number.isFinite(ny)) continue;
+    if (v.zoom) {
+      [nx, ny] = toScreen(v.zoom, [nx, ny]);
+      if (nx < 0 || nx > 1 || ny < 0 || ny > 1) continue;
+    }
     const px = Math.min(bins - 1, Math.max(0, Math.round(nx * (bins - 1))));
     const py = Math.min(bins - 1, Math.max(0, Math.round((1 - ny) * (bins - 1))));
     grid[py * bins + px] = 1;
