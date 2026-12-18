@@ -1743,7 +1743,8 @@ tbody tr:hover {
     --sidebar: 230px;
   }
   nav svg,
-  .cmdTrigger span {
+  .cmdTrigger span,
+  .headerSaveBtn span {
     display: none;
   }
   .options {
@@ -1941,4 +1942,203 @@ input[type='number'],
   color: var(--amber);
   border-color: var(--warning-line);
   background: var(--warning-bg);
+}
+.headerOpenBtn {
+  height: 26px;
+  min-height: 26px;
+  padding: 2px 10px;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink);
+  background: var(--elev);
+  border-color: var(--soft);
+}
+.headerOpenBtn:hover:not(:disabled) {
+  background: var(--hover-bg);
+  border-color: var(--ink);
+  color: var(--ink);
+}
+.headerSaveBtn {
+  height: 26px;
+  min-height: 26px;
+  padding: 2px 8px;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--text);
+  background: var(--elev);
+  border-color: var(--edge);
+}
+.wsActionRow {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 6px;
+}
+.wsActionBtn {
+  min-height: 27px;
+  padding: 4px 9px;
+  font-size: 11.5px;
+  font-weight: 550;
+  gap: 5px;
+}
+.wsActionBtn.primaryTint {
+  background: var(--ink);
+  color: var(--inverse);
+  border-color: var(--ink);
+  font-weight: 600;
+}
+.wsActionBtn.primaryTint:hover:not(:disabled) {
+  background: var(--hover);
+  border-color: var(--hover);
+  color: var(--inverse);
+}
+.badgeLocal {
+  color: var(--success);
+  background: var(--success-bg);
+  border: 1px solid var(--success-line);
+}
+.addSampleBtn {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink);
+  padding: 2px 7px;
+  gap: 4px;
+  border: 1px solid var(--edge);
+  background: var(--elev);
+}
+.addSampleBtn:hover:not(:disabled) {
+  border-color: var(--soft);
+  background: var(--hover-bg);
+}
+.sampleRowWrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.sampleRowWrap .sample {
+  flex: 1;
+  min-width: 0;
+}
+.sampleRemoveBtn {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  opacity: 0;
+  padding: 3px;
+  color: var(--mute);
+  border-radius: 4px;
+}
+.sampleRowWrap:hover .sampleRemoveBtn,
+.sampleRemoveBtn:focus-visible {
+  opacity: 1;
+}
+.sampleRemoveBtn:hover {
+  color: var(--ink);
+  background: var(--elev);
+}
+.dropHintBtn {
+  margin-top: 6px;
+  width: 100%;
+  justify-content: flex-start;
+  gap: 6px;
+  padding: 6px 8px;
+  min-height: 0;
+  font-size: 10.5px;
+  color: var(--mute);
+  background: transparent;
+  border: 1px dashed var(--edge);
+  border-radius: 5px;
+  white-space: normal;
+  text-align: left;
+  line-height: 1.3;
+}
+.dropHintBtn:hover:not(:disabled) {
+  color: var(--ink);
+  border-color: var(--soft);
+  background: var(--hover-bg);
+}
+.importModeBar {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 7px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+}
+.importModeBar button {
+  min-height: 28px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--mute);
+  font-size: 12px;
+  font-weight: 500;
+  border-radius: 5px;
+}
+.importModeBar button.active {
+  background: var(--elev);
+  color: var(--ink);
+  border-color: var(--edge);
+  font-weight: 600;
+  box-shadow: var(--shadow-sm);
+}
+.importLead {
+  font-size: 12px;
+  line-height: 1.45;
+}
+.advancedImport {
+  font-size: 11.5px;
+  color: var(--mute);
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+.advancedImport summary {
+  cursor: pointer;
+  user-select: none;
+  font-weight: 500;
+}
+.advancedImport summary:hover {
+  color: var(--ink);
+}
+.demoSection {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+.demoGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+.demoCard {
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: flex-start;
+  text-align: left;
+  white-space: normal;
+  padding: 8px 10px;
+  gap: 3px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.demoCard:hover:not(:disabled) {
+  border-color: var(--soft);
+  background: var(--hover-bg);
+}
+.demoCard.active {
+  border-color: var(--ink);
+  background: var(--active);
+}
+.demoCardTitle {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+  line-height: 1.25;
+}
+.demoCard .smallText {
+  line-height: 1.3;
 }

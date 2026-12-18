@@ -360,7 +360,7 @@ describe('@flowcyto/cli E2E', () => {
       timeout: 10_000,
     });
     expect(verRes.status).toBe(0);
-    expect(JSON.parse(verRes.stdout).version).toBe('0.1.3');
+    expect(JSON.parse(verRes.stdout).version).toBe('0.1.4');
   });
 
   it('supports cell-cycle, proliferation, bead-assay, compensation-aware stats/apply-template, gate --propose --fmo/--unstained, and 7-arg Git diff driver', () => {

@@ -15,6 +15,7 @@ import { watchFiles, openedFile, type OpenedFile } from './desktop';
 import { linked, mergeGates, partition, replaceGate } from './gates';
 import { snapshot, studioKey, viewKey, type Layout } from './model';
 import { isGateDragging, nudge } from '../components/plots/GateOverlay';
+import { save } from '../components/UI';
 import { run, useResult } from './compute';
 
 export const tabs = {
@@ -194,8 +195,13 @@ export function useWorkspace() {
     { gates, data, qc } = sample;
   const [tab, setTab] = useState<Tab>('canvas');
   const [dialog, setDialog] = useState<Dialog>(null),
+    [importMode, setImportMode] = useState<'replace' | 'append'>('replace'),
     [notice, notify] = useState(''),
     [busyCount, setBusyCount] = useState(0);
+  const openImport = (mode: 'replace' | 'append' = 'replace') => {
+    setImportMode(mode);
+    setDialog('migration');
+  };
   const busy = busyCount > 0;
   const loadSeq = useRef(0);
   const nudgeSession = useRef<{ gateId: string; at: number } | null>(null);
@@ -370,6 +376,32 @@ export function useWorkspace() {
   const workspace = () => snapshot(study, index, exclude, gateId, view, disabledComp);
   const markSaved = () => {
     if (getState() === shared) update({ dirty: false });
+  };
+  const saveWorkspaceFile = () => {
+    const fileName =
+      study.fixture === 'local' ? 'workspace.flowcyto.json' : study.fixture + '.flowcyto.json';
+    save(fileName, c.serializeWorkspaceJson(workspace()), 'application/json');
+    markSaved();
+    notify('Saved ' + fileName);
+  };
+  const removeSample = (sampleIndex: number) => {
+    if (study.samples.length <= 1 || !study.samples[sampleIndex]) return;
+    const removedName = study.samples[sampleIndex].name;
+    const samples = study.samples.filter((_, i) => i !== sampleIndex);
+    const nextIdx =
+      sampleIndex < index ? index - 1 : Math.min(index, samples.length - 1);
+    const nextStudy: Study = { ...study, samples };
+    update({ study: nextStudy, dirty: true });
+    setHistory({ past: [], future: [] });
+    const target = samples[nextIdx];
+    const fallback = initial(nextStudy, nextIdx);
+    setFocus({
+      index: nextIdx,
+      gateId: target.gates.some((g) => g.id === gateId) ? gateId : fallback.gateId,
+      view: viewFor(target.data, target.gates.find((g) => g.id === gateId)),
+      drilled: false,
+    });
+    notify('Removed ' + removedName);
   };
   useEffect(() => {
     if (!shared.dirty || popout) return;
@@ -562,20 +594,29 @@ export function useWorkspace() {
       select(list[0].id, list);
       setTab('canvas');
     });
-  async function importFiles(input: Parameters<typeof jobs.migrate>[0], source?: c.MigrationSourceType) {
-    const res = await run('migrate', input, study, index, source);
+  async function importFiles(
+    input: Parameters<typeof jobs.migrate>[0],
+    source?: c.MigrationSourceType,
+    mode: 'replace' | 'append' = 'replace',
+  ) {
+    const res = await run('migrate', input, study, index, source, mode);
     change(res.study, res.current);
     setDialog(null);
     setTab('canvas');
     notify(res.warnings.join(' · ') || 'Import complete');
   }
-  const upload = (files: FileList, source?: c.MigrationSourceType) =>
+  const upload = (
+    files: FileList,
+    source?: c.MigrationSourceType,
+    mode: 'replace' | 'append' = 'replace',
+  ) =>
     task(async () => {
       await importFiles(
         await Promise.all(
           Array.from(files, async (f) => ({ name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) })),
         ),
         source,
+        mode,
       );
     });
   const openFiles = useRef((_: OpenedFile[]) => {});
@@ -812,6 +853,16 @@ export function useWorkspace() {
         setDialog('palette');
         return;
       }
+      if (!popout && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'o') {
+        e.preventDefault();
+        openImport('replace');
+        return;
+      }
+      if (!popout && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        saveWorkspaceFile();
+        return;
+      }
       if (!popout && (e.metaKey || e.ctrlKey) && e.key === '\\') {
         e.preventDefault();
         setSidebarCollapsed((v) => !v);
@@ -904,6 +955,11 @@ export function useWorkspace() {
     study,
     workspace,
     markSaved,
+    saveWorkspaceFile,
+    removeSample,
+    importMode,
+    setImportMode,
+    openImport,
     setLayout,
     dirty: shared.dirty,
     lut,

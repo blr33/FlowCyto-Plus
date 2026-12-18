@@ -544,7 +544,7 @@ export async function runCli(argv: string[]): Promise<number> {
   const { command, positionals, flags } = parsed;
 
   if (flags.version || command === 'version') {
-    emitOutput(parsed, { name: '@flowcyto/cli', version: '0.1.3' }, 'flowcyto 0.1.3');
+    emitOutput(parsed, { name: '@flowcyto/cli', version: '0.1.4' }, 'flowcyto 0.1.4');
     return EXIT_OK;
   }
   if (flags.help || command === 'help') {
@@ -552,7 +552,7 @@ export async function runCli(argv: string[]): Promise<number> {
       parsed,
       {
         name: '@flowcyto/cli',
-        version: '0.1.3',
+        version: '0.1.4',
         usage: CLI_HELP_TEXT.trim(),
       },
       CLI_HELP_TEXT.trim(),
@@ -1923,7 +1923,7 @@ export async function runCli(argv: string[]): Promise<number> {
         emitOutput(parsed, entry, JSON.stringify(entry, null, 2));
         return EXIT_OK;
       }
-      const payload = { version: '0.1.3', coreTools: allSchemas, cliCommands: ['inspect', 'qc', 'compensate', 'unmix', 'gate', 'analyze', 'compare', 'diagnose', 'notion', 'schema', 'apply-template', 'stats', 'dimred', 'cell-cycle', 'proliferation', 'bead-assay', 'plot', 'convert', 'migrate', 'diff', 'mcp', 'git-init', 'init-agent', 'install-agent'] };
+      const payload = { version: '0.1.4', coreTools: allSchemas, cliCommands: ['inspect', 'qc', 'compensate', 'unmix', 'gate', 'analyze', 'compare', 'diagnose', 'notion', 'schema', 'apply-template', 'stats', 'dimred', 'cell-cycle', 'proliferation', 'bead-assay', 'plot', 'convert', 'migrate', 'diff', 'mcp', 'git-init', 'init-agent', 'install-agent'] };
       emitOutput(parsed, payload, JSON.stringify(payload, null, 2));
       return EXIT_OK;
     }

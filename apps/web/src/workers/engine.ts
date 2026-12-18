@@ -43,7 +43,7 @@ function calculate(
   fixture: Study['fixture'],
   comp?: CompensationMatrix,
   model?: SpectralUnmixingModel,
-  workspace = c.createEmptyWorkspace(fixture === 'local' ? 'Imported' : fixtures[fixture]),
+  workspace = c.createEmptyWorkspace(fixture === 'local' ? 'Local Workspace' : fixtures[fixture]),
 ) {
   const study: Study = { fixture, comp, model, samples: [], workspace };
   let starter: Gate[] = [];
@@ -147,7 +147,13 @@ function correct(
   return { ...next, workspace: study.workspace, layout: study.layout, views: study.views };
 }
 type Upload = { name: string; bytes: Uint8Array };
-function migrate(files: Upload[], study: Study, current: number, sourceType?: c.MigrationSourceType) {
+function migrate(
+  files: Upload[],
+  study: Study,
+  current: number,
+  sourceType?: c.MigrationSourceType,
+  mode: 'replace' | 'append' = 'replace',
+) {
   const raw: Data[] = [];
   const warnings: string[] = [];
   let workspace: c.FlowCytoWorkspace | undefined;
@@ -216,6 +222,46 @@ function migrate(files: Upload[], study: Study, current: number, sourceType?: c.
       throw Error('No compatible gates or matrices found. Include the original FCS files.');
     warnings.unshift('Applied metadata to ' + s.name);
     return { study: { ...next, workspace: workspace! }, warnings, current };
+  }
+  if (mode === 'append' && !workspace && study.samples.length > 0) {
+    const activeGates = study.samples[current]?.gates ?? [];
+    let comp = study.comp;
+    let model = study.model;
+    let loaded: Study;
+    try {
+      loaded = calculate(raw, 'local', comp, model, {
+        ...study.workspace,
+        gates: [],
+      });
+    } catch {
+      comp = undefined;
+      model = undefined;
+      warnings.push('Added as raw events (panel channels differ from current correction).');
+      loaded = calculate(raw, 'local', undefined, undefined, {
+        ...study.workspace,
+        gates: [],
+      });
+    }
+    const appended = loaded.samples.map((s) => {
+      if (!activeGates.length) return s;
+      try {
+        evaluate(s.data, activeGates);
+        return { ...s, gates: activeGates };
+      } catch {
+        return { ...s, gates: [] };
+      }
+    });
+    const nextStudy: Study = {
+      ...study,
+      fixture: 'local',
+      samples: [...study.samples, ...appended],
+    };
+    if (!warnings.length) {
+      warnings.push(
+        'Added ' + appended.length + ' sample' + (appended.length === 1 ? '' : 's') + ' to workspace',
+      );
+    }
+    return { study: nextStudy, warnings, current: study.samples.length };
   }
   const loaded = calculate(
     raw,

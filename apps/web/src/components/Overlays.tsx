@@ -5,6 +5,7 @@ import { DesktopActions } from './DesktopActions';
 import { NotionModal } from './NotionModal';
 import { AgentHubModal } from './AgentHubModal';
 import { popout } from '../store/windowManager';
+import { fixtures, type Fixture } from '../store/model';
 import { FONT_PRESETS, tabs, useStudio, type Tab } from '../store/workspaceStore';
 import { mergeGates } from '../store/gates';
 import { run } from '../store/compute';
@@ -26,8 +27,11 @@ export function Overlays() {
       label: 'Go to ' + v,
       run: () => s.setTab(k as Tab),
     })),
+    { section: 'Actions', label: 'New Workspace / Open FCS Files', hint: '⌘O', run: () => s.openImport('replace') },
+    { section: 'Actions', label: 'Add Samples to Current Workspace', run: () => s.openImport('append') },
+    { section: 'Actions', label: 'Save Workspace (.flowcyto.json)', hint: '⌘S', run: s.saveWorkspaceFile },
     { section: 'Actions', label: 'Auto-Gate', run: s.propose },
-    { section: 'Actions', label: 'Import / Migrate', run: () => s.setDialog('migration') },
+    { section: 'Actions', label: 'Import / Migrate', run: () => s.openImport('replace') },
     { section: 'Actions', label: 'Swap X and Y axes', hint: 'X', run: s.swapAxes },
     ...(s.gate
       ? [
@@ -87,6 +91,9 @@ export function Overlays() {
         (!item.label.startsWith('Go to ') &&
           item.label !== 'Open Bio/Cyto console' &&
           item.label !== 'Import / Migrate' &&
+          item.label !== 'New Workspace / Open FCS Files' &&
+          item.label !== 'Add Samples to Current Workspace' &&
+          item.label !== 'Save Workspace (.flowcyto.json)' &&
           item.label !== 'Toggle Zen Focus Mode' &&
           !item.label.endsWith('Sidebar'))) &&
       (item.label + ' ' + item.section).toLowerCase().includes(query.toLowerCase()),
@@ -153,39 +160,60 @@ export function Overlays() {
         </div>
       </Modal>
     );
-  if (s.dialog === 'migration')
+  if (s.dialog === 'migration') {
+    const demoMeta: Record<Fixture, string> = {
+      pbmc: '12 tubes · Compensation, FMO & full T/B/NK hierarchy',
+      spectral: '16 detectors · OLS / WLS / NNLS spectral unmixing + AF',
+      cytof: 'Mass cytometry · Arcsinh cofactor 5 immune panel',
+      cycle: 'DNA cell-cycle S-phase fit & CFSE proliferation peaks',
+      beads: '6-plex cytokine standard curve & interpolated concentrations',
+    };
     return (
-      <Modal id="migration-modal" title="Import / Migrate" close={close}>
-        <p>
-          Drop local events and an optional workspace here. A workspace alone applies gates to the current
-          sample. Importing events opens a new session.
-        </p>
-        {window.__TAURI__ && !popout && <DesktopActions />}
-        <label>
-          Source{' '}
-          <select
-            value={source ?? ''}
-            onChange={(e) => setSource((e.target.value as MigrationSourceType) || undefined)}
+      <Modal id="migration-modal" title="New Workspace & Open Data" close={close}>
+        <div className="importModeBar" role="tablist" aria-label="Import mode">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={s.importMode === 'replace'}
+            data-testid="import-mode-replace"
+            className={s.importMode === 'replace' ? 'active' : ''}
+            onClick={() => s.setImportMode('replace')}
           >
-            <option value="">Detect from file</option>
-            {['wsp', 'gatingml', 'matrix', 'cytobank', 'omiq', 'fcs-express'].map((k, i) => (
-              <option key={k} value={k}>
-                {['FlowJo WSP', 'Gating-ML 2.0', 'Compensation matrix', 'Cytobank', 'OMIQ', 'FCS Express'][i]}
-              </option>
-            ))}
-          </select>
-        </label>
+            Start New Workspace
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={s.importMode === 'append'}
+            data-testid="import-mode-append"
+            className={s.importMode === 'append' ? 'active' : ''}
+            onClick={() => s.setImportMode('append')}
+          >
+            Add Samples to Current
+          </button>
+        </div>
+        <p className="importLead">
+          {s.importMode === 'replace'
+            ? 'Load your own FCS/LMD/ACS files or open a saved FlowCyto (.flowcyto.json) or FlowJo (.wsp) workspace. Importing only a .wsp or matrix applies it to the current sample.'
+            : 'Append additional .fcs or .lmd files to your current study without losing existing samples or gates.'}
+        </p>
         <label
           className="drop"
           onDrop={(e) => {
             e.preventDefault();
             e.stopPropagation();
-            s.upload(e.dataTransfer.files, source);
+            s.upload(e.dataTransfer.files, source, s.importMode);
           }}
         >
-          <Icon name="import" size={30} />
-          <strong>Drop files or click to browse</strong>
-          <span>FCS · LMD · ACS · WSP · XML · CSV · TSV · MTX · .flowcyto · .flowcyto.json</span>
+          <Icon name="import" size={28} />
+          <strong>
+            {s.importMode === 'replace'
+              ? 'Drop files here or click to choose from computer'
+              : 'Drop additional FCS/LMD files or click to browse'}
+          </strong>
+          <span>
+            Raw data: .fcs (2.0–3.2), .lmd, .acs · Workspaces: .flowcyto.json, .wsp, .xml, .csv, .mtx
+          </span>
           <input
             className="sr-only"
             data-testid="file-input"
@@ -193,13 +221,55 @@ export function Overlays() {
             multiple
             accept=".fcs,.lmd,.acs,.wsp,.xml,.csv,.tsv,.mtx,.json,.flowcyto"
             onChange={(e) => {
-              if (e.target.files?.length) s.upload(e.target.files, source);
+              if (e.target.files?.length) s.upload(e.target.files, source, s.importMode);
               e.target.value = '';
             }}
           />
         </label>
+        <details className="advancedImport">
+          <summary>Migration source format override (optional)</summary>
+          <label style={{ marginTop: 8 }}>
+            Source{' '}
+            <select
+              value={source ?? ''}
+              onChange={(e) => setSource((e.target.value as MigrationSourceType) || undefined)}
+            >
+              <option value="">Detect automatically from file</option>
+              {['wsp', 'gatingml', 'matrix', 'cytobank', 'omiq', 'fcs-express'].map((k, i) => (
+                <option key={k} value={k}>
+                  {['FlowJo WSP', 'Gating-ML 2.0', 'Compensation matrix', 'Cytobank', 'OMIQ', 'FCS Express'][i]}
+                </option>
+              ))}
+            </select>
+          </label>
+        </details>
+        {window.__TAURI__ && !popout && <DesktopActions />}
+        <div className="demoSection">
+          <div className="row spread">
+            <h3>Built-in Demo Datasets</h3>
+            <span className="smallText">Click any study to explore</span>
+          </div>
+          <div className="demoGrid">
+            {(Object.entries(fixtures) as [Fixture, string][]).map(([key, title]) => (
+              <button
+                key={key}
+                type="button"
+                className={'demoCard ' + (s.study.fixture === key ? 'active' : '')}
+                data-testid={'demo-card-' + key}
+                onClick={() => {
+                  close();
+                  void s.load(key);
+                }}
+              >
+                <span className="demoCardTitle">{title}</span>
+                <span className="smallText">{demoMeta[key]}</span>
+              </button>
+            ))}
+          </div>
+        </div>
       </Modal>
     );
+  }
   if (s.dialog === 'ai' && s.proposal) {
     const { proposals, check } = s.proposal;
     return (

@@ -501,3 +501,108 @@ test('supports Notion ELN export modal, live ?embed=notion view, and AI Agent Hu
   await embed.getByLabel('Population', { exact: true }).selectOption('ai_b_cells');
   await expect(embed.getByTestId('gate-count')).toContainText('16.0%');
 });
+
+test('workspace launcher: new project, append samples, remove sample, save workspace, and demo cards', async ({
+  page,
+}) => {
+  await page.goto('/');
+  await expect(page.getByTestId('gate-count')).toHaveText('1,061');
+
+  const makeFcs = (name: string) =>
+    Buffer.from(
+      writeFcs({
+        version: 'FCS3.1',
+        sampleName: name,
+        modality: 'conventional',
+        eventCount: 40,
+        keywords: { $FIL: name },
+        channels: [
+          {
+            index: 1,
+            name: 'FSC-A',
+            stain: 'FSC-A',
+            label: 'FSC-A',
+            range: 262144,
+            bits: 32,
+            amplification: [0, 0],
+            gain: 1,
+            isScatterOrTime: true,
+          },
+          {
+            index: 2,
+            name: 'SSC-A',
+            stain: 'SSC-A',
+            label: 'SSC-A',
+            range: 262144,
+            bits: 32,
+            amplification: [0, 0],
+            gain: 1,
+            isScatterOrTime: true,
+          },
+          {
+            index: 3,
+            name: 'CD3-A',
+            stain: 'CD3',
+            label: 'CD3 · CD3-A',
+            range: 262144,
+            bits: 32,
+            amplification: [0, 0],
+            gain: 1,
+            isScatterOrTime: false,
+          },
+        ],
+        columns: [
+          Float32Array.from({ length: 40 }, (_, i) => 50000 + i * 2000),
+          Float32Array.from({ length: 40 }, (_, i) => 40000 + i * 1500),
+          Float32Array.from({ length: 40 }, (_, i) => 1000 + i * 500),
+        ],
+      }),
+    );
+
+  // 1. Open via top header "Open / New" button -> starts in "replace" mode
+  await page.getByTestId('header-open-data').click();
+  const modal = page.getByTestId('migration-modal');
+  await expect(modal).toBeVisible();
+  await expect(modal.getByTestId('import-mode-replace')).toHaveAttribute('aria-selected', 'true');
+  await modal.getByTestId('file-input').setInputFiles({
+    name: 'DonorA.fcs',
+    mimeType: 'application/octet-stream',
+    buffer: makeFcs('DonorA.fcs'),
+  });
+  await expect(modal).toBeHidden();
+  await expect(page.getByTestId('fixture-switcher')).toHaveValue('local');
+  await expect(page.getByTestId('sample-0')).toContainText('DonorA');
+
+  // 2. Click "+ Add" in Samples header -> opens in "append" mode and adds a second sample
+  await page.getByTestId('add-samples-btn').click();
+  await expect(modal).toBeVisible();
+  await expect(modal.getByTestId('import-mode-append')).toHaveAttribute('aria-selected', 'true');
+  await modal.getByTestId('file-input').setInputFiles({
+    name: 'DonorB.fcs',
+    mimeType: 'application/octet-stream',
+    buffer: makeFcs('DonorB.fcs'),
+  });
+  await expect(modal).toBeHidden();
+  await expect(page.getByTestId('sample-0')).toContainText('DonorA');
+  await expect(page.getByTestId('sample-1')).toContainText('DonorB');
+  await expect(page.getByTestId('sample-1')).toHaveClass(/active/);
+
+  // 3. Remove second sample cleanly
+  await page.getByRole('button', { name: 'Remove DonorB' }).click({ force: true });
+  await expect(page.getByTestId('sample-1')).toHaveCount(0);
+  await expect(page.getByTestId('sample-0')).toContainText('DonorA');
+
+  // 4. Save workspace via top header button
+  const download = page.waitForEvent('download');
+  await page.getByTestId('header-save-workspace').click();
+  const saved = await download;
+  expect(saved.suggestedFilename()).toBe('workspace.flowcyto.json');
+  expect(await saved.failure()).toBeNull();
+
+  // 5. Switch to a built-in demo directly from the Workspace & Data modal cards
+  await page.getByTestId('header-open-data').click();
+  await expect(modal).toBeVisible();
+  await modal.getByTestId('demo-card-cytof').click();
+  await expect(modal).toBeHidden();
+  await expect(page.getByTestId('fixture-switcher')).toHaveValue('cytof');
+});

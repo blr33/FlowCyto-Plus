@@ -45,38 +45,67 @@ export function WorkspaceTree() {
       <div className="workspace-head">
         <div className="row spread">
           <h3>Workspace{s.dirty ? ' •' : ''}</h3>
-          <div className="row" style={{ gap: 6 }}>
-            <span className="badge">{study.fixture === 'local' ? 'Local' : 'Synthetic'}</span>
-            <button
-              className="flat importBtn"
-              data-testid="import-migrate"
-              title="Import FCS / WSP / ACS / Workspace"
-              onClick={() => s.setDialog('migration')}
-            >
-              <Icon name="import" size={14} /> Import
-            </button>
-          </div>
+          <span className={'badge ' + (study.fixture === 'local' ? 'badgeLocal' : '')}>
+            {study.fixture === 'local' ? 'My Project' : 'Demo'}
+          </span>
         </div>
         <select
           className="fixtureSelect"
           data-testid="fixture-switcher"
-          aria-label="Modality / Fixture"
+          aria-label="Workspace or Demo Dataset"
           value={study.fixture}
           onChange={(e) => s.load(e.target.value as Fixture)}
         >
-          {study.fixture === 'local' && <option value="local">Imported files</option>}
-          {Object.entries(fixtures).map(([k, v]) => (
-            <option value={k} key={k}>
-              {v}
-            </option>
-          ))}
+          {study.fixture === 'local' && (
+            <optgroup label="Current Project">
+              <option value="local">Local Project ({study.samples.length} files)</option>
+            </optgroup>
+          )}
+          <optgroup label="Built-in Demo Datasets">
+            {Object.entries(fixtures).map(([k, v]) => (
+              <option value={k} key={k}>
+                {v}
+              </option>
+            ))}
+          </optgroup>
         </select>
+        <div className="wsActionRow">
+          <button
+            type="button"
+            className="wsActionBtn primaryTint"
+            data-testid="import-migrate"
+            title="Start a new workspace or open local FCS, LMD, ACS, WSP, or .flowcyto files (⌘O)"
+            onClick={() => s.openImport('replace')}
+          >
+            <Icon name="import" size={13} /> Open / New
+          </button>
+          <button
+            type="button"
+            className="wsActionBtn"
+            data-testid="sidebar-save"
+            title="Save current workspace as .flowcyto.json (⌘S)"
+            onClick={() => s.saveWorkspaceFile()}
+          >
+            <Icon name="save" size={13} /> Save
+          </button>
+        </div>
       </div>
       <div className="sidebarScroll">
         <div className="samples">
           <div className="row spread">
-            <h3>Samples</h3>
-            <span className="smallText">{study.samples.length} files</span>
+            <div className="row" style={{ gap: 6 }}>
+              <h3>Samples</h3>
+              <span className="smallText">{study.samples.length}</span>
+            </div>
+            <button
+              type="button"
+              className="flat addSampleBtn"
+              data-testid="add-samples-btn"
+              title="Add .fcs / .lmd samples to this workspace"
+              onClick={() => s.openImport('append')}
+            >
+              <Icon name="plus" size={12} /> Add
+            </button>
           </div>
           {['sample', 'control'].map((kind) => {
             const control = kind === 'control',
@@ -95,31 +124,54 @@ export function WorkspaceTree() {
                   study.samples.map(
                     (a, i) =>
                       control === (a.role !== 'sample') && (
-                        <button
-                          key={i}
-                          title={a.raw.sampleName + ' · QC ' + (a.qc.passed ? 'PASS' : 'WARN')}
-                          data-testid={'sample-' + i}
-                          className={'sample ' + (index === i ? 'active' : '')}
-                          onClick={() => s.change(study, i)}
-                          onDoubleClick={() => s.openPlot('root', undefined, i)}
-                        >
-                          <span
-                            className={'qcDot ' + (a.qc.passed ? 'good' : 'warn')}
-                            aria-label={a.qc.passed ? 'QC PASS' : 'QC WARN'}
-                          />
-                          <div className="min-w-0 flex-1">
-                            <div className="truncate">{a.name}</div>
-                            <div className="smallText">
-                              <span>{a.role === 'sample' ? a.data.modality : a.role.replace('_', ' ')}</span>{' '}
-                              · {num(a.data.eventCount)}
+                        <div className="sampleRowWrap" key={i}>
+                          <button
+                            title={a.raw.sampleName + ' · QC ' + (a.qc.passed ? 'PASS' : 'WARN')}
+                            data-testid={'sample-' + i}
+                            className={'sample ' + (index === i ? 'active' : '')}
+                            onClick={() => s.change(study, i)}
+                            onDoubleClick={() => s.openPlot('root', undefined, i)}
+                          >
+                            <span
+                              className={'qcDot ' + (a.qc.passed ? 'good' : 'warn')}
+                              aria-label={a.qc.passed ? 'QC PASS' : 'QC WARN'}
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate">{a.name}</div>
+                              <div className="smallText">
+                                <span>{a.role === 'sample' ? a.data.modality : a.role.replace('_', ' ')}</span>{' '}
+                                · {num(a.data.eventCount)}
+                              </div>
                             </div>
-                          </div>
-                        </button>
+                          </button>
+                          {study.fixture === 'local' && study.samples.length > 1 && (
+                            <button
+                              type="button"
+                              className="flat sampleRemoveBtn"
+                              aria-label={'Remove ' + a.name}
+                              title={'Remove ' + a.name}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                s.removeSample(i);
+                              }}
+                            >
+                              <Icon name="close" size={11} />
+                            </button>
+                          )}
+                        </div>
                       ),
                   )}
               </div>
             );
           })}
+          <button
+            type="button"
+            className="dropHintBtn"
+            onClick={() => s.openImport(study.fixture === 'local' ? 'append' : 'replace')}
+          >
+            <Icon name="import" size={12} />
+            <span>Drop .fcs, .lmd, .wsp, or .flowcyto anywhere</span>
+          </button>
         </div>
         <div className="populations">
           <div className="row spread">

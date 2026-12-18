@@ -38,6 +38,8 @@ const paths = {
   sidebar: 'M3 4h18v16H3zM9 4v16',
   expand: 'M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7',
   back: 'M19 12H5m0 0 6-6m-6 6 6 6',
+  plus: 'M12 5v14M5 12h14',
+  save: 'M5 3h11l3 3v15H5zM8 3v5h8V3M8 21v-7h8v7',
 };
 export type IconName = keyof typeof paths;
 export function Icon({ name, size = 16 }: { name: IconName; size?: number }) {

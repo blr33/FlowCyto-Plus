@@ -187,6 +187,26 @@ function Studio() {
                 <div className="row ml-auto headerActions">
                   <button
                     type="button"
+                    className="headerOpenBtn"
+                    data-testid="header-open-data"
+                    title="New workspace, load FCS/LMD/WSP files, or pick a demo (⌘O)"
+                    onClick={() => s.openImport('replace')}
+                  >
+                    <Icon name="folder" size={14} />
+                    <span>Open / New</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="headerSaveBtn"
+                    data-testid="header-save-workspace"
+                    title="Save workspace as .flowcyto.json (⌘S)"
+                    onClick={() => s.saveWorkspaceFile()}
+                  >
+                    <Icon name="save" size={14} />
+                    <span>Save{s.dirty ? ' •' : ''}</span>
+                  </button>
+                  <button
+                    type="button"
                     className="cmdTrigger"
                     aria-label="Command palette"
                     onClick={() => s.setDialog('palette')}
