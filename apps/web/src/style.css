@@ -1301,6 +1301,23 @@ footer button.bridge:hover:not(:disabled) {
   background: var(--hover-bg);
   color: var(--ink);
 }
+footer button.updateBadge {
+  margin-left: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--gate);
+  background: color-mix(in srgb, var(--gate) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--gate) 28%, transparent);
+  border-radius: 999px;
+  padding: 1px 8px;
+  min-height: 0;
+  line-height: 1.35;
+}
+footer button.updateBadge:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--gate) 16%, transparent);
+  border-color: color-mix(in srgb, var(--gate) 45%, transparent);
+  color: var(--gate);
+}
 .bridge i {
   width: 6px;
   height: 6px;

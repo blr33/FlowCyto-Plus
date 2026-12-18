@@ -685,6 +685,8 @@ test('native file startup and Finder events, vault round trip and installer prev
             if (command === 'vault_write_workspace') saved = args.workspace;
             if (command === 'vault_read_workspace') return saved;
             if (command === 'install_agent_configs') return [{ configPath: '/preview' }];
+            if (command === 'check_latest_release') return 'v9.9.9';
+            if (command === 'open_download_page') return null;
           },
         },
         event: {
@@ -697,6 +699,11 @@ test('native file startup and Finder events, vault round trip and installer prev
   }, bytes);
   await page.reload();
   const id = (key: string) => page.getByTestId(key);
+  await expect(id('desktop-update-badge')).toHaveText('Update available: v9.9.9');
+  await id('desktop-update-badge').click();
+  expect(
+    await page.evaluate(() => (window as unknown as { calls: string[] }).calls.includes('open_download_page')),
+  ).toBe(true);
   await expect(id('fixture-switcher')).toHaveValue('local');
   await expect(id('gate-count')).toHaveText('240');
   await expect(page.getByLabel('X channel')).toHaveValue('FSC-A');

@@ -4,6 +4,7 @@ import { resolveChannelIndex, type MigrationSourceType } from '@flowcyto/cyto-co
 import { DesktopActions } from './DesktopActions';
 import { NotionModal } from './NotionModal';
 import { AgentHubModal } from './AgentHubModal';
+import { APP_VERSION, checkDesktopUpdate, openDownloadPage } from '../store/desktop';
 import { getState, popout } from '../store/windowManager';
 import { fixtures, type Fixture } from '../store/model';
 import { FONT_PRESETS, MOD_KEY, tabs, useStudio, viewFor, type Tab } from '../store/workspaceStore';
@@ -601,6 +602,16 @@ export function AiConsoleDrawer() {
     [cursor, seek] = useState(-1),
     [raw, toggle] = useState(false);
   const [pending, wait] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<{ version: string; url: string } | null>(null);
+  useEffect(() => {
+    let active = true;
+    void checkDesktopUpdate(APP_VERSION).then((res) => {
+      if (active && res) setUpdateInfo(res);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
   async function execute(command: string) {
     if (!command.trim() || pending) return;
     record((h) => [command, ...h].slice(0, 100));
@@ -639,6 +650,17 @@ export function AiConsoleDrawer() {
           </span>
           <span>·</span>
           <span>{s.data.channels.length} channels</span>
+          {updateInfo && (
+            <button
+              type="button"
+              className="updateBadge flat"
+              data-testid="desktop-update-badge"
+              title={`Open FlowCyto download page to update from v${APP_VERSION} to ${updateInfo.version}`}
+              onClick={() => void openDownloadPage()}
+            >
+              Update available: {updateInfo.version}
+            </button>
+          )}
           <button
             type="button"
             className="bridge flat"

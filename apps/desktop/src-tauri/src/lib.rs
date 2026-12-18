@@ -1101,6 +1101,68 @@ pub mod commands {
         app.emit("flowcyto:window-sync", payload)
             .map_err(|e| format!("failed to broadcast window state: {e}"))
     }
+
+    #[tauri::command]
+    pub async fn check_latest_release(window: tauri::WebviewWindow) -> Result<Option<String>, String> {
+        require_main_window(&window)?;
+        tauri::async_runtime::spawn_blocking(|| {
+            const RELEASE_API: &str =
+                "https://api.github.com/repos/jameshyojaelee/FlowCyto/releases/latest";
+            let mut cmd = std::process::Command::new("curl");
+            cmd.args([
+                "-fsSL",
+                "--max-time",
+                "4",
+                "-H",
+                "Accept: application/vnd.github+json",
+                "-H",
+                "User-Agent: FlowCyto-Desktop",
+                RELEASE_API,
+            ]);
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            let Ok(output) = cmd.output() else {
+                return None;
+            };
+            if !output.status.success() {
+                return None;
+            }
+            let Ok(json) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+                return None;
+            };
+            if json.get("draft").and_then(|v| v.as_bool()).unwrap_or(false)
+                || json.get("prerelease").and_then(|v| v.as_bool()).unwrap_or(false)
+            {
+                return None;
+            }
+            json.get("tag_name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .await
+        .map_err(|e| format!("release check failed: {e}"))
+    }
+
+    #[tauri::command]
+    pub fn open_download_page(window: tauri::WebviewWindow) -> Result<(), String> {
+        require_main_window(&window)?;
+        const DOWNLOAD_URL: &str = "https://jameshyojaelee.github.io/FlowCyto/download/";
+        #[cfg(target_os = "macos")]
+        let status = std::process::Command::new("open").arg(DOWNLOAD_URL).spawn();
+        #[cfg(target_os = "windows")]
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "start", "", DOWNLOAD_URL])
+            .spawn();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let status = std::process::Command::new("xdg-open")
+            .arg(DOWNLOAD_URL)
+            .spawn();
+        status.map(|_| ()).map_err(|e| format!("failed to open download page: {e}"))
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1177,6 +1239,8 @@ pub fn run() {
                 commands::open_plot_window,
                 commands::sync_window_state,
                 commands::get_platform_info,
+                commands::check_latest_release,
+                commands::open_download_page,
             ])
             .build(tauri::generate_context!())
             .expect("error while building FlowCyto desktop application");
