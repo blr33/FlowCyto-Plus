@@ -7,16 +7,19 @@ use accel::{bin_2d_parallel_with_options, summarize_fcs31_file, Bin2DResult, Fcs
 use agent_installer::{install_targets_with_context, AgentTarget, InstallReport};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tauri_plugin_dialog::DialogExt;
 use vault::{read_bounded_regular_file, VaultFileEntry, WorkspaceVault};
 use ws_bridge::{
     allowed_origin_patterns, WsBridgeHandle, WsBridgeStatus, DEFAULT_WS_HOST, DEFAULT_WS_PORT,
 };
 
 pub const MAX_OPENED_FILE_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_SAVE_FILE_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_OPEN_PLOT_WINDOWS: usize = 12;
 pub const MAX_PLOT_QUERY_LEN: usize = 2048;
 
@@ -29,6 +32,14 @@ const ALLOWED_PLOT_QUERY_KEYS: &[&str] = &[
 pub struct OpenedFileEntry {
     pub path: String,
     pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedFileResult {
+    pub path: String,
+    pub name: String,
+    pub directory: Option<String>,
 }
 
 fn home_dir_os() -> Option<PathBuf> {
@@ -310,6 +321,125 @@ pub fn is_supported_cytometry_file(path: &Path) -> bool {
         || name.ends_with(".flowcyto")
 }
 
+/// Checks whether a file has a FlowCyto workspace extension that may be overwritten in place
+/// after being opened via OS file association.
+pub fn is_workspace_file(path: &Path) -> bool {
+    let name = match path.file_name().and_then(|s| s.to_str()) {
+        Some(n) => n.to_ascii_lowercase(),
+        None => return false,
+    };
+    name.ends_with(".flowcyto.json") || name.ends_with(".flowcyto")
+}
+
+/// Sanitizes a suggested filename passed to the native OS Save dialog.
+pub fn sanitize_default_save_name(raw: &str) -> String {
+    let base = raw
+        .replace('\0', "")
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches('.')
+        .to_string();
+    if base.is_empty() {
+        "workspace.flowcyto.json".to_string()
+    } else {
+        base
+    }
+}
+
+/// Atomically writes bounded bytes to `target` using a sibling temp file + rename.
+pub fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<SavedFileResult, String> {
+    if (bytes.len() as u64) > MAX_SAVE_FILE_BYTES {
+        return Err(format!(
+            "file exceeds maximum allowed save size of {MAX_SAVE_FILE_BYTES} bytes (got {} bytes)",
+            bytes.len()
+        ));
+    }
+    if target.is_dir() {
+        return Err(format!(
+            "cannot save file over a directory: {}",
+            target.display()
+        ));
+    }
+    let parent = target
+        .parent()
+        .ok_or_else(|| format!("invalid save destination without parent directory: {}", target.display()))?;
+    let canon_parent = fs::canonicalize(parent).map_err(|e| {
+        format!(
+            "save destination directory does not exist or is inaccessible ({}): {e}",
+            parent.display()
+        )
+    })?;
+    if !canon_parent.is_dir() {
+        return Err(format!(
+            "save destination parent is not a directory: {}",
+            canon_parent.display()
+        ));
+    }
+    let file_name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty() && !s.contains('\0'))
+        .ok_or_else(|| format!("invalid save filename: {}", target.display()))?;
+    let final_path = canon_parent.join(file_name);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = canon_parent.join(format!(
+        ".flowcyto-save-{}-{nanos}.tmp",
+        std::process::id()
+    ));
+
+    let write_res = (|| -> Result<(), String> {
+        let mut f = File::create(&tmp_path)
+            .map_err(|e| format!("failed to create temporary save file: {e}"))?;
+        f.write_all(bytes)
+            .map_err(|e| format!("failed to write file bytes: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("failed to flush saved file: {e}"))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, &final_path) {
+        // Fallback on Windows when destination exists and rename cannot replace atomically
+        #[cfg(target_os = "windows")]
+        {
+            if final_path.exists() {
+                if fs::copy(&tmp_path, &final_path).is_ok() {
+                    let _ = fs::remove_file(&tmp_path);
+                } else {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(format!("failed to replace saved file: {err}"));
+                }
+            } else {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("failed to finalize saved file: {err}"));
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("failed to finalize saved file: {err}"));
+        }
+    }
+
+    let resolved = fs::canonicalize(&final_path).unwrap_or(final_path);
+    Ok(SavedFileResult {
+        path: strip_windows_verbatim_prefix(&resolved.display().to_string()),
+        name: file_name.to_string(),
+        directory: Some(strip_windows_verbatim_prefix(
+            &canon_parent.display().to_string(),
+        )),
+    })
+}
+
 pub struct DesktopState {
     ws_bridge: Mutex<Option<WsBridgeHandle>>,
     ws_bridge_error: Mutex<Option<String>>,
@@ -317,6 +447,7 @@ pub struct DesktopState {
     opened_files: Mutex<Vec<PathBuf>>,
     pending_opened_files: Mutex<Vec<PathBuf>>,
     opened_files_drained: AtomicBool,
+    saved_workspace_paths: Mutex<Vec<PathBuf>>,
 }
 
 impl Default for DesktopState {
@@ -328,6 +459,7 @@ impl Default for DesktopState {
             opened_files: Mutex::new(Vec::new()),
             pending_opened_files: Mutex::new(Vec::new()),
             opened_files_drained: AtomicBool::new(false),
+            saved_workspace_paths: Mutex::new(Vec::new()),
         }
     }
 }
@@ -342,6 +474,7 @@ impl DesktopState {
             opened_files: Mutex::new(Vec::new()),
             pending_opened_files: Mutex::new(Vec::new()),
             opened_files_drained: AtomicBool::new(false),
+            saved_workspace_paths: Mutex::new(Vec::new()),
         })
     }
 
@@ -569,6 +702,77 @@ impl DesktopState {
     ) -> Result<Vec<u8>, String> {
         let canon = self.verify_opened_file_allowed(path)?;
         read_allowlisted_regular_file(&canon, max_bytes)
+    }
+
+    /// Allowlists a workspace destination path that the user explicitly picked via the native Save
+    /// dialog so subsequent Ctrl/Cmd+S saves can overwrite that file in place without re-prompting.
+    pub fn allowlist_saved_workspace(&self, path: impl AsRef<Path>) -> Result<PathBuf, String> {
+        let canon = fs::canonicalize(path.as_ref()).map_err(|e| {
+            format!(
+                "failed to canonicalize saved workspace path {}: {e}",
+                path.as_ref().display()
+            )
+        })?;
+        if !canon.is_file() {
+            return Err(format!(
+                "saved workspace path is not a regular file: {}",
+                canon.display()
+            ));
+        }
+        let mut guard = self
+            .saved_workspace_paths
+            .lock()
+            .map_err(|_| "failed to lock saved_workspace_paths state".to_string())?;
+        if !guard.contains(&canon) {
+            guard.push(canon.clone());
+        }
+        Ok(canon)
+    }
+
+    /// Verifies that `path` was previously chosen by the user via the native Save dialog OR
+    /// opened via OS file association as a `.flowcyto.json`/`.flowcyto` workspace file.
+    pub fn verify_writable_workspace_path(&self, path: &str) -> Result<PathBuf, String> {
+        let canon = fs::canonicalize(path)
+            .map_err(|e| format!("workspace path is not accessible ({path}): {e}"))?;
+        if !canon.is_file() {
+            return Err(format!(
+                "workspace path is not a regular file: {}",
+                canon.display()
+            ));
+        }
+        let in_saved = {
+            let guard = self
+                .saved_workspace_paths
+                .lock()
+                .map_err(|_| "failed to lock saved_workspace_paths state".to_string())?;
+            guard.contains(&canon)
+        };
+        if in_saved {
+            return Ok(canon);
+        }
+        let in_opened_workspace = is_workspace_file(&canon) && {
+            let guard = self
+                .opened_files
+                .lock()
+                .map_err(|_| "failed to lock opened_files state".to_string())?;
+            guard.contains(&canon)
+        };
+        if in_opened_workspace {
+            return Ok(canon);
+        }
+        Err(format!(
+            "access denied: workspace path was not chosen via Save dialog or opened as a FlowCyto workspace: {path}"
+        ))
+    }
+
+    /// Writes updated workspace JSON to an allowlisted workspace path.
+    pub fn write_allowlisted_workspace(
+        &self,
+        path: &str,
+        content: &str,
+    ) -> Result<SavedFileResult, String> {
+        let canon = self.verify_writable_workspace_path(path)?;
+        write_bytes_atomic(&canon, content.as_bytes())
     }
 }
 
@@ -1170,6 +1374,103 @@ pub mod commands {
             .spawn();
         status.map(|_| ()).map_err(|e| format!("failed to open download page: {e}"))
     }
+
+    #[tauri::command]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn save_file_dialog(
+        window: tauri::WebviewWindow,
+        app: tauri::AppHandle,
+        state: tauri::State<'_, DesktopState>,
+        default_name: String,
+        content: Vec<u8>,
+        filter_name: Option<String>,
+        extensions: Option<Vec<String>>,
+        initial_dir: Option<String>,
+        remember_workspace: Option<bool>,
+    ) -> Result<Option<SavedFileResult>, String> {
+        require_main_window(&window)?;
+        if (content.len() as u64) > MAX_SAVE_FILE_BYTES {
+            return Err(format!(
+                "file exceeds maximum allowed save size of {MAX_SAVE_FILE_BYTES} bytes"
+            ));
+        }
+
+        let safe_name = sanitize_default_save_name(&default_name);
+        let mut builder = app
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .set_file_name(&safe_name);
+
+        if let Some(dir_str) = initial_dir.as_deref() {
+            let trimmed = dir_str.trim();
+            if !trimmed.is_empty() {
+                let candidate = PathBuf::from(trimmed);
+                if candidate.is_dir() {
+                    builder = builder.set_directory(candidate);
+                }
+            }
+        }
+
+        if let Some(exts) = extensions {
+            let cleaned: Vec<String> = exts
+                .into_iter()
+                .map(|e| e.trim().trim_start_matches('.').to_string())
+                .filter(|e| !e.is_empty() && !e.contains(['/', '\\', '\0']))
+                .collect();
+            if !cleaned.is_empty() {
+                let refs: Vec<&str> = cleaned.iter().map(|s| s.as_str()).collect();
+                let label = filter_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Files");
+                builder = builder.add_filter(label, &refs);
+            }
+        }
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        builder.save_file(move |fp| {
+            let _ = tx.send(fp);
+        });
+
+        let selected = rx
+            .await
+            .map_err(|_| "save file dialog closed unexpectedly".to_string())?;
+        let Some(file_path) = selected else {
+            return Ok(None);
+        };
+        let target = file_path
+            .into_path()
+            .map_err(|e| format!("selected save location is not a local file path: {e}"))?;
+
+        let target_for_write = target.clone();
+        let saved = tauri::async_runtime::spawn_blocking(move || {
+            write_bytes_atomic(&target_for_write, &content)
+        })
+        .await
+        .map_err(|e| format!("failed to join save_file_dialog write task: {e}"))??;
+
+        if remember_workspace.unwrap_or(false) {
+            state.allowlist_saved_workspace(&target)?;
+        }
+
+        Ok(Some(saved))
+    }
+
+    #[tauri::command]
+    pub async fn save_workspace_to_path(
+        window: tauri::WebviewWindow,
+        state: tauri::State<'_, DesktopState>,
+        path: String,
+        content: String,
+    ) -> Result<SavedFileResult, String> {
+        require_main_window(&window)?;
+        let canon = state.verify_writable_workspace_path(&path)?;
+        tauri::async_runtime::spawn_blocking(move || write_bytes_atomic(&canon, content.as_bytes()))
+            .await
+            .map_err(|e| format!("failed to join save_workspace_to_path task: {e}"))?
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1178,6 +1479,7 @@ pub fn run() {
     {
         use tauri::{Emitter, Manager};
         let app = tauri::Builder::default()
+            .plugin(tauri_plugin_dialog::init())
             .manage(DesktopState::default())
             .setup(|app| {
                 let state = app.state::<DesktopState>();
@@ -1248,6 +1550,8 @@ pub fn run() {
                 commands::get_platform_info,
                 commands::check_latest_release,
                 commands::open_download_page,
+                commands::save_file_dialog,
+                commands::save_workspace_to_path,
             ])
             .build(tauri::generate_context!())
             .expect("error while building FlowCyto desktop application");
@@ -1619,6 +1923,7 @@ mod tests {
             opened_files: Mutex::new(Vec::new()),
             pending_opened_files: Mutex::new(Vec::new()),
             opened_files_drained: AtomicBool::new(false),
+            saved_workspace_paths: Mutex::new(Vec::new()),
         };
         assert!(raw_etc_state.open_pinned_vault(false).is_err());
         assert!(raw_etc_state.open_pinned_vault(true).is_err());
@@ -1631,6 +1936,7 @@ mod tests {
             opened_files: Mutex::new(Vec::new()),
             pending_opened_files: Mutex::new(Vec::new()),
             opened_files_drained: AtomicBool::new(false),
+            saved_workspace_paths: Mutex::new(Vec::new()),
         };
         assert!(raw_root_state.open_pinned_vault(false).is_err());
         assert!(raw_root_state.open_pinned_vault(true).is_err());
@@ -1777,5 +2083,63 @@ mod tests {
         }
         let oversized = format!("view=popout&gate={}", "a".repeat(MAX_PLOT_QUERY_LEN));
         assert!(commands::build_plot_window_path(&oversized).is_err());
+    }
+
+    #[test]
+    fn saved_workspace_allowlist_and_atomic_write_enforce_security_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let chosen_ws = dir.path().join("experiment1.flowcyto.json");
+        let opened_ws = dir.path().join("opened.flowcyto.json");
+        let opened_fcs = dir.path().join("sample.fcs");
+        let unallowlisted = dir.path().join("other.flowcyto.json");
+
+        fs::write(&opened_ws, b"{\"v\":1}").unwrap();
+        fs::write(&opened_fcs, b"FCS3.1").unwrap();
+        fs::write(&unallowlisted, b"{\"secret\":true}").unwrap();
+
+        assert_eq!(
+            sanitize_default_save_name("../dir/nested/exp1.flowcyto.json"),
+            "exp1.flowcyto.json"
+        );
+        assert_eq!(sanitize_default_save_name("   "), "workspace.flowcyto.json");
+
+        // Atomic write creates target file without leaving temp artifacts behind
+        let initial = write_bytes_atomic(&chosen_ws, b"{\"schema\":1}").unwrap();
+        assert_eq!(initial.name, "experiment1.flowcyto.json");
+        assert!(initial.directory.is_some());
+        assert_eq!(fs::read_to_string(&chosen_ws).unwrap(), "{\"schema\":1}");
+        let leftover_tmps: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".flowcyto-save-"))
+            .collect();
+        assert!(leftover_tmps.is_empty());
+
+        let state = DesktopState::default();
+
+        // Arbitrary un-allowlisted paths MUST be rejected
+        assert!(state
+            .write_allowlisted_workspace(&unallowlisted.display().to_string(), "{}")
+            .is_err());
+
+        // Allowlisting a user-chosen save path permits in-place overwrite
+        state.allowlist_saved_workspace(&chosen_ws).unwrap();
+        let updated = state
+            .write_allowlisted_workspace(&chosen_ws.display().to_string(), "{\"schema\":2}")
+            .unwrap();
+        assert_eq!(updated.name, "experiment1.flowcyto.json");
+        assert_eq!(fs::read_to_string(&chosen_ws).unwrap(), "{\"schema\":2}");
+
+        // Opening a .flowcyto.json via OS open permits in-place overwrite, while .fcs does NOT
+        state.allowlist_opened_file(&opened_ws).unwrap();
+        state.allowlist_opened_file(&opened_fcs).unwrap();
+        assert!(state
+            .write_allowlisted_workspace(&opened_ws.display().to_string(), "{\"v\":2}")
+            .is_ok());
+        assert_eq!(fs::read_to_string(&opened_ws).unwrap(), "{\"v\":2}");
+        assert!(state
+            .write_allowlisted_workspace(&opened_fcs.display().to_string(), "OVERWRITE")
+            .is_err());
+        assert_eq!(fs::read_to_string(&opened_fcs).unwrap(), "FCS3.1");
     }
 }

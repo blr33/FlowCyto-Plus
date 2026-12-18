@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, type ReactNode } from 'react';
 import type { FcsDataset } from '@flowcyto/cyto-core';
+import { saveFileDialog } from '../store/desktop';
 const paths = {
   canvas: 'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
   layout: 'M3 3h18v18H3zM3 10h18M13 10v11',
@@ -178,7 +179,140 @@ export function Modal({
     </div>
   );
 }
-export function save(name: string, content: string | Uint8Array, type = 'application/octet-stream') {
+export interface FileSystemWritableFileStreamLike {
+  write(data: Blob | Uint8Array | string): Promise<void>;
+  close(): Promise<void>;
+}
+
+export interface FileSystemFileHandleLike {
+  name: string;
+  createWritable(): Promise<FileSystemWritableFileStreamLike>;
+}
+
+type ShowSaveFilePickerFn = (options?: {
+  suggestedName?: string;
+  types?: Array<{ description?: string; accept: Record<string, string[]> }>;
+}) => Promise<FileSystemFileHandleLike>;
+
+export type SaveOutcome = {
+  status: 'saved' | 'cancelled';
+  name: string;
+  path?: string;
+  directory?: string;
+  handle?: FileSystemFileHandleLike;
+};
+
+export type SaveOptions = {
+  initialDir?: string;
+  rememberWorkspace?: boolean;
+};
+
+function inferFileFilter(
+  name: string,
+): { filterName: string; extensions: string[]; accept: Record<string, string[]> } | undefined {
+  const lower = name.toLowerCase();
+  if (lower.endsWith('.flowcyto.json')) {
+    return {
+      filterName: 'FlowCyto Workspace',
+      extensions: ['json'],
+      accept: { 'application/json': ['.flowcyto.json', '.json'] },
+    };
+  }
+  if (lower.endsWith('.json')) {
+    return {
+      filterName: 'JSON File',
+      extensions: ['json'],
+      accept: { 'application/json': ['.json'] },
+    };
+  }
+  if (lower.endsWith('.wsp')) {
+    return {
+      filterName: 'FlowJo Workspace',
+      extensions: ['wsp'],
+      accept: { 'application/xml': ['.wsp'] },
+    };
+  }
+  if (lower.endsWith('.xml')) {
+    return {
+      filterName: 'Gating-ML XML',
+      extensions: ['xml'],
+      accept: { 'application/xml': ['.xml'] },
+    };
+  }
+  if (lower.endsWith('.csv')) {
+    return {
+      filterName: 'CSV Table',
+      extensions: ['csv'],
+      accept: { 'text/csv': ['.csv'] },
+    };
+  }
+  if (lower.endsWith('.pzfx')) {
+    return {
+      filterName: 'GraphPad Prism',
+      extensions: ['pzfx'],
+      accept: { 'application/xml': ['.pzfx'] },
+    };
+  }
+  if (lower.endsWith('.svg')) {
+    return {
+      filterName: 'SVG Vector',
+      extensions: ['svg'],
+      accept: { 'image/svg+xml': ['.svg'] },
+    };
+  }
+  if (lower.endsWith('.pdf')) {
+    return {
+      filterName: 'PDF Document',
+      extensions: ['pdf'],
+      accept: { 'application/pdf': ['.pdf'] },
+    };
+  }
+  if (lower.endsWith('.png')) {
+    return {
+      filterName: 'PNG Image',
+      extensions: ['png'],
+      accept: { 'image/png': ['.png'] },
+    };
+  }
+  if (lower.endsWith('.zip')) {
+    return {
+      filterName: 'ZIP Archive',
+      extensions: ['zip'],
+      accept: { 'application/zip': ['.zip'] },
+    };
+  }
+  if (lower.endsWith('.r')) {
+    return {
+      filterName: 'R Script',
+      extensions: ['R'],
+      accept: { 'text/plain': ['.R'] },
+    };
+  }
+  if (lower.endsWith('.md')) {
+    return {
+      filterName: 'Markdown',
+      extensions: ['md'],
+      accept: { 'text/markdown': ['.md'] },
+    };
+  }
+  return undefined;
+}
+
+export async function writeToFileHandle(
+  handle: FileSystemFileHandleLike,
+  content: string | Uint8Array,
+  type = 'application/octet-stream',
+): Promise<void> {
+  const writable = await handle.createWritable();
+  try {
+    const blob = new Blob([typeof content === 'string' ? content : Uint8Array.from(content)], { type });
+    await writable.write(blob);
+  } finally {
+    await writable.close();
+  }
+}
+
+function downloadFallback(name: string, content: string | Uint8Array, type = 'application/octet-stream') {
   const url = URL.createObjectURL(
     new Blob([typeof content === 'string' ? content : Uint8Array.from(content)], { type }),
   );
@@ -187,4 +321,68 @@ export function save(name: string, content: string | Uint8Array, type = 'applica
   a.download = name;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 30000);
+}
+
+export async function save(
+  name: string,
+  content: string | Uint8Array,
+  type = 'application/octet-stream',
+  options?: SaveOptions,
+): Promise<SaveOutcome> {
+  const filter = inferFileFilter(name);
+
+  if (typeof window !== 'undefined' && window.__TAURI__) {
+    const bytes = typeof content === 'string' ? new TextEncoder().encode(content) : Uint8Array.from(content);
+    const saved = await saveFileDialog({
+      defaultName: name,
+      content: bytes,
+      filterName: filter?.filterName,
+      extensions: filter?.extensions,
+      initialDir: options?.initialDir,
+      rememberWorkspace: options?.rememberWorkspace,
+    });
+    if (saved === null) return { status: 'cancelled', name };
+    if (saved && typeof saved === 'object' && 'path' in saved && typeof saved.path === 'string') {
+      return {
+        status: 'saved',
+        name: saved.name || name,
+        path: saved.path,
+        directory: saved.directory ?? undefined,
+      };
+    }
+    downloadFallback(name, content, type);
+    return { status: 'saved', name };
+  }
+
+  const picker =
+    typeof window !== 'undefined'
+      ? (window as Window & { showSaveFilePicker?: ShowSaveFilePickerFn }).showSaveFilePicker
+      : undefined;
+  const isAutomatedNativePicker =
+    typeof navigator !== 'undefined' &&
+    Boolean(navigator.webdriver) &&
+    typeof picker === 'function' &&
+    Function.prototype.toString.call(picker).includes('[native code]');
+
+  if (typeof picker === 'function' && !isAutomatedNativePicker) {
+    try {
+      const handle = await picker({
+        suggestedName: name,
+        types: filter ? [{ description: filter.filterName, accept: filter.accept }] : undefined,
+      });
+      await writeToFileHandle(handle, content, type);
+      return { status: 'saved', name: handle.name || name, handle };
+    } catch (err) {
+      const errName = err && typeof err === 'object' && 'name' in err ? String((err as { name?: string }).name) : '';
+      if (errName === 'AbortError') return { status: 'cancelled', name };
+      if (['SecurityError', 'NotAllowedError', 'TypeError'].includes(errName)) {
+        downloadFallback(name, content, type);
+        return { status: 'saved', name };
+      }
+      throw err;
+    }
+  }
+
+  downloadFallback(name, content, type);
+  return { status: 'saved', name };
 }

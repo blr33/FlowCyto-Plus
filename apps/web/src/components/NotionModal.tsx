@@ -209,7 +209,7 @@ export function NotionModal({ close }: { close: () => void }) {
           type="button"
           data-testid="notion-download-md"
           disabled={!report.value}
-          onClick={() => report.value && save('flowcyto-notion-report.md', report.value.markdown, 'text/markdown')}
+          onClick={() => report.value && void save('flowcyto-notion-report.md', report.value.markdown, 'text/markdown')}
         >
           Download .md
         </button>
@@ -224,7 +224,7 @@ export function NotionModal({ close }: { close: () => void }) {
                 ? { ...report.value.pagePayload, remainingChunks: report.value.remainingChunks }
                 : report.value.pagePayload
               : { title: report.value.title, blocks: report.value.blocks };
-            save('flowcyto-notion-blocks.json', JSON.stringify(jsonPayload, null, 2), 'application/json');
+            void save('flowcyto-notion-blocks.json', JSON.stringify(jsonPayload, null, 2), 'application/json');
           }}
         >
           Download .notion.json

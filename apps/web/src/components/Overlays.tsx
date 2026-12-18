@@ -48,7 +48,18 @@ export function Overlays() {
     ...(isLocal
       ? [{ section: 'Actions', label: 'Add Samples to Current Workspace', run: () => s.openImport('append') }]
       : []),
-    { section: 'Actions', label: 'Save Workspace (.flowcyto.json)', hint: MOD_KEY + 'S', run: s.saveWorkspaceFile },
+    {
+      section: 'Actions',
+      label: 'Save Workspace (.flowcyto.json)',
+      hint: MOD_KEY + 'S',
+      run: () => void s.saveWorkspaceFile(false),
+    },
+    {
+      section: 'Actions',
+      label: 'Save Workspace As… (.flowcyto.json)',
+      hint: '⇧' + MOD_KEY + 'S',
+      run: () => void s.saveWorkspaceFile(true),
+    },
     { section: 'Actions', label: 'Auto-Gate', run: s.propose },
     { section: 'Actions', label: 'Import / Migrate', run: () => s.openImport('replace') },
     { section: 'Actions', label: 'Swap X and Y axes', hint: 'X', run: s.swapAxes },
@@ -467,7 +478,7 @@ export function Overlays() {
           <div className="guideCard">
             <strong>1. Load Data &amp; Workspaces</strong>
             <span>
-              Click <b>Open / New</b> ({mod}O) or drag <code>.fcs</code>, <code>.lmd</code>, <code>.acs</code>, FlowJo <code>.wsp</code>, or <code>.flowcyto.json</code> anywhere. Use <b>+ Add</b> in Samples to append tubes, and <b>Save</b> ({mod}S) anytime.
+              Click <b>Open / New</b> ({mod}O) or drag <code>.fcs</code>, <code>.lmd</code>, <code>.acs</code>, FlowJo <code>.wsp</code>, or <code>.flowcyto.json</code> anywhere. Use <b>+ Add</b> in Samples to append tubes, and <b>Save</b> ({mod}S) or <b>Save As…</b> (⇧{mod}S) to save straight into your project folder.
             </span>
             <button
               type="button"

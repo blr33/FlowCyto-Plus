@@ -11,11 +11,11 @@ import {
   notionEmbed,
   onSyncConflict,
 } from './windowManager';
-import { watchFiles, openedFile, type OpenedFile } from './desktop';
+import { watchFiles, openedFile, saveWorkspaceToPath, type OpenedFile } from './desktop';
 import { linked, mergeGates, partition, replaceGate } from './gates';
 import { snapshot, studioKey, viewKey, type Layout } from './model';
 import { isGateDragging, nudge } from '../components/plots/GateOverlay';
-import { save } from '../components/UI';
+import { save, writeToFileHandle, type FileSystemFileHandleLike } from '../components/UI';
 import { run, useResult } from './compute';
 
 export const tabs = {
@@ -446,22 +446,83 @@ export function useWorkspace() {
     setHighlight(undefined);
   }
   const workspace = () => snapshot(study, index, exclude, gateId, view, disabledComp);
+  const [savedTarget, setSavedTarget] = useState<{
+    name: string;
+    path?: string;
+    directory?: string;
+    handle?: FileSystemFileHandleLike;
+  } | null>(null);
+  const savedTargetRef = useRef(savedTarget);
+  savedTargetRef.current = savedTarget;
+  const savingWorkspaceRef = useRef(false);
   const markSaved = () => {
     if (getState() === shared) update({ dirty: false });
   };
-  const saveWorkspaceFile = () => {
+  const saveWorkspaceFile = async (saveAs = false) => {
+    if (savingWorkspaceRef.current) return;
+    savingWorkspaceRef.current = true;
+    const originState = getState();
     try {
-      const fileName =
-        study.fixture === 'local' ? 'workspace.flowcyto.json' : study.fixture + '.flowcyto.json';
-      save(fileName, c.serializeWorkspaceJson(workspace()), 'application/json');
-      markSaved();
-      notify(
-        study.fixture === 'local'
-          ? 'Saved ' + fileName + ' (reopen together with your original .fcs files)'
-          : 'Saved ' + fileName,
-      );
+      const json = c.serializeWorkspaceJson(workspace());
+      const currentTarget = savedTargetRef.current;
+      const defaultName =
+        currentTarget?.name ??
+        (study.fixture === 'local' ? 'workspace.flowcyto.json' : study.fixture + '.flowcyto.json');
+      const formatNotice = (name: string, directory?: string) => {
+        const folder = directory ? directory.split(/[\\/]/).filter(Boolean).at(-1) : undefined;
+        const label = folder ? `${name} in ${folder}` : name;
+        return study.fixture === 'local'
+          ? `Saved ${label} (reopen together with your original .fcs files)`
+          : `Saved ${label}`;
+      };
+
+      if (!saveAs && currentTarget) {
+        if (typeof window !== 'undefined' && window.__TAURI__ && currentTarget.path) {
+          try {
+            const res = await saveWorkspaceToPath(currentTarget.path, json);
+            const nextTarget = {
+              name: res.name || currentTarget.name,
+              path: res.path,
+              directory: res.directory ?? currentTarget.directory,
+            };
+            setSavedTarget(nextTarget);
+            if (getState() === originState) update({ dirty: false });
+            notify(formatNotice(nextTarget.name, nextTarget.directory));
+            return;
+          } catch {
+            // File may have been moved/deleted or is no longer allowlisted; fall through to Save As dialog.
+          }
+        } else if (currentTarget.handle) {
+          try {
+            await writeToFileHandle(currentTarget.handle, json, 'application/json');
+            if (getState() === originState) update({ dirty: false });
+            notify(formatNotice(currentTarget.name));
+            return;
+          } catch {
+            // Handle permission expired or file moved; fall through to Save As picker.
+          }
+        }
+      }
+
+      const outcome = await save(defaultName, json, 'application/json', {
+        initialDir: currentTarget?.directory,
+        rememberWorkspace: true,
+      });
+      if (outcome.status === 'cancelled') return;
+      if (outcome.path || outcome.handle) {
+        setSavedTarget({
+          name: outcome.name,
+          path: outcome.path,
+          directory: outcome.directory,
+          handle: outcome.handle,
+        });
+      }
+      if (getState() === originState) update({ dirty: false });
+      notify(formatNotice(outcome.name, outcome.directory));
     } catch (e) {
       notify('Could not save workspace: ' + (e instanceof Error ? e.message : String(e)), 'error');
+    } finally {
+      savingWorkspaceRef.current = false;
     }
   };
   const setSampleRole = (sampleIndex: number, role: Study['samples'][number]['role']) => {
@@ -543,6 +604,7 @@ export function useWorkspace() {
       const seq = ++loadSeq.current;
       const next = await run('fixture', name);
       if (seq !== loadSeq.current) return;
+      setSavedTarget(null);
       change(next);
     });
   const trees = () => study.samples.map((s) => s.gates);
@@ -761,6 +823,7 @@ export function useWorkspace() {
     input: Parameters<typeof jobs.migrate>[0],
     source?: c.MigrationSourceType,
     mode: 'replace' | 'append' = 'replace',
+    openedWorkspaceTarget?: { name: string; path: string; directory?: string },
   ) {
     const seq = ++loadSeq.current;
     const origin = study;
@@ -778,6 +841,9 @@ export function useWorkspace() {
       return;
     }
     const keepDirty = effectiveMode === 'append' || (isMetaOnly && !isFlowcytoSaved);
+    if (effectiveMode === 'replace') {
+      setSavedTarget(openedWorkspaceTarget ?? null);
+    }
     change(res.study, res.current, false, keepDirty);
     setDialog(null);
     setTab('canvas');
@@ -800,7 +866,17 @@ export function useWorkspace() {
     });
   const openFiles = useRef((_: OpenedFile[]) => {});
   openFiles.current = (entries) =>
-    void task(async () => importFiles(await Promise.all(entries.map(openedFile))));
+    void task(async () => {
+      const wsEntry = entries.find((e) => /\.(flowcyto\.json|flowcyto)$/i.test(e.name));
+      const openedWorkspaceTarget = wsEntry
+        ? {
+            name: wsEntry.name,
+            path: wsEntry.path,
+            directory: wsEntry.path.replace(/[\\/][^\\/]+$/, '') || undefined,
+          }
+        : undefined;
+      await importFiles(await Promise.all(entries.map(openedFile)), undefined, 'replace', openedWorkspaceTarget);
+    });
   useEffect(() => {
     if (!popout && window.__TAURI__) return watchFiles((files) => openFiles.current(files), notify);
     return undefined;
@@ -1058,7 +1134,7 @@ export function useWorkspace() {
     }
     if (!dialog && !popout && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
       e.preventDefault();
-      saveWorkspaceFile();
+      void saveWorkspaceFile(e.shiftKey);
       return;
     }
     if (!popout && (e.metaKey || e.ctrlKey) && e.key === '\\') {
@@ -1175,6 +1251,9 @@ export function useWorkspace() {
     workspace,
     markSaved,
     saveWorkspaceFile,
+    savedLocation: savedTarget
+      ? { name: savedTarget.name, path: savedTarget.path, directory: savedTarget.directory }
+      : null,
     removeSample,
     setSampleRole,
     importMode,

@@ -671,9 +671,12 @@ test('native file startup and Finder events, vault round trip and installer prev
   const bytes = Array.from(Object.values(generatePbmcStarterBundle(240).files)[0]);
   await page.addInitScript((bytes) => {
     let saved: unknown;
+    let cancelNextSave = true;
     const calls: string[] = [];
+    const saveCalls: Array<{ command: string; args: Record<string, unknown> }> = [];
     Object.assign(window, {
       calls,
+      saveCalls,
       __TAURI__: {
         core: {
           invoke: async (command: string, args: Record<string, unknown>) => {
@@ -688,6 +691,27 @@ test('native file startup and Finder events, vault round trip and installer prev
             if (command === 'get_platform_info') return { os: 'macos', nodeAvailable: true, nodePath: '/opt/homebrew/bin/node' };
             if (command === 'check_latest_release') return 'v9.9.9';
             if (command === 'open_download_page') return null;
+            if (command === 'save_file_dialog') {
+              saveCalls.push({ command, args });
+              if (cancelNextSave) {
+                cancelNextSave = false;
+                return null;
+              }
+              const targetName = args.initialDir ? 'exp1-copy.flowcyto.json' : 'exp1.flowcyto.json';
+              return {
+                path: '/projects/exp1/' + targetName,
+                name: targetName,
+                directory: '/projects/exp1',
+              };
+            }
+            if (command === 'save_workspace_to_path') {
+              saveCalls.push({ command, args });
+              return {
+                path: String(args.path),
+                name: String(args.path).split('/').at(-1) ?? 'exp1.flowcyto.json',
+                directory: '/projects/exp1',
+              };
+            }
           },
         },
         event: {
@@ -717,6 +741,37 @@ test('native file startup and Finder events, vault round trip and installer prev
   await expect(id('gate-count')).toHaveText('240');
   await expect(page.getByLabel('X channel')).toHaveValue('FSC-A');
   await expect(page.getByLabel('Y channel')).toHaveValue('SSC-A');
+  await id('exclude-qc').check();
+  await expect(id('header-save-workspace').locator('.dirtyDot')).toBeVisible();
+  // First click simulates user cancelling the OS Save dialog: dirty dot must remain visible
+  await id('header-save-workspace').click();
+  await expect(id('header-save-workspace').locator('.dirtyDot')).toBeVisible();
+  // Second click chooses /projects/exp1/exp1.flowcyto.json: clears dirty dot and remembers path
+  await id('header-save-workspace').click();
+  await expect(id('header-save-workspace').locator('.dirtyDot')).toHaveCount(0);
+  await expect(id('sidebar-saved-location')).toContainText('exp1.flowcyto.json');
+  // Subsequent Save overwrites in place via save_workspace_to_path without re-opening the Save dialog
+  await id('exclude-qc').uncheck();
+  await expect(id('header-save-workspace').locator('.dirtyDot')).toBeVisible();
+  await id('header-save-workspace').click();
+  await expect(id('header-save-workspace').locator('.dirtyDot')).toHaveCount(0);
+  // Save As opens save_file_dialog again seeded with the remembered folder and filename
+  await id('header-save-menu').click();
+  await expect(id('header-save-dropdown')).toBeVisible();
+  await id('header-save-as').click();
+  await expect(id('sidebar-saved-location')).toContainText('exp1-copy.flowcyto.json');
+  const saveLog = await page.evaluate(
+    () => (window as unknown as { saveCalls: Array<{ command: string; args: Record<string, unknown> }> }).saveCalls,
+  );
+  expect(saveLog.map((entry) => entry.command)).toEqual([
+    'save_file_dialog',
+    'save_file_dialog',
+    'save_workspace_to_path',
+    'save_file_dialog',
+  ]);
+  expect(saveLog[2].args.path).toBe('/projects/exp1/exp1.flowcyto.json');
+  expect(saveLog[3].args.initialDir).toBe('/projects/exp1');
+  expect(saveLog[3].args.defaultName).toBe('exp1.flowcyto.json');
   await id('exclude-qc').check();
   await id('import-migrate').click();
   await page.getByRole('button', { name: 'Save to Vault' }).click();
@@ -821,4 +876,74 @@ test('traps modal focus, restores the trigger and recalls QC-filtered console st
   await expect(input).toHaveValue('');
   await page.getByLabel('Raw JSON').check();
   await expect(page.locator('.answer pre')).toContainText('"count": 11100');
+});
+
+test('web Save and Save As use File System Access picker when supported and handle cancel cleanly', async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    let pickCount = 0;
+    const writes: Array<{ name: string; bytes: number }> = [];
+    const suggestedNames: string[] = [];
+    Object.assign(window, {
+      __pickerWrites: writes,
+      __pickerSuggested: suggestedNames,
+      showSaveFilePicker: async (opts?: { suggestedName?: string }) => {
+        pickCount += 1;
+        suggestedNames.push(opts?.suggestedName ?? '');
+        if (pickCount === 1) {
+          throw new DOMException('The user aborted a request.', 'AbortError');
+        }
+        const chosenName = pickCount === 2 ? 'my-panel.flowcyto.json' : 'my-panel-v2.flowcyto.json';
+        return {
+          name: chosenName,
+          createWritable: async () => ({
+            write: async (data: Blob | Uint8Array | string) => {
+              const size =
+                typeof data === 'string'
+                  ? data.length
+                  : data instanceof Blob
+                    ? data.size
+                    : data.byteLength;
+              writes.push({ name: chosenName, bytes: size });
+            },
+            close: async () => {},
+          }),
+        };
+      },
+    });
+  });
+  await page.reload();
+  const id = (key: string) => page.getByTestId(key);
+  await id('exclude-qc').check();
+  await expect(id('header-save-workspace').locator('.dirtyDot')).toBeVisible();
+  // First Save cancels in picker -> dirty dot remains
+  await id('header-save-workspace').click();
+  await expect(id('header-save-workspace').locator('.dirtyDot')).toBeVisible();
+  // Second Save picks my-panel.flowcyto.json -> dirty clears and sidebar shows filename
+  await id('header-save-workspace').click();
+  await expect(id('header-save-workspace').locator('.dirtyDot')).toHaveCount(0);
+  await expect(id('sidebar-saved-location')).toContainText('my-panel.flowcyto.json');
+  // Third Save after editing writes straight to the remembered handle without re-prompting
+  await id('exclude-qc').uncheck();
+  await id('header-save-workspace').click();
+  await expect(id('header-save-workspace').locator('.dirtyDot')).toHaveCount(0);
+  // Save As opens picker again with remembered suggestedName
+  await id('sidebar-save-as').click();
+  await expect(id('sidebar-saved-location')).toContainText('my-panel-v2.flowcyto.json');
+  const summary = await page.evaluate(() => ({
+    suggested: (window as unknown as { __pickerSuggested: string[] }).__pickerSuggested,
+    writes: (window as unknown as { __pickerWrites: Array<{ name: string; bytes: number }> }).__pickerWrites,
+  }));
+  expect(summary.suggested).toEqual([
+    'pbmc.flowcyto.json',
+    'pbmc.flowcyto.json',
+    'my-panel.flowcyto.json',
+  ]);
+  expect(summary.writes.map((w) => w.name)).toEqual([
+    'my-panel.flowcyto.json',
+    'my-panel.flowcyto.json',
+    'my-panel-v2.flowcyto.json',
+  ]);
+  expect(summary.writes.every((w) => w.bytes > 100)).toBe(true);
 });

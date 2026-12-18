@@ -176,28 +176,38 @@ export function StatsAndAssaysView() {
       ],
     });
   const exports = {
-    'Tidy CSV': async () => save('populations.csv', await run('csv', data, rows, activeChannel)),
-    'GraphPad Prism': async () =>
-      save(
+    'Tidy CSV': async () => {
+      await save('populations.csv', await run('csv', data, rows, activeChannel), 'text/csv');
+    },
+    'GraphPad Prism': async () => {
+      await save(
         'populations.pzfx',
         c.exportPrismPzfx([
           { groupName: 'Samples', samples: [{ sampleName: data.sampleName, stats: rows }] },
         ]),
-      ),
-    'Python AnnData / FlowKit': async () =>
-      save('flowcyto-python.zip', await run('python', data, s.sample.raw, wsp())),
-    'R flowCore': async () =>
-      save(
+        'application/xml',
+      );
+    },
+    'Python AnnData / FlowKit': async () => {
+      await save('flowcyto-python.zip', await run('python', data, s.sample.raw, wsp()), 'application/zip');
+    },
+    'R flowCore': async () => {
+      await save(
         'flowCore.R',
         c.exportRFlowCoreScript(data, {
           fcsFileName: s.sample.raw.sampleName.replace(/[^a-zA-Z0-9_. -]/g, '_'),
         }),
-      ),
-    'FlowJo .wsp': async () => save('workspace.wsp', wsp()),
-    'Gating-ML 2.0': async () => save('gates.xml', c.writeGatingMl(gates, study.workspace.transforms)),
+        'text/plain',
+      );
+    },
+    'FlowJo .wsp': async () => {
+      await save('workspace.wsp', wsp(), 'application/xml');
+    },
+    'Gating-ML 2.0': async () => {
+      await save('gates.xml', c.writeGatingMl(gates, study.workspace.transforms), 'application/xml');
+    },
     '.flowcyto.json': async () => {
-      save('workspace.flowcyto.json', c.serializeWorkspaceJson(s.workspace()));
-      s.markSaved();
+      await s.saveWorkspaceFile(true);
     },
   };
   return (
@@ -224,9 +234,10 @@ export function StatsAndAssaysView() {
                 disabled={!group.value}
                 onClick={() =>
                   s.task(async () => {
-                    save(
+                    await save(
                       'group.' + (format === 'csv' ? 'csv' : 'pzfx'),
                       await run('batchExport', group.value!, format),
+                      format === 'csv' ? 'text/csv' : 'application/xml',
                     );
                   })
                 }

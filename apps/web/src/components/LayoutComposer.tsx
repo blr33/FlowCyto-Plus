@@ -219,7 +219,7 @@ export function LayoutComposer() {
   function download(format: 'svg' | 'pdf') {
     void s.task(async () => {
       const { file } = await run('figure', study.samples, layout!, exclude, format, exportConfig);
-      save('figure.' + format, file!, format === 'svg' ? 'image/svg+xml' : 'application/pdf');
+      await save('figure.' + format, file!, format === 'svg' ? 'image/svg+xml' : 'application/pdf');
     });
   }
 
@@ -253,7 +253,7 @@ export function LayoutComposer() {
           canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('PNG encoding failed'))), 'image/png'),
         );
         const bytes = new Uint8Array(await pngBlob.arrayBuffer());
-        save(`figure-${widthMm}mm-300dpi.png`, bytes, 'image/png');
+        await save(`figure-${widthMm}mm-300dpi.png`, bytes, 'image/png');
       } finally {
         URL.revokeObjectURL(svgUrl);
       }

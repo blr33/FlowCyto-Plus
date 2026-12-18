@@ -112,11 +112,31 @@ function NotionEmbedView() {
 function Studio() {
   const s = useWorkspace();
   const [draggingFiles, setDraggingFiles] = useState(false);
+  const [saveMenuOpen, setSaveMenuOpen] = useState(false);
+  const saveMenuRef = useRef<HTMLDivElement>(null);
   const dragDepth = useRef(0);
 
   useEffect(() => {
     document.documentElement.dataset.theme = s.light ? 'light' : 'dark';
   }, [s.light]);
+
+  useEffect(() => {
+    if (!saveMenuOpen) return undefined;
+    const onPointerDown = (e: PointerEvent) => {
+      if (saveMenuRef.current && !saveMenuRef.current.contains(e.target as Node)) {
+        setSaveMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSaveMenuOpen(false);
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [saveMenuOpen]);
 
   useEffect(() => {
     dragDepth.current = 0;
@@ -249,18 +269,80 @@ function Studio() {
                     <Icon name="folder" size={14} />
                     <span>Open / New</span>
                   </button>
-                  <button
-                    type="button"
-                    className="headerSaveBtn"
-                    data-testid="header-save-workspace"
-                    aria-label={s.dirty ? 'Save workspace (unsaved changes)' : 'Save workspace'}
-                    title={`Save workspace as .flowcyto.json (${MOD_KEY}S)`}
-                    onClick={() => s.saveWorkspaceFile()}
-                  >
-                    <Icon name="save" size={14} />
-                    <span>Save</span>
-                    {s.dirty && <span className="dirtyDot" aria-hidden>•</span>}
-                  </button>
+                  <div className="headerSaveGroup" ref={saveMenuRef}>
+                    <button
+                      type="button"
+                      className="headerSaveBtn"
+                      data-testid="header-save-workspace"
+                      aria-label={s.dirty ? 'Save workspace (unsaved changes)' : 'Save workspace'}
+                      title={
+                        s.savedLocation
+                          ? `Save to ${s.savedLocation.path ?? s.savedLocation.name} (${MOD_KEY}S)`
+                          : `Save workspace — choose folder & filename (${MOD_KEY}S)`
+                      }
+                      onClick={() => {
+                        setSaveMenuOpen(false);
+                        void s.saveWorkspaceFile(false);
+                      }}
+                    >
+                      <Icon name="save" size={14} />
+                      <span>Save</span>
+                      {s.dirty && <span className="dirtyDot" aria-hidden>•</span>}
+                    </button>
+                    <button
+                      type="button"
+                      className="headerSaveCaret"
+                      data-testid="header-save-menu"
+                      aria-label="Save options"
+                      aria-haspopup="menu"
+                      aria-expanded={saveMenuOpen}
+                      title={`Save As… — choose folder & filename (⇧${MOD_KEY}S)`}
+                      onClick={() => setSaveMenuOpen((open) => !open)}
+                    >
+                      <Icon name="down" size={11} />
+                    </button>
+                    {saveMenuOpen && (
+                      <div className="headerSaveMenu card" role="menu" data-testid="header-save-dropdown">
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="headerSaveMenuItem"
+                          data-testid="header-save-direct"
+                          onClick={() => {
+                            setSaveMenuOpen(false);
+                            void s.saveWorkspaceFile(false);
+                          }}
+                        >
+                          <span className="headerSaveMenuRow">
+                            <strong>Save</strong>
+                            <code>{MOD_KEY}S</code>
+                          </span>
+                          <span
+                            className="headerSaveMenuSub"
+                            title={s.savedLocation?.path ?? s.savedLocation?.name}
+                          >
+                            {s.savedLocation ? s.savedLocation.name : 'Choose folder & filename…'}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="headerSaveMenuItem"
+                          data-testid="header-save-as"
+                          onClick={() => {
+                            setSaveMenuOpen(false);
+                            void s.saveWorkspaceFile(true);
+                          }}
+                        >
+                          <span className="headerSaveMenuRow">
+                            <strong>Save As…</strong>
+                            <code>⇧{MOD_KEY}S</code>
+                          </span>
+                          <span className="headerSaveMenuSub">Choose a new folder &amp; filename</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
                   <button
                     type="button"
                     className="headerAiBtn"

@@ -72,9 +72,30 @@ export async function openDownloadPage(): Promise<void> {
 }
 
 export type OpenedFile = { path: string; name: string };
+export type SavedFileResult = { path: string; name: string; directory?: string | null };
 export async function invoke<T>(command: string, args: Record<string, unknown> = {}): Promise<T> {
   if (!window.__TAURI__) throw Error('Desktop command unavailable');
   return (await window.__TAURI__.core.invoke(command, args)) as T;
+}
+export async function saveFileDialog(args: {
+  defaultName: string;
+  content: Uint8Array;
+  filterName?: string;
+  extensions?: string[];
+  initialDir?: string;
+  rememberWorkspace?: boolean;
+}): Promise<SavedFileResult | null | undefined> {
+  return invoke<SavedFileResult | null | undefined>('save_file_dialog', {
+    defaultName: args.defaultName,
+    content: Array.from(args.content),
+    filterName: args.filterName,
+    extensions: args.extensions,
+    initialDir: args.initialDir,
+    rememberWorkspace: args.rememberWorkspace,
+  });
+}
+export async function saveWorkspaceToPath(path: string, content: string): Promise<SavedFileResult> {
+  return invoke<SavedFileResult>('save_workspace_to_path', { path, content });
 }
 export async function openedFile({ name, path }: OpenedFile) {
   const bytes = await invoke<number[] | ArrayBuffer>('read_opened_file', { path });

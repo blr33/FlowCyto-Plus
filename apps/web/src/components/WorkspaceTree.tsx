@@ -89,12 +89,35 @@ export function WorkspaceTree() {
             type="button"
             className="wsActionBtn"
             data-testid="sidebar-save"
-            title={`Save current workspace as .flowcyto.json (${MOD_KEY}S)`}
-            onClick={() => s.saveWorkspaceFile()}
+            title={
+              s.savedLocation
+                ? `Save to ${s.savedLocation.path ?? s.savedLocation.name} (${MOD_KEY}S)`
+                : `Save current workspace — choose folder & filename (${MOD_KEY}S)`
+            }
+            onClick={() => void s.saveWorkspaceFile(false)}
           >
             <Icon name="save" size={13} /> Save
           </button>
+          <button
+            type="button"
+            className="wsActionBtn wsSaveAsBtn"
+            data-testid="sidebar-save-as"
+            title={`Save As… — choose folder & filename (⇧${MOD_KEY}S)`}
+            onClick={() => void s.saveWorkspaceFile(true)}
+          >
+            As…
+          </button>
         </div>
+        {s.savedLocation && (
+          <div
+            className="wsSavedHint"
+            data-testid="sidebar-saved-location"
+            title={s.savedLocation.path ?? s.savedLocation.name}
+          >
+            <Icon name="file" size={11} />
+            <span>{s.savedLocation.name}</span>
+          </div>
+        )}
       </div>
       <div className="sidebarScroll">
         <div className="samples">
