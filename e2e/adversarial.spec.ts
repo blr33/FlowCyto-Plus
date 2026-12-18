@@ -573,10 +573,22 @@ test('workspace launcher: new project, append samples, remove sample, save works
   await expect(page.getByTestId('fixture-switcher')).toHaveValue('local');
   await expect(page.getByTestId('sample-0')).toContainText('DonorA');
 
-  // 2. Click "+ Add" in Samples header -> opens in "append" mode and adds a second sample
+  // 2. Click "+ Add" in Samples header -> opens in "append" mode, restricts picker to FCS/LMD, rejects WSP+FCS, preserves dirty flag on valid append
   await page.getByTestId('add-samples-btn').click();
   await expect(modal).toBeVisible();
   await expect(modal.getByTestId('import-mode-append')).toHaveAttribute('aria-selected', 'true');
+  await expect(modal.getByTestId('file-input')).toHaveAttribute('accept', '.fcs,.lmd');
+
+  // Reject WSP + FCS in append mode without wiping DonorA
+  await modal.getByTestId('file-input').setInputFiles([
+    { name: 'DonorB.fcs', mimeType: 'application/octet-stream', buffer: makeFcs('DonorB.fcs') },
+    { name: 'study.wsp', mimeType: 'application/xml', buffer: Buffer.from('<Workspace/>') },
+  ]);
+  await expect(page.locator('.toast-error')).toContainText(/Add Samples only accepts \.fcs or \.lmd/i);
+  await expect(page.getByTestId('sample-0')).toContainText('DonorA');
+  await expect(page.getByTestId('sample-1')).toHaveCount(0);
+
+  // Valid FCS append keeps both samples and marks workspace dirty (unsaved dot visible)
   await modal.getByTestId('file-input').setInputFiles({
     name: 'DonorB.fcs',
     mimeType: 'application/octet-stream',
@@ -586,6 +598,7 @@ test('workspace launcher: new project, append samples, remove sample, save works
   await expect(page.getByTestId('sample-0')).toContainText('DonorA');
   await expect(page.getByTestId('sample-1')).toContainText('DonorB');
   await expect(page.getByTestId('sample-1')).toHaveClass(/active/);
+  await expect(page.getByTestId('header-save-workspace').locator('.dirtyDot')).toBeVisible();
 
   // 3. Remove second sample cleanly
   await page.getByRole('button', { name: 'Remove DonorB' }).click({ force: true });
@@ -606,7 +619,19 @@ test('workspace launcher: new project, append samples, remove sample, save works
   await expect(modal).toBeHidden();
   await expect(page.getByTestId('fixture-switcher')).toHaveValue('cytof');
 
-  // 6. Quick Guide modal opens from header "?" button and jumps cleanly to Layout with dynamic histogram titles
+  // 6. Uploading a WSP alone on Demo asks for confirmation before mutating the demo donor
+  await page.getByTestId('header-open-data').click();
+  await expect(modal).toBeVisible();
+  await modal.getByTestId('file-input').setInputFiles({
+    name: 'alone.wsp',
+    mimeType: 'application/xml',
+    buffer: Buffer.from('<Workspace/>'),
+  });
+  await expect(modal.getByTestId('meta-demo-confirm')).toBeVisible();
+  await modal.getByRole('button', { name: 'Cancel' }).click();
+  await modal.getByRole('button', { name: 'Close' }).click();
+
+  // 7. Quick Guide modal opens from header "?" button and jumps cleanly to Layout with dynamic histogram titles
   await page.getByTestId('header-guide').click();
   const guide = page.getByTestId('guide-modal');
   await expect(guide).toBeVisible();
@@ -615,4 +640,32 @@ test('workspace launcher: new project, append samples, remove sample, save works
   await expect(guide).toBeHidden();
   await expect(page.getByTestId('export-png')).toBeVisible();
   await expect(page.getByTestId('journal-width')).toBeVisible();
+
+  // 8. High-Dim stale controls warning, marker colorbar, and promoted-cluster embed guard
+  await page.getByTestId('header-open-data').click();
+  await page.getByTestId('demo-card-pbmc').click();
+  await page.getByTestId('tab-highdim').click();
+  await expect(page.getByTestId('promote-cluster')).toBeEnabled();
+  await page.getByRole('button', { name: 'UMAP' }).click();
+  await expect(page.getByTestId('highdim-stale-banner')).toBeVisible();
+  await page.getByLabel('Color by').selectOption({ index: 1 });
+  await expect(page.getByTestId('marker-colorbar')).toBeVisible();
+  await page.getByTestId('promote-cluster').click();
+  await page.getByTestId('tab-stats').click();
+  await page.getByTestId('export-notion').click();
+  const notionModal = page.getByTestId('notion-modal');
+  await expect(notionModal.getByTestId('notion-custom-warning')).toBeVisible();
+  await expect(notionModal.getByTestId('notion-copy-embed')).toBeDisabled();
+  await notionModal.getByRole('button', { name: 'Close' }).click();
+
+  // 9. Dynamic Notion embed -> Open in FlowCyto preserves newly selected population (B Cells)
+  await page.goto('/?embed=notion&fixture=pbmc&sample=0&gate=ai_t_cells');
+  const embed = page.getByTestId('notion-embed-view');
+  await expect(embed).toBeVisible();
+  await embed.getByLabel('Population').selectOption('ai_b_cells');
+  const openHref = await embed.getByRole('link', { name: 'Open in FlowCyto' }).getAttribute('href');
+  expect(openHref).toContain('gate=ai_b_cells');
+  expect(openHref).not.toContain('embed=notion');
+  await page.goto(openHref!);
+  await expect(page.getByTestId('gate-ai_b_cells')).toHaveClass(/active/);
 });

@@ -426,7 +426,9 @@ export function GateInspector() {
               />
             </div>
             {gate.metadata?.confidence !== undefined && (
-              <code>{num(100 * gate.metadata.confidence, 1)}% confidence</code>
+              <code title="Uncalibrated heuristic average of channel separation scores (not a statistical probability)">
+                {num(100 * gate.metadata.confidence, 1)}% heuristic separation score
+              </code>
             )}
             {gate.metadata?.rationale && <p>{gate.metadata.rationale}</p>}
             {gate.type === 'polygon' && <p>Shift-click an edge to insert. Alt-click a vertex to remove.</p>}

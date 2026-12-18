@@ -206,9 +206,9 @@ export function AgentHubModal({ close }: { close: () => void }) {
                 <thead>
                   <tr>
                     <th>Population</th>
-                    <th>Baseline %</th>
-                    <th>Treatment %</th>
-                    <th>Δ</th>
+                    <th>Baseline % parent</th>
+                    <th>Treatment % parent</th>
+                    <th>Δ (pp)</th>
                     <th>log2 FC</th>
                     <th>p-value</th>
                   </tr>
@@ -221,7 +221,7 @@ export function AgentHubModal({ close }: { close: () => void }) {
                       <td>{num(sh.treatmentMeanPct, 2)}%</td>
                       <td>
                         {sh.deltaPctParent >= 0 ? '+' : ''}
-                        {num(sh.deltaPctParent, 2)}%
+                        {num(sh.deltaPctParent, 2)} pp
                       </td>
                       <td>{sh.log2FoldChange === null ? '—' : num(sh.log2FoldChange, 2)}</td>
                       <td>{sh.pValue === null ? '—' : sh.pValue < 0.001 ? '<0.001' : num(sh.pValue, 3)}</td>

@@ -314,12 +314,12 @@ export async function start() {
       );
     }
     const initialFixture =
-      notionEmbed && reqFix && validFixtures.includes(reqFix as Fixture) ? (reqFix as Fixture) : 'pbmc';
+      reqFix && validFixtures.includes(reqFix as Fixture) ? (reqFix as Fixture) : 'pbmc';
     update({
       dirty: false,
       study: await run('fixture', initialFixture),
-      theme: notionEmbed && query.get('theme') === 'dark' ? 'dark' : 'light',
-      exclude: false,
+      theme: query.get('theme') === 'dark' ? 'dark' : 'light',
+      exclude: query.get('exclude') === '1',
       lut: 'turbo',
       fmo: false,
     });

@@ -16,15 +16,20 @@ export function Overlays() {
     [query, set] = useState(''),
     [position, pick] = useState(0);
   const [source, setSource] = useState<MigrationSourceType>();
+  const [pendingMeta, setPendingMeta] = useState<File[] | null>(null);
   const isLocal = s.study.fixture === 'local';
   useEffect(() => {
-    if (s.dialog !== 'migration') setSource(undefined);
+    if (s.dialog !== 'migration') {
+      setSource(undefined);
+      setPendingMeta(null);
+    }
   }, [s.dialog]);
   const close = () => {
     s.setDialog(null);
     set('');
     pick(0);
     setSource(undefined);
+    setPendingMeta(null);
   };
   const actions: Array<{ section: string; label: string; hint?: string; run: () => void }> = [
     ...Object.entries(tabs).map(([k, v]) => ({
@@ -182,6 +187,20 @@ export function Overlays() {
     );
   if (s.dialog === 'migration') {
     const effectiveMode: 'replace' | 'append' = isLocal ? s.importMode : 'replace';
+    const handleMigrationFiles = (incoming: FileList | File[]) => {
+      const list = Array.from(incoming);
+      if (!list.length) return;
+      if (effectiveMode === 'replace' && !isLocal) {
+        const hasEvents = list.some((f) => /\.(fcs|lmd|acs)$/i.test(f.name));
+        const hasFlowcyto = list.some((f) => /\.(flowcyto|json)$/i.test(f.name));
+        if (!hasEvents && !hasFlowcyto) {
+          setPendingMeta(list);
+          return;
+        }
+      }
+      setPendingMeta(null);
+      s.upload(list, source, effectiveMode);
+    };
     const demoMeta: Record<Fixture, string> = {
       pbmc: '12 tubes · Compensation, FMO & full T/B/NK hierarchy',
       spectral: '16 detectors · OLS / WLS / NNLS spectral unmixing + AF',
@@ -252,7 +271,7 @@ export function Overlays() {
           onDrop={(e) => {
             e.preventDefault();
             e.stopPropagation();
-            if (e.dataTransfer.files.length) s.upload(e.dataTransfer.files, source, effectiveMode);
+            if (e.dataTransfer.files.length) handleMigrationFiles(e.dataTransfer.files);
           }}
         >
           <Icon name="import" size={28} />
@@ -262,37 +281,89 @@ export function Overlays() {
               : 'Drop additional FCS/LMD files or click to browse'}
           </strong>
           <span>
-            Raw data: .fcs (2.0–3.2), .lmd, .acs · Workspaces: .flowcyto.json, .wsp, .xml, .csv, .mtx
+            {effectiveMode === 'replace'
+              ? 'Raw data: .fcs (2.0–3.2), .lmd, .acs · Workspaces: .flowcyto.json, .wsp, .xml, .csv, .mtx'
+              : 'Event files only: .fcs (2.0–3.2), .lmd (existing samples & gates stay intact)'}
           </span>
           <input
             className="sr-only"
             data-testid="file-input"
             type="file"
             multiple
-            accept=".fcs,.lmd,.acs,.wsp,.xml,.csv,.tsv,.mtx,.json,.flowcyto"
+            accept={
+              effectiveMode === 'append'
+                ? '.fcs,.lmd'
+                : '.fcs,.lmd,.acs,.wsp,.xml,.csv,.tsv,.mtx,.json,.flowcyto'
+            }
             onChange={(e) => {
-              if (e.target.files?.length) s.upload(e.target.files, source, effectiveMode);
+              if (e.target.files?.length) handleMigrationFiles(e.target.files);
               e.target.value = '';
             }}
           />
         </label>
-        <details className="advancedImport">
-          <summary>Migration source format override (optional)</summary>
-          <label style={{ marginTop: 8 }}>
-            Source{' '}
-            <select
-              value={source ?? ''}
-              onChange={(e) => setSource((e.target.value as MigrationSourceType) || undefined)}
-            >
-              <option value="">Detect automatically from file</option>
-              {['wsp', 'gatingml', 'matrix', 'cytobank', 'omiq', 'fcs-express'].map((k, i) => (
-                <option key={k} value={k}>
-                  {['FlowJo WSP', 'Gating-ML 2.0', 'Compensation matrix', 'Cytobank', 'OMIQ', 'FCS Express'][i]}
-                </option>
-              ))}
-            </select>
-          </label>
-        </details>
+        {pendingMeta && (
+          <div className="warnBanner" role="note" data-testid="meta-demo-confirm">
+            <p style={{ margin: '0 0 8px', color: 'inherit' }}>
+              <strong>No .fcs event files were selected</strong> with{' '}
+              <code>{pendingMeta.map((f) => f.name).join(', ')}</code>. Choose matching <code>.fcs</code> files
+              to start your own local workspace, or explicitly apply its gates/matrix onto the active demo sample (
+              <strong>Demo · {s.sample.name}</strong>).
+            </p>
+            <div className="row wrap">
+              <label className="primaryBtnLabel">
+                <input
+                  className="sr-only"
+                  data-testid="meta-attach-fcs"
+                  type="file"
+                  multiple
+                  accept=".fcs,.lmd,.acs"
+                  onChange={(e) => {
+                    if (e.target.files?.length) {
+                      const combined = [...pendingMeta, ...Array.from(e.target.files)];
+                      setPendingMeta(null);
+                      s.upload(combined, source, 'replace');
+                    }
+                    e.target.value = '';
+                  }}
+                />
+                Add matching .fcs files
+              </label>
+              <button
+                type="button"
+                data-testid="meta-apply-demo"
+                onClick={() => {
+                  const files = pendingMeta;
+                  setPendingMeta(null);
+                  s.upload(files, source, 'replace');
+                }}
+              >
+                Apply to Demo ({s.sample.name})
+              </button>
+              <button type="button" className="flat" onClick={() => setPendingMeta(null)}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+        {effectiveMode === 'replace' && (
+          <details className="advancedImport">
+            <summary>Migration source format override (optional)</summary>
+            <label style={{ marginTop: 8 }}>
+              Source{' '}
+              <select
+                value={source ?? ''}
+                onChange={(e) => setSource((e.target.value as MigrationSourceType) || undefined)}
+              >
+                <option value="">Detect automatically from file</option>
+                {['wsp', 'gatingml', 'matrix', 'cytobank', 'omiq', 'fcs-express'].map((k, i) => (
+                  <option key={k} value={k}>
+                    {['FlowJo WSP', 'Gating-ML 2.0', 'Compensation matrix', 'Cytobank', 'OMIQ', 'FCS Express'][i]}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </details>
+        )}
         {window.__TAURI__ && !popout && <DesktopActions />}
         <div className="demoSection">
           <div className="row spread">
@@ -546,7 +617,7 @@ export function AiConsoleDrawer() {
   }
   return (
     <footer data-testid="repl-drawer">
-      <div className="row spread">
+      <div className="row spread footerBar">
         <button
           className="flat"
           data-testid="repl-toggle"
@@ -602,28 +673,49 @@ export function AiConsoleDrawer() {
               {raw ? (
                 <pre>{JSON.stringify(answer.result, null, 2)}</pre>
               ) : (
-                Object.entries(answer.result ?? {}).map(([k, v]) =>
-                  v === undefined ? null : Array.isArray(v) &&
+                Object.entries(answer.result ?? {}).map(([k, v]) => {
+                  const prettyKey = (key: string) =>
+                    ({
+                      sampleName: 'Sample',
+                      eventCount: 'Events',
+                      totalEvents: 'Total events',
+                      goodEvents: 'Clean events',
+                      goodEventFraction: 'Clean fraction',
+                      flaggedBinCount: 'Flagged bins',
+                      totalBins: 'Total bins',
+                      anomalousIntervals: 'Flagged intervals',
+                      channelCount: 'Channels',
+                      gateCount: 'Gates',
+                    })[key] ??
+                    key
+                      .replace(/([a-z])([A-Z])/g, '$1 $2')
+                      .replace(/_/g, ' ')
+                      .replace(/^./, (ch) => ch.toUpperCase());
+                  const fmtVal = (key: string, val: unknown) =>
+                    key === 'goodEventFraction' && typeof val === 'number'
+                      ? num(val * 100, 1) + '%'
+                      : String(val);
+                  return v === undefined ? null : Array.isArray(v) &&
                     v.length > 0 &&
                     v[0] &&
                     typeof v[0] === 'object' &&
                     ['channels', 'stats', 'anomalousIntervals'].includes(k) ? (
                     <div className="max-w-full" key={k}>
-                      {k} ({v.length})<ResultTable rows={v} />
+                      {prettyKey(k)} ({v.length})<ResultTable rows={v} />
                     </div>
                   ) : typeof v === 'object' ? (
                     <details key={k}>
                       <summary>
-                        {k} {Array.isArray(v) ? '(' + v.length + ')' : ''}
+                        {prettyKey(k)} {Array.isArray(v) ? '(' + v.length + ')' : ''}
                       </summary>
                       <pre>{JSON.stringify(v, null, 2)}</pre>
                     </details>
                   ) : (
                     <span key={k}>
-                      {k} <code>{String(v)}</code>
+                      {prettyKey(k)} <code>{fmtVal(k, v)}</code>
                     </span>
-                  ),
-                )
+                  );
+                })
               )}
             </div>
           )}

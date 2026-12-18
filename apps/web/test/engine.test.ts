@@ -236,4 +236,56 @@ describe('studio worker kernels', () => {
     expect(a).toContain('>Q1<');
     expect(b).toContain('>Q2<');
   });
+  it('rejects non-event workspace files and incompatible panels in append mode without corrupting compensation', () => {
+    const pbmcFiles = generatePbmcStarterBundle().files;
+    const pbmcFcs = Object.values(pbmcFiles)[0];
+    const wsp = c.writeWsp({
+      samples: [
+        {
+          name: 'Donor1.fcs',
+          gates,
+          spillover: study.comp
+            ? { channels: study.comp.channels, matrix: study.comp.spillover }
+            : study.samples[0].raw.spillover,
+          transforms: study.workspace.transforms,
+        },
+      ],
+    });
+    const localComp = jobs.migrate(
+      [
+        { name: 'Donor1.fcs', bytes: pbmcFcs },
+        { name: 'study.wsp', bytes: new TextEncoder().encode(wsp) },
+      ],
+      study,
+      0,
+      undefined,
+      'replace',
+    ).study;
+    expect(localComp.fixture).toBe('local');
+    expect(localComp.comp).toBeDefined();
+
+    // 1. WSP + FCS must be rejected in append mode
+    expect(() =>
+      jobs.migrate(
+        [
+          { name: 'Donor2.fcs', bytes: pbmcFcs },
+          { name: 'study.wsp', bytes: new TextEncoder().encode(wsp) },
+        ],
+        localComp,
+        0,
+        undefined,
+        'append',
+      ),
+    ).toThrow(/Add Samples only accepts \.fcs or \.lmd/i);
+
+    // 2. Incompatible CyTOF panel must be rejected in append mode rather than clearing compensation
+    const cytofStudy = jobs.fixture('cytof');
+    const cytofBytes = c.writeFcs(cytofStudy.samples[0].raw);
+    expect(() =>
+      jobs.migrate([{ name: 'cytof.fcs', bytes: cytofBytes }], localComp, 0, undefined, 'append'),
+    ).toThrow(/Cannot append incompatible panel/i);
+    // Original compensated study remains untouched
+    expect(localComp.comp).toBeDefined();
+    expect(localComp.samples).toHaveLength(1);
+  });
 });

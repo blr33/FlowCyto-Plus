@@ -50,7 +50,8 @@ export function NotionModal({ close }: { close: () => void }) {
     ? window.location.origin + window.location.pathname
     : 'https://jameshyojaelee.github.io/FlowCyto/';
 
-  const embedUrl = isLocal
+  const embedDisabled = isLocal || hasCustomDemoEdits;
+  const embedUrl = embedDisabled
     ? undefined
     : buildNotionEmbedUrl(origin, {
         fixture: s.study.fixture,
@@ -59,6 +60,7 @@ export function NotionModal({ close }: { close: () => void }) {
         x: s.view.x,
         y: s.view.y,
         theme: s.light ? 'light' : 'dark',
+        exclude: s.exclude,
       });
 
   const cleanTarget = extractNotionId(targetId);
@@ -124,9 +126,11 @@ export function NotionModal({ close }: { close: () => void }) {
         </div>
       )}
       {hasCustomDemoEdits && (
-        <div className="infoBanner" role="note">
-          Live <code>?embed=notion</code> links render the built-in demo baseline. To preserve custom or edited
-          gates in Notion, copy the Markdown or download <code>.notion.json</code>.
+        <div className="infoBanner" role="note" data-testid="notion-custom-warning">
+          <strong>Live embed disabled for edited/promoted gates:</strong> a <code>?embed=notion</code> URL only
+          loads unmodified built-in demo gates and cannot reproduce your custom edits or promoted clusters. Use{' '}
+          <strong>Copy for Notion</strong>, <strong>Download .notion.json</strong>, or export a static figure from
+          Figure Layout instead.
         </div>
       )}
       <div className="notionGrid">
@@ -228,15 +232,17 @@ export function NotionModal({ close }: { close: () => void }) {
         <button
           type="button"
           data-testid="notion-copy-embed"
-          disabled={isLocal || !embedUrl}
+          disabled={embedDisabled || !embedUrl || Boolean(report.error)}
           title={
             isLocal
               ? 'Disabled for local FCS files — live embeds only support built-in demo datasets'
-              : 'Copy interactive ?embed=notion URL (demo dataset)'
+              : hasCustomDemoEdits
+                ? 'Disabled because custom or promoted gates cannot be reproduced in a stateless demo embed URL'
+                : 'Copy interactive ?embed=notion URL (demo dataset)'
           }
           onClick={() => embedUrl && void copyText(embedUrl, 'Copied Notion embed URL')}
         >
-          {isLocal ? 'Embed URL (Demo Only)' : 'Copy Embed URL'}
+          {isLocal ? 'Embed URL (Demo Only)' : hasCustomDemoEdits ? 'Embed URL (Unmodified Demo Only)' : 'Copy Embed URL'}
         </button>
       </div>
       <div className="notionCliBox">

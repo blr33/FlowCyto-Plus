@@ -294,6 +294,17 @@ function migrate(
     );
   }
   if (!raw.length && !workspace) throw Error('No supported data in this archive.');
+  const nonEventCount = files.filter((f) => !/\.(fcs|lmd)$/i.test(f.name)).length;
+  if (mode === 'append') {
+    if (study.fixture !== 'local' || study.samples.length === 0) {
+      throw Error('Start a local workspace first before appending samples.');
+    }
+    if (nonEventCount > 0 || workspace || !raw.length) {
+      throw Error(
+        'Add Samples only accepts .fcs or .lmd event files. Switch to "Start New Workspace" to open a FlowJo .wsp, Gating-ML, or saved workspace file.',
+      );
+    }
+  }
   if (workspace) {
     // Migration reports may contain a placeholder identity inverse.
     workspace.compensationMatrices = workspace.compensationMatrices.map((m) =>
@@ -355,42 +366,23 @@ function migrate(
   }
   if (mode === 'append' && !workspace && study.samples.length > 0 && study.fixture === 'local') {
     const activeGates = study.samples[current]?.gates ?? [];
-    let comp = study.comp;
-    let model = study.model;
-    let baseSamples = study.samples;
+    const comp = study.comp;
+    const model = study.model;
+    const baseSamples = study.samples;
     let loaded: Study;
     try {
       loaded = calculate(raw, 'local', comp, model, {
         ...study.workspace,
         gates: [],
       });
-    } catch {
-      // Incompatible panel channels: clear study-wide compensation/unmixing and keep all samples
-      // consistently raw so metadata, UI badges, and saved .flowcyto.json never lie or fail reload.
-      comp = undefined;
-      model = undefined;
-      if (study.comp || study.model) {
-        const rebuiltExisting = calculate(
-          study.samples.map((s) => s.raw),
-          'local',
-          undefined,
-          undefined,
-          { ...study.workspace, gates: [] },
-          true,
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (comp || model) {
+        throw Error(
+          `Cannot append incompatible panel to a ${model ? 'spectrally unmixed' : 'compensated'} workspace (${msg}). Existing samples, compensation, and gates were kept unchanged — use "Start New Workspace" to open this file separately.`,
         );
-        baseSamples = rebuiltExisting.samples.map((s, i) => {
-          const old = study.samples[i];
-          return attach(
-            { ...s, gates: old.gates, eventKey: old.eventKey ?? s.eventKey, role: old.role, name: old.name },
-            old.derived,
-          );
-        });
-        warnings.push(
-          'Cleared study compensation because appended sample channels differ from the active matrix. All samples are now raw events.',
-        );
-      } else {
-        warnings.push('Added as raw events (panel channels differ from existing samples).');
       }
+      warnings.push('Added as raw events (panel channels differ from existing samples).');
       loaded = calculate(raw, 'local', undefined, undefined, {
         ...study.workspace,
         gates: [],

@@ -209,8 +209,9 @@ type Dialog = 'palette' | 'migration' | 'ai' | 'notion' | 'agent' | 'guide' | nu
 type Focus = { index: number; gateId: string; view: View; drilled?: boolean };
 function windowFocus(study: Study): Focus {
   const requested = Number(query.get('sample'));
-  const index = (popout || notionEmbed) && study.samples[requested] ? requested : 0;
-  if ((popout !== 'plot' && !notionEmbed) || (!query.has('gate') && !query.has('x'))) {
+  const hasUrlFocus = query.has('gate') || query.has('x') || query.has('sample');
+  const index = (popout || notionEmbed || hasUrlFocus) && study.samples[requested] ? requested : 0;
+  if ((!popout && !notionEmbed && !hasUrlFocus) || (!query.has('gate') && !query.has('x'))) {
     return initial(study, index);
   }
   const { gates, data } = study.samples[index];
@@ -409,7 +410,7 @@ export function useWorkspace() {
     });
     setTool('select');
   }
-  function change(next: Study, i = 0, preserveView = false) {
+  function change(next: Study, i = 0, preserveView = false, markDirty = false) {
     notify('');
     const switching = next === study;
     const restored = next.restored;
@@ -419,8 +420,8 @@ export function useWorkspace() {
         disabledComp: restored?.disabledComp,
         axes: undefined,
         fmo: false,
-        dirty: false,
-        exclude: restored?.exclude ?? false,
+        dirty: markDirty,
+        exclude: restored?.exclude ?? (markDirty ? shared.exclude : false),
       });
       setHistory({ past: [], future: [] });
     }
@@ -766,6 +767,7 @@ export function useWorkspace() {
     const effectiveMode = mode === 'append' && origin.fixture === 'local' ? 'append' : 'replace';
     const allRawEvents = input.length > 0 && input.every((f) => /\.(fcs|lmd)$/i.test(f.name));
     const isMetaOnly = input.length > 0 && !input.some((f) => /\.(fcs|lmd|acs)$/i.test(f.name));
+    const isFlowcytoSaved = input.some((f) => /\.(flowcyto|json)$/i.test(f.name));
     // Avoid structured-cloning the old cohort's Float32Arrays when replacing with fresh FCS/LMD files.
     const studyArg: Study =
       effectiveMode === 'replace' && allRawEvents ? { ...origin, samples: [] } : origin;
@@ -775,14 +777,15 @@ export function useWorkspace() {
       notify('Workspace changed while importing. Please retry.', 'warn');
       return;
     }
-    change(res.study, res.current);
+    const keepDirty = effectiveMode === 'append' || (isMetaOnly && !isFlowcytoSaved);
+    change(res.study, res.current, false, keepDirty);
     setDialog(null);
     setTab('canvas');
     const warnMsg = res.warnings.join(' · ');
     notify(warnMsg || 'Import complete', res.warnings.some((w) => /Skipped|Cleared|demo/i.test(w)) ? 'warn' : 'info');
   }
   const upload = (
-    files: FileList,
+    files: FileList | File[],
     source?: c.MigrationSourceType,
     mode: 'replace' | 'append' = 'replace',
   ) =>

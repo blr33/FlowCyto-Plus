@@ -289,6 +289,7 @@ export function buildNotionEmbedUrl(
     x?: string;
     y?: string;
     theme?: 'light' | 'dark';
+    exclude?: boolean;
   } = {},
 ): string {
   const url = new URL(baseUrl);
@@ -301,6 +302,7 @@ export function buildNotionEmbedUrl(
   if (params.x) url.searchParams.set('x', params.x);
   if (params.y) url.searchParams.set('y', params.y);
   if (params.theme) url.searchParams.set('theme', params.theme);
+  if (params.exclude) url.searchParams.set('exclude', '1');
   return url.toString();
 }
 

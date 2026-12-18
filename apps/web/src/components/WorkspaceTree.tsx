@@ -23,7 +23,7 @@ export function WorkspaceTree() {
           <button
             className={'population ' + (s.gateId === g.id ? 'active' : '')}
             aria-current={s.gateId === g.id ? 'true' : undefined}
-            style={{ paddingLeft: 9 + Math.min(8, level) * 10 }}
+            style={{ paddingLeft: 8 + Math.min(5, level) * 8 }}
             title={g.name + ' · ' + num(s.count(g.id)) + ' events · Double-click to open'}
             data-testid={'gate-' + g.id}
             onMouseEnter={() => s.setHoveredGateId(g.id)}

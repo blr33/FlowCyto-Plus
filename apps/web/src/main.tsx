@@ -51,11 +51,22 @@ function BrandGlyph() {
 function NotionEmbedView() {
   const s = useStudio();
   const parentId = s.gate?.parentId ?? 'root';
+  const parentName =
+    parentId === 'root' ? 'All Events' : (s.gates.find((g) => g.id === parentId)?.name ?? 'Parent');
   const parentCount = s.count(parentId);
   const activeCount = s.count(s.gateId);
   const openHref = (() => {
     const u = new URL(window.location.href);
     u.searchParams.delete('embed');
+    if (s.study.fixture !== 'local') u.searchParams.set('fixture', s.study.fixture);
+    u.searchParams.set('sample', String(s.index));
+    if (s.gateId !== 'root') u.searchParams.set('gate', s.gateId);
+    else u.searchParams.delete('gate');
+    u.searchParams.set('x', s.view.x);
+    u.searchParams.set('y', s.view.y);
+    u.searchParams.set('theme', s.light ? 'light' : 'dark');
+    if (s.exclude) u.searchParams.set('exclude', '1');
+    else u.searchParams.delete('exclude');
     return u.toString();
   })();
   return (
@@ -65,7 +76,7 @@ function NotionEmbedView() {
           <BrandGlyph />
           <strong className="truncate">{s.sample.name}</strong>
           <code className="muted" data-testid="gate-count">
-            {num(activeCount)} ({pct(activeCount, parentCount)})
+            {num(activeCount)} ({pct(activeCount, parentCount)} of {parentName})
           </code>
         </div>
         <div className="row" style={{ gap: 6 }}>

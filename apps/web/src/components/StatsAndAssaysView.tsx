@@ -26,11 +26,12 @@ function Assays({ cycle: a, proliferation: b, beads }: Result) {
       <div className={'grid gap-3 assayFit ' + (a && b ? 'grid-cols-2' : 'grid-cols-1')}>
         {a && (
           <section className="card blockPanel">
-            <h2>Cell-Cycle DNA Fit</h2>
+            <h2>Cell-Cycle DNA Fit (Watson-Pragmatic Model)</h2>
             <p>
-              {a.dnaChannel} · G0/G1 {num(a.pctG0G1, 1)}% · S {num(a.pctS, 1)}% · G2/M {num(a.pctG2M, 1)}%
+              {a.dnaChannel} · Fitted fractions: G0/G1 {num(a.pctG0G1, 1)}% · S {num(a.pctS, 1)}% · G2/M{' '}
+              {num(a.pctG2M, 1)}%
             </p>
-            <svg viewBox="0 0 480 170">
+            <svg viewBox="0 0 480 170" role="img" aria-label="Cell-cycle DNA intensity histogram and model fit">
               {(['observed', 'fitted', 'g0g1', 's', 'g2m'] as const).map((key, i) => {
                 const max = Math.max(...a.fitCurve.map((p) => Math.max(p.observed, p.fitted)), 1);
                 return (
@@ -47,7 +48,9 @@ function Assays({ cycle: a, proliferation: b, beads }: Result) {
               })}
             </svg>
             <p>
-              Observed (gray) · Fit (blue) · G2/G1 {num(a.g2g1Ratio, 2)} · CV G1 {num(a.cvG1, 2)}%
+              X: DNA intensity · Y: relative count · Observed (gray) · Fit (blue) · G0/G1 (green) · S (amber) ·
+              G2/M (purple) · G2/G1 {num(a.g2g1Ratio, 2)} · CV G1 {num(a.cvG1, 2)}% · Model fractions differ from
+              hard 1D gate boundaries.
             </p>
           </section>
         )}
@@ -56,7 +59,8 @@ function Assays({ cycle: a, proliferation: b, beads }: Result) {
             <h2>CFSE Proliferation Generations</h2>
             <p>
               {b.dyeChannel} · Division index {num(b.divisionIndex, 2)} · Proliferation index{' '}
-              {num(b.proliferationIndex, 2)} · {num(b.percentDivided, 1)}% divided
+              {num(b.proliferationIndex, 2)} · {num(b.percentDivided, 1)}% precursor-weighted divided (bars show
+              fitted event fraction per generation, distinct from raw CFSE-low gate %)
             </p>
             {b.generations.map((g) => {
               const maxFrac = Math.max(...b.generations.map((q) => q.fraction), 1e-6);
@@ -78,6 +82,10 @@ function Assays({ cycle: a, proliferation: b, beads }: Result) {
     return (
       <section className="card blockPanel">
         <h2>Multiplex Cytokine Bead Assay</h2>
+        <p className="smallText">
+          Relative PE bars normalized to highest analyte median (
+          {num(Math.max(...beads.analytes.map((x) => x.peMedian), 1))} RFU).
+        </p>
         <table>
           <thead>
             <tr>
@@ -259,16 +267,32 @@ export function StatsAndAssaysView() {
       ) : (
         <>
           <div className="row wrap">
-            {Object.entries(exports).map(([k, fn]) => (
-              <button key={k} disabled={!value} onClick={() => s.task(fn)}>
-                {k}
-              </button>
-            ))}
+            {Object.entries(exports).map(([k, fn]) => {
+              const scopeTitle: Record<string, string> = {
+                'Tidy CSV': 'Export all population stats (% Parent, MFI, rSD) for the active sample with displayed QC filter',
+                'GraphPad Prism': 'Export % Parent table (.pzfx) for the active sample · Use Batch Group Table for multi-sample Prism',
+                'Python AnnData / FlowKit': 'Download ZIP with compensated/raw .fcs, .wsp, and runnable Python script for active sample',
+                'R flowCore': 'Download runnable R flowCore script referencing the active sample FCS',
+                'FlowJo .wsp': 'Export FlowJo XML workspace for active sample gates + FCS filename reference',
+                'Gating-ML 2.0': 'Export ISAC Gating-ML 2.0 XML gates + transforms',
+                '.flowcyto.json': 'Save full FlowCyto workspace (all samples, gates, transforms, layouts)',
+              };
+              return (
+                <button key={k} title={scopeTitle[k]} disabled={!value} onClick={() => s.task(fn)}>
+                  {k}
+                </button>
+              );
+            })}
             <button data-testid="export-notion" onClick={() => s.setDialog('notion')}>
               <Icon name="export" size={14} />
               Notion Report
             </button>
           </div>
+          <p className="smallText">
+            Export scope: <strong>CSV / Prism</strong> export active sample (% Parent &amp; MFI,{' '}
+            {s.exclude ? 'QC-filtered' : 'all events'}) · <strong>FlowJo .wsp</strong> exports active sample gates
+            + FCS reference · Switch to <strong>Batch Group Table</strong> for multi-sample CSV/Prism tables.
+          </p>
           {value ? (
             <>
               <Assays {...value} />

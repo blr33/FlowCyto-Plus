@@ -117,7 +117,7 @@ function Ribbon() {
           <span className={qc.flaggedBinCount ? 'warn' : 'good'}>
             {qc.flaggedBinCount} / {qc.totalBins} bins flagged
           </span>
-          <code className="muted">
+          <code className="muted" data-testid="qc-summary">
             {bin
               ? num(bin.startTime) +
                 '–' +
@@ -126,7 +126,21 @@ function Ribbon() {
                 num(bin.flowRate, 2) +
                 ' events/unit ' +
                 bin.reasons.join(', ')
-              : num(qc.goodEvents) + ' retained (' + num(qc.goodEventFraction * 100, 1) + '%)'}
+              : s.exclude
+                ? 'Analyzing ' +
+                  num(qc.goodEvents) +
+                  ' · ' +
+                  num(Math.max(0, s.data.eventCount - qc.goodEvents)) +
+                  ' excluded (' +
+                  num(qc.goodEventFraction * 100, 1) +
+                  '% retained)'
+                : 'Analyzing all ' +
+                  num(s.data.eventCount) +
+                  ' · ' +
+                  num(Math.max(0, s.data.eventCount - qc.goodEvents)) +
+                  ' flagged (' +
+                  num(qc.goodEventFraction * 100, 1) +
+                  '% clean)'}
           </code>
         </div>
         <label>
@@ -298,7 +312,12 @@ function WorkspaceHeader({ grid, toggle }: { grid: boolean; toggle: () => void }
   return (
     <div className="row spread pageTitle">
       <div className="min-w-0">
-        <h1 className="truncate">{s.sample.name}</h1>
+        <div className="row" style={{ gap: 8, minWidth: 0 }}>
+          <h1 className="truncate">{s.sample.name}</h1>
+          <span className={'badge ' + (s.study.fixture === 'local' ? 'badgeLocal' : '')}>
+            {s.study.fixture === 'local' ? 'Local' : 'Demo · simulated'}
+          </span>
+        </div>
         <Breadcrumbs />
       </div>
       <div className="row" style={{ gap: 6 }}>
@@ -637,14 +656,23 @@ function PlotHeader() {
       >
         {gate?.name ?? 'All Events'}
       </strong>
+      {gate && !s.drilled && isGateCompatible(data, gate, v) && (
+        <span
+          className="plotContext"
+          title="The plot renders all events in the parent population so you can see and edit this gate in context"
+        >
+          on {gate.parentId ? (gates.find((g) => g.id === gate.parentId)?.name ?? 'All Events') : 'All Events'} (
+          {num(s.count(gate.parentId ?? 'root'))})
+        </span>
+      )}
       {s.drilled && gate ? (
         <button
           type="button"
           className="flat drillBadge"
-          title="Currently viewing this subset · click to return to parent axes"
+          title="Currently viewing events inside this gate · click to return to parent axes"
           onClick={() => s.select(gate.id, gates, native, false)}
         >
-          Subset · ← Parent
+          Subset ←
         </button>
       ) : (
         gate && (

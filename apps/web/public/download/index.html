@@ -452,6 +452,11 @@
             <strong>FlowCyto-macOS.dmg</strong> · Works on all Macs (Apple Silicon M1–M4 &amp; Intel)
           </p>
           <div class="alt-links" id="alt-links"></div>
+          <p class="primary-meta" style="margin-top: 2px; font-size: 12px;">
+            Open-source unsigned desktop build (MIT) ·
+            <a href="https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/SHA256SUMS.txt" style="text-decoration: underline;">Verify SHA-256 checksums</a> ·
+            <a href="https://github.com/jameshyojaelee/FlowCyto/releases/latest" style="text-decoration: underline;">GitHub Release Notes</a>
+          </p>
           <div class="secondary-row" id="secondary-row">
             <a class="web-btn" id="web-btn" href="../">Or open FlowCyto in your browser (No install needed) →</a>
           </div>
@@ -529,11 +534,11 @@
               { label: 'Ubuntu / Debian (ARM64 .deb)', file: 'FlowCyto-Linux-arm64.deb', matcher: (n) => n === 'FlowCyto-Linux-arm64.deb' || n.endsWith('_arm64.deb') },
               { label: 'Fedora / RHEL (ARM64 .rpm)', file: 'FlowCyto-Linux-arm64.rpm', matcher: (n) => n === 'FlowCyto-Linux-arm64.rpm' || n.endsWith('.aarch64.rpm') },
             ],
-            stepsTitle: 'How to run on Linux',
+            stepsTitle: 'How to install on Linux (by package format)',
             steps: [
-              { title: 'Ubuntu / Debian', body: 'Install with <code>sudo apt install ./FlowCyto-Linux-x64.deb</code> or double-click in Software Center.' },
-              { title: 'Any Distro (AppImage)', body: 'Run <code>chmod +x FlowCyto-Linux-x64.AppImage &amp;&amp; ./FlowCyto-Linux-x64.AppImage</code>. On Ubuntu 22.04/24.04 without FUSE 2, add <code>--appimage-extract-and-run</code> or install <code>libfuse2</code>.' },
-              { title: 'Wayland & NVIDIA ready', body: 'Built-in DMA-BUF safety guards work automatically across X11 and Wayland.' },
+              { title: 'Ubuntu / Debian (.deb)', body: 'Install with <code>sudo apt install ./FlowCyto-Linux-x64.deb</code> (or <code>arm64.deb</code>) or double-click in Software Center.' },
+              { title: 'Fedora / RHEL (.rpm)', body: 'Install with <code>sudo dnf install ./FlowCyto-Linux-x64.rpm</code> (or <code>arm64.rpm</code>).' },
+              { title: 'Any Distro (AppImage)', body: 'Run <code>chmod +x FlowCyto-Linux-x64.AppImage &amp;&amp; ./FlowCyto-Linux-x64.AppImage</code>. Without FUSE 2, add <code>--appimage-extract-and-run</code> or install <code>libfuse2</code>. Built-in Wayland/NVIDIA guards included.' },
             ],
             troubleshoot: null,
           },

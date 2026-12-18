@@ -53,19 +53,31 @@ export function HighDimExplorer() {
         : null;
     const lut = buildColormapLut('turbo');
     ctx.clearRect(0, 0, 900, 720);
-    points.current = Array.from(embedding.sampleIndices, (_, i) => {
-      const a = 40 + (820 * (x[i] - minX)) / w,
-        b = 680 - (640 * (y[i] - minY)) / h,
-        id = clusters.clusterIds[i];
-      const k = expr ? 3 * Math.max(0, Math.min(255, Math.round(expr[i] * 255))) : 0;
-      ctx.fillStyle = expr ? 'rgb(' + lut.slice(k, k + 3).join(',') + ')' : color(id);
-      ctx.globalAlpha = selected === id ? 1 : 0.56;
-      ctx.beginPath();
-      ctx.arc(a, b, selected === id ? 5 : 3.4, 0, Math.PI * 2);
-      ctx.fill();
-      return [a, b, id];
-    });
-  }, [value, selected, colorBy, data]);
+    const coords = Array.from(embedding.sampleIndices, (_, i) => [
+      40 + (820 * (x[i] - minX)) / w,
+      680 - (640 * (y[i] - minY)) / h,
+      clusters.clusterIds[i],
+      i,
+    ]);
+    points.current = coords.map(([a, b, id]) => [a, b, id]);
+    for (const pass of [false, true]) {
+      for (const [a, b, id, i] of coords) {
+        if ((id === selected) !== pass) continue;
+        const k = expr ? 3 * Math.max(0, Math.min(255, Math.round(expr[i] * 255))) : 0;
+        ctx.fillStyle = expr ? 'rgb(' + lut.slice(k, k + 3).join(',') + ')' : color(id);
+        ctx.globalAlpha = pass ? 1 : 0.48;
+        ctx.beginPath();
+        ctx.arc(a, b, pass ? 5.2 : 3.3, 0, Math.PI * 2);
+        ctx.fill();
+        if (pass && expr) {
+          ctx.strokeStyle = s.light ? '#18181b' : '#ffffff';
+          ctx.lineWidth = 1.4;
+          ctx.stroke();
+        }
+      }
+    }
+    ctx.globalAlpha = 1;
+  }, [value, selected, colorBy, data, s.light]);
   function promote() {
     if (!value) return;
     const { clusterIds, sampleIndices, method } = value.clusters;
@@ -91,7 +103,7 @@ export function HighDimExplorer() {
       const g = {
         ...sampled,
         id: channel,
-        name: method + ' ' + (selected + 1) + ' (sampled)',
+        name: 'C' + (selected + 1) + ' · ' + (method === 'flowsom' ? 'FlowSOM' : 'Leiden') + ' (frozen)',
         min: selected - 0.5,
         max: selected + 0.5,
         parentId: sampled.id,
@@ -118,6 +130,16 @@ export function HighDimExplorer() {
     });
   }
   const c = value?.clusters;
+  const isStale =
+    Boolean(c) &&
+    (config.method !== method ||
+      config.cluster !== cluster ||
+      config.n !== n ||
+      config.id !== s.gateId ||
+      config.channels.join('|') !== channels.join('|'));
+  const colorByLabel = colorBy
+    ? (markers.find((m) => m.name === colorBy)?.stain || colorBy)
+    : '';
   return (
     <div className="page">
       <div>
@@ -166,6 +188,15 @@ export function HighDimExplorer() {
           </label>
         ))}
       </div>
+      {isStale && c && (
+        <div className="warnBanner" role="note" data-testid="highdim-stale-banner">
+          <strong>Settings changed — not yet applied:</strong> displaying completed{' '}
+          <code>{config.method.toUpperCase()}</code> +{' '}
+          <code>{config.cluster === 'flowsom' ? 'FlowSOM' : 'Leiden'}</code> run (
+          {num(c.sampleIndices.length)} events). Click <strong>Run on {s.gate?.name ?? 'All Events'}</strong> to
+          recompute with your new controls.
+        </div>
+      )}
       {c ? (
         <div className="grid grid-cols-2 gap-3">
           <section className="card blockPanel">
@@ -201,24 +232,74 @@ export function HighDimExplorer() {
                 }
               }}
             />
+            {colorBy ? (
+              <div className="colorbarRow" data-testid="marker-colorbar">
+                <span>{colorByLabel} (transformed)</span>
+                <span>Low</span>
+                <span className="turboBar" aria-hidden />
+                <span>High</span>
+                <button type="button" className="flat" onClick={() => paint('')}>
+                  Color by clusters
+                </button>
+              </div>
+            ) : (
+              <div className="clusterLegend" role="group" aria-label="Cluster legend">
+                {c.clusterSizes.map((sz, i) => (
+                  <button
+                    key={i}
+                    type="button"
+                    className={'clusterPill ' + (selected === i ? 'active' : '')}
+                    onClick={() => select(i)}
+                  >
+                    <span className="clusterSwatch" style={{ background: color(i) }} />
+                    C{i + 1} · {num(sz)}
+                  </button>
+                ))}
+              </div>
+            )}
           </section>
           <section className="card blockPanel">
             <h2>{c.method === 'flowsom' ? 'FlowSOM' : 'Leiden'} · Cluster × marker</h2>
-            <p>Column z-scores of median expression · blue low / red high</p>
+            <p>
+              Column z-scores of median expression (blue low / red high). Click a cluster row to select, or a
+              marker column header to color the plot.
+            </p>
             <div className="tableScroll">
               <table className="heatmap">
                 <thead>
                   <tr>
                     <th>ID</th>
-                    {c.channels.map((ch) => (
-                      <th key={ch}>{data.channels[resolveChannelIndex(data, ch)].stain || ch}</th>
-                    ))}
+                    {c.channels.map((ch) => {
+                      const label = data.channels[resolveChannelIndex(data, ch)].stain || ch;
+                      return (
+                        <th key={ch}>
+                          <button
+                            type="button"
+                            className={'flat ' + (colorBy === ch ? 'active' : '')}
+                            title={'Color embedding by ' + label}
+                            onClick={() => paint(colorBy === ch ? '' : ch)}
+                          >
+                            {label}
+                          </button>
+                        </th>
+                      );
+                    })}
                   </tr>
                 </thead>
                 <tbody>
                   {c.heatmapZScores.map((row, i) => (
                     <tr key={i} className={selected === i ? 'chosen' : ''}>
-                      <th style={{ color: color(i) }}>{i + 1}</th>
+                      <th>
+                        <button
+                          type="button"
+                          className="flat"
+                          title={'Select cluster C' + (i + 1) + ' without changing marker color'}
+                          onClick={() => select(i)}
+                        >
+                          <span className="clusterSwatch" style={{ background: color(i) }} />
+                          C{i + 1}
+                        </button>
+                      </th>
                       {row.map((z, j) => (
                         <td
                           key={j}
@@ -233,7 +314,15 @@ export function HighDimExplorer() {
                           <button
                             className="flat"
                             style={Math.abs(z) > 1.2 ? { color: '#ffffff' } : undefined}
-                            title={'Median ' + num(c.heatmapMedians[i][j], 3)}
+                            title={
+                              'C' +
+                              (i + 1) +
+                              ' · ' +
+                              (data.channels[resolveChannelIndex(data, c.channels[j])].stain || c.channels[j]) +
+                              ' · Median ' +
+                              num(c.heatmapMedians[i][j], 3) +
+                              ' (click to select & color)'
+                            }
                             onClick={() => {
                               select(i);
                               paint(c.channels[j]);
@@ -249,12 +338,14 @@ export function HighDimExplorer() {
               </table>
             </div>
             <p>
-              Cluster {selected + 1} · {num(c.clusterSizes[selected])} sampled events of{' '}
+              Cluster C{selected + 1} · {num(c.clusterSizes[selected])} sampled events of{' '}
               {num(c.sampleIndices.length)} ·{' '}
-              {num((100 * c.clusterSizes[selected]) / c.sampleIndices.length, 1)}% of subsample
+              {num((100 * c.clusterSizes[selected]) / c.sampleIndices.length, 1)}% of subsample (membership is
+              frozen upon promotion)
             </p>
             <button data-testid="promote-cluster" onClick={promote}>
-              Promote Cluster to Gate
+              Create frozen {c.method === 'flowsom' ? 'FlowSOM' : 'Leiden'} C{selected + 1} gate ·{' '}
+              {num(c.clusterSizes[selected])}/{num(c.sampleIndices.length)}
             </button>
           </section>
         </div>

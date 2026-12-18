@@ -169,9 +169,12 @@ test('computes UMAP and FlowSOM with linked cluster and marker selection', async
   });
   await expect(page.getByRole('heading', { name: /FlowSOM · Cluster × marker/ })).toBeVisible();
   await expectPainted(page.locator('main canvas'), 1);
-  await page.locator('.heatmap tbody tr').nth(1).getByRole('button').first().click();
+  await page.locator('.heatmap tbody tr').nth(1).locator('th button').click();
+  await expect(page.getByLabel('Color by')).toHaveValue('');
+  await expect(page.getByText(/Cluster C2 · .* sampled events/)).toBeVisible();
+  await page.locator('.heatmap tbody tr').nth(1).locator('td button').first().click();
   await expect(page.getByLabel('Color by')).not.toHaveValue('');
-  await expect(page.getByText(/Cluster 2 · .* sampled events/)).toBeVisible();
+  await expect(page.getByTestId('marker-colorbar')).toBeVisible();
   await expect(page.getByTestId('promote-cluster')).toBeEnabled();
 });
 
@@ -179,8 +182,8 @@ test('runs Bio/Cyto commands and opens the migration wizard via Cmd+K', async ({
   await page.getByTestId('repl-toggle').click();
   const input = page.getByTestId('repl-input');
   for (const [cmd, result] of [
-    ['qc', 'goodEvents 11100'],
-    ['stats', 'stats (15)'],
+    ['qc', 'Clean events 11100'],
+    ['stats', 'Stats (15)'],
   ]) {
     await input.fill(cmd);
     await input.press('Enter');
@@ -594,7 +597,7 @@ test('persists promoted subsamples, axes, QC, and layout after loading another f
   await id('exclude-qc').check();
   await id('tab-highdim').click();
   await id('promote-cluster').click();
-  await expect(page.locator('.population.active')).toContainText('sampled');
+  await expect(page.locator('.population.active')).toContainText('frozen');
   await expect(id('gate-count')).not.toHaveText('0');
   const count = await id('gate-count').innerText();
   await id('scale-y').click();
