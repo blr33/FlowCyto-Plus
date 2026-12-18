@@ -13,7 +13,9 @@ permissions:
 jobs:
   macos-dmg:
     name: Build macOS universal DMG
-    runs-on: macos-latest
+    # macOS arm64 hosted runners were unavailable (jobs never acquired); the Intel image
+    # cross-compiles the universal binary just as well.
+    runs-on: macos-15-intel
     timeout-minutes: 60
     steps:
       - name: Checkout repository
