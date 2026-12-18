@@ -605,4 +605,14 @@ test('workspace launcher: new project, append samples, remove sample, save works
   await modal.getByTestId('demo-card-cytof').click();
   await expect(modal).toBeHidden();
   await expect(page.getByTestId('fixture-switcher')).toHaveValue('cytof');
+
+  // 6. Quick Guide modal opens from header "?" button and jumps cleanly to Layout with dynamic histogram titles
+  await page.getByTestId('header-guide').click();
+  const guide = page.getByTestId('guide-modal');
+  await expect(guide).toBeVisible();
+  await expect(guide).toContainText('Offline Auto-Gate vs. Connect Your AI Subscription');
+  await guide.getByRole('button', { name: /Open Layout/ }).click();
+  await expect(guide).toBeHidden();
+  await expect(page.getByTestId('export-png')).toBeVisible();
+  await expect(page.getByTestId('journal-width')).toBeVisible();
 });

@@ -36,22 +36,7 @@ jobs:
         with:
           workspaces: apps/desktop/src-tauri
 
-      - name: Install Linux Tauri v2 system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            build-essential \
-            curl \
-            wget \
-            file \
-            libxdo-dev \
-            libssl-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev
-
-      - name: Install Linux desktop bundler dependencies
-        if: runner.os == 'Linux'
+      - name: Install Linux Tauri v2 & bundler system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -82,20 +67,46 @@ jobs:
             squashfs-tools \
             libfuse2
 
+      - name: Verify manifest version parity on tag releases
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          node -e '
+            const fs = require("fs");
+            const expected = process.argv[1];
+            const jsonFiles = [
+              "package.json",
+              "packages/cyto-data/package.json",
+              "packages/cyto-core/package.json",
+              "packages/mcp-server/package.json",
+              "packages/cli/package.json",
+              "apps/desktop/src-tauri/tauri.conf.json"
+            ];
+            for (const f of jsonFiles) {
+              const v = JSON.parse(fs.readFileSync(f, "utf8")).version;
+              if (v !== expected) {
+                console.error(`Version mismatch in ${f}: expected ${expected}, found ${v}`);
+                process.exit(1);
+              }
+            }
+            const cargo = fs.readFileSync("apps/desktop/src-tauri/Cargo.toml", "utf8");
+            const m = /^version\s*=\s*"([^"]+)"/m.exec(cargo);
+            if (!m || m[1] !== expected) {
+              console.error(`Version mismatch in Cargo.toml: expected ${expected}, found ${m ? m[1] : "none"}`);
+              process.exit(1);
+            }
+            console.log(`All package/desktop manifests match release tag v${expected}`);
+          ' "$TAG_VER"
+
       - name: Install npm dependencies
         run: npm ci
 
-      - name: Build all packages before desktop bundle
-        if: runner.os == 'Linux'
-        run: npm run build
-
-      - name: Build all packages (cyto-data, cyto-core, mcp, cli, web) before tests
+      - name: Build all workspace packages & bundle desktop MCP/CLI resources
         run: |
-          npm run build -w @flowcyto/cyto-data
-          npm run build -w @flowcyto/cyto-core
-          npm run build -w @flowcyto/mcp-server
-          npm run build -w @flowcyto/cli
-          npm run build -w @flowcyto/web
+          npm run build
+          npm run bundle-resources -w @flowcyto/desktop
 
       - name: Run TypeScript typecheck
         run: npm run typecheck
@@ -144,9 +155,9 @@ jobs:
 
           | Your Computer | Click This File | How to Open |
           | :--- | :--- | :--- |
-          | **Mac** (Apple Silicon & Intel) | [FlowCyto-macOS.dmg](https://github.com/jameshyojaelee/FlowCyto/releases/download/__TAG__/FlowCyto-macOS.dmg) | Drag to Applications, then **Right-click → Open** on first launch |
+          | **Mac** (Apple Silicon & Intel) | [FlowCyto-macOS.dmg](https://github.com/jameshyojaelee/FlowCyto/releases/download/__TAG__/FlowCyto-macOS.dmg) | Drag to Applications; on macOS Sequoia allow once in **System Settings → Privacy & Security → Open Anyway** (or run `xattr -dr com.apple.quarantine /Applications/FlowCyto.app`) |
           | **Windows** (10 / 11 64-bit) | [FlowCyto-Windows-Setup.exe](https://github.com/jameshyojaelee/FlowCyto/releases/download/__TAG__/FlowCyto-Windows-Setup.exe) | Run installer (click **More info → Run anyway** if SmartScreen prompts) |
-          | **Ubuntu / Debian** (x64) | [FlowCyto-Linux-x64.deb](https://github.com/jameshyojaelee/FlowCyto/releases/download/__TAG__/FlowCyto-Linux-x64.deb) | `sudo apt install ./FlowCyto-Linux-x64.deb` (or use portable [`.AppImage`](https://github.com/jameshyojaelee/FlowCyto/releases/download/__TAG__/FlowCyto-Linux-x64.AppImage)) |
+          | **Ubuntu / Debian** (x64) | [FlowCyto-Linux-x64.deb](https://github.com/jameshyojaelee/FlowCyto/releases/download/__TAG__/FlowCyto-Linux-x64.deb) | `sudo apt install ./FlowCyto-Linux-x64.deb` (or portable [`.AppImage`](https://github.com/jameshyojaelee/FlowCyto/releases/download/__TAG__/FlowCyto-Linux-x64.AppImage); on Ubuntu 24.04 install `libfuse2t64` or pass `--appimage-extract-and-run`) |
           | **No Install (Browser)** | [Launch Web Studio](https://jameshyojaelee.github.io/FlowCyto/) | Opens directly in Chrome, Safari, Edge, or Firefox |
 
           Not sure? Use the **[guided Download Page](https://jameshyojaelee.github.io/FlowCyto/download/)** which picks the right installer automatically.
@@ -157,7 +168,7 @@ jobs:
           - Windows MSI: `FlowCyto-Windows.msi`
           - Linux RPM (x64): `FlowCyto-Linux-x64.rpm`
           - Linux ARM64: `FlowCyto-Linux-arm64.deb`, `FlowCyto-Linux-arm64.rpm`
-          - Checksums: `SHA256SUMS.txt`
+          - Checksums: `SHA256SUMS.txt` (verify with `shasum -a 256 -c SHA256SUMS.txt` or `sha256sum -c SHA256SUMS.txt --ignore-missing`)
 
           </details>
           EOF
@@ -247,9 +258,10 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
-      - name: Build all packages before desktop bundle
-        if: runner.os == 'Linux'
-        run: npm run build
+      - name: Build all workspace packages & bundle desktop MCP/CLI resources
+        run: |
+          npm run build
+          npm run bundle-resources -w @flowcyto/desktop
 
       - name: Build macOS Universal app bundle and deterministic DMG
         if: runner.os == 'macOS'
@@ -299,6 +311,11 @@ jobs:
             apps/desktop/src-tauri/target/release/bundle/appimage/*.AppImage; do
             cp "$f" release-artifacts/
           done
+          COPIED=(release-artifacts/*)
+          if [ "${#COPIED[@]}" -eq 0 ]; then
+            echo "No Linux desktop packages were produced" >&2
+            exit 1
+          fi
 
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4
@@ -315,9 +332,9 @@ jobs:
       - name: Download all installer artifacts
         uses: actions/download-artifact@v4
         with:
-          path: dist-artifacts
+          path: dist-raw
 
-      - name: Upload assets and publish GitHub Release
+      - name: Stage flat assets, verify SHA256SUMS.txt, and publish GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -326,45 +343,66 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s globstar nullglob
-          mkdir -p dist-artifacts/aliases
+          rm -rf dist-flat
+          mkdir -p dist-flat
+
+          # Stage every downloaded release asset flat into dist-flat/ using its exact uploaded basename
+          for f in dist-raw/**/*; do
+            if [ -f "$f" ]; then
+              base="$(basename "$f")"
+              if [ -e "dist-flat/${base}" ]; then
+                echo "Duplicate release asset filename collision: ${base}" >&2
+                exit 1
+              fi
+              cp "$f" "dist-flat/${base}"
+            fi
+          done
+
           copy_alias() {
             local src_glob="$1"
             local alias_name="$2"
             local matches=($src_glob)
-            if [ "${#matches[@]}" -gt 0 ] && [ -f "${matches[0]}" ]; then
-              cp "${matches[0]}" "dist-artifacts/aliases/${alias_name}"
+            if [ "${#matches[@]}" -eq 0 ] || [ ! -f "${matches[0]}" ]; then
+              echo "Required release artifact missing for alias ${alias_name} (glob: ${src_glob})" >&2
+              exit 1
             fi
+            cp "${matches[0]}" "dist-flat/${alias_name}"
           }
-          copy_alias "dist-artifacts/**/FlowCyto_*_universal.dmg" "FlowCyto-macOS.dmg"
-          copy_alias "dist-artifacts/**/FlowCyto_*_x64-setup.exe" "FlowCyto-Windows-Setup.exe"
-          copy_alias "dist-artifacts/**/FlowCyto_*_x64_en-US.msi" "FlowCyto-Windows.msi"
-          copy_alias "dist-artifacts/**/FlowCyto_*_amd64.deb" "FlowCyto-Linux-x64.deb"
-          copy_alias "dist-artifacts/**/FlowCyto_*_amd64.AppImage" "FlowCyto-Linux-x64.AppImage"
-          copy_alias "dist-artifacts/**/FlowCyto-*-1.x86_64.rpm" "FlowCyto-Linux-x64.rpm"
-          copy_alias "dist-artifacts/**/FlowCyto_*_arm64.deb" "FlowCyto-Linux-arm64.deb"
-          copy_alias "dist-artifacts/**/FlowCyto-*-1.aarch64.rpm" "FlowCyto-Linux-arm64.rpm"
+          copy_alias "dist-flat/FlowCyto_*_universal.dmg" "FlowCyto-macOS.dmg"
+          copy_alias "dist-flat/FlowCyto_*_x64-setup.exe" "FlowCyto-Windows-Setup.exe"
+          copy_alias "dist-flat/FlowCyto_*_x64_en-US.msi" "FlowCyto-Windows.msi"
+          copy_alias "dist-flat/FlowCyto_*_amd64.deb" "FlowCyto-Linux-x64.deb"
+          copy_alias "dist-flat/FlowCyto_*_amd64.AppImage" "FlowCyto-Linux-x64.AppImage"
+          copy_alias "dist-flat/FlowCyto-*-1.x86_64.rpm" "FlowCyto-Linux-x64.rpm"
+          copy_alias "dist-flat/FlowCyto_*_arm64.deb" "FlowCyto-Linux-arm64.deb"
+          copy_alias "dist-flat/FlowCyto-*-1.aarch64.rpm" "FlowCyto-Linux-arm64.rpm"
 
-          ASSETS=(dist-artifacts/**/*)
-          FILES=()
-          for f in "${ASSETS[@]}"; do
-            if [ -f "$f" ]; then
-              FILES+=("$f")
-            fi
-          done
+          FILES=(dist-flat/*)
           if [ "${#FILES[@]}" -eq 0 ]; then
             echo "No installer artifacts found to upload" >&2
             exit 1
           fi
-          (cd dist-artifacts && find . -type f ! -name SHA256SUMS.txt -print0 | xargs -0 sha256sum | sed 's| \./| |g' > SHA256SUMS.txt)
-          gh release upload "$TAG" "${FILES[@]}" dist-artifacts/SHA256SUMS.txt --clobber
+
+          # Generate SHA256SUMS.txt with exact flat basenames matching GitHub Release filenames and verify it in CI
+          (
+            cd dist-flat
+            LC_ALL=C find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -printf '%f\n' \
+              | LC_ALL=C sort \
+              | while IFS= read -r fname; do
+                  sha256sum "$fname"
+                done > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+
+          gh release upload "$TAG" dist-flat/* --clobber
           cat <<'EOF' | sed "s|__TAG__|${TAG}|g" > /tmp/release-notes.md
           ### Which file should I download?
 
           | Your Computer | Click This File | How to Open |
           | :--- | :--- | :--- |
-          | **Mac** (Apple Silicon & Intel) | [FlowCyto-macOS.dmg](https://github.com/jameshyojaelee/FlowCyto/releases/download/__TAG__/FlowCyto-macOS.dmg) | Drag to Applications, then **Right-click → Open** on first launch |
+          | **Mac** (Apple Silicon & Intel) | [FlowCyto-macOS.dmg](https://github.com/jameshyojaelee/FlowCyto/releases/download/__TAG__/FlowCyto-macOS.dmg) | Drag to Applications; on macOS Sequoia allow once in **System Settings → Privacy & Security → Open Anyway** (or run `xattr -dr com.apple.quarantine /Applications/FlowCyto.app`) |
           | **Windows** (10 / 11 64-bit) | [FlowCyto-Windows-Setup.exe](https://github.com/jameshyojaelee/FlowCyto/releases/download/__TAG__/FlowCyto-Windows-Setup.exe) | Run installer (click **More info → Run anyway** if SmartScreen prompts) |
-          | **Ubuntu / Debian** (x64) | [FlowCyto-Linux-x64.deb](https://github.com/jameshyojaelee/FlowCyto/releases/download/__TAG__/FlowCyto-Linux-x64.deb) | `sudo apt install ./FlowCyto-Linux-x64.deb` (or use portable [`.AppImage`](https://github.com/jameshyojaelee/FlowCyto/releases/download/__TAG__/FlowCyto-Linux-x64.AppImage)) |
+          | **Ubuntu / Debian** (x64) | [FlowCyto-Linux-x64.deb](https://github.com/jameshyojaelee/FlowCyto/releases/download/__TAG__/FlowCyto-Linux-x64.deb) | `sudo apt install ./FlowCyto-Linux-x64.deb` (or portable [`.AppImage`](https://github.com/jameshyojaelee/FlowCyto/releases/download/__TAG__/FlowCyto-Linux-x64.AppImage); on Ubuntu 24.04 install `libfuse2t64` or pass `--appimage-extract-and-run`) |
           | **No Install (Browser)** | [Launch Web Studio](https://jameshyojaelee.github.io/FlowCyto/) | Opens directly in Chrome, Safari, Edge, or Firefox |
 
           Not sure? Use the **[guided Download Page](https://jameshyojaelee.github.io/FlowCyto/download/)** which picks the right installer automatically.
@@ -375,7 +413,7 @@ jobs:
           - Windows MSI: `FlowCyto-Windows.msi`
           - Linux RPM (x64): `FlowCyto-Linux-x64.rpm`
           - Linux ARM64: `FlowCyto-Linux-arm64.deb`, `FlowCyto-Linux-arm64.rpm`
-          - Checksums: `SHA256SUMS.txt`
+          - Checksums: `SHA256SUMS.txt` (verify with `shasum -a 256 -c SHA256SUMS.txt` or `sha256sum -c SHA256SUMS.txt --ignore-missing`)
 
           </details>
           EOF

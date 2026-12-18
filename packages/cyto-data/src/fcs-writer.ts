@@ -13,9 +13,7 @@ export function encodeSimpleFcs31(options: {
   const { channels, columns, keywords = {} } = options;
   const par = channels.length;
   const tot = par > 0 ? columns[0].length : 0;
-  const delimiter = '/';
-
-  const escapeVal = (s: string): string => s.replaceAll(delimiter, delimiter + delimiter);
+  let delimiter = '/';
 
   const kw: Record<string, string> = {
     $BEGINANALYSIS: '0',
@@ -30,60 +28,124 @@ export function encodeSimpleFcs31(options: {
     $TOT: String(tot),
     $SYS: 'FlowCyto Synthetic Engine 0.1',
     $TIMESTEP: '0.01',
-    ...keywords,
   };
+
+  const setKw = (key: string, val: string) => {
+    const upper = key.toUpperCase();
+    for (const existing of Object.keys(kw)) {
+      if (existing.toUpperCase() === upper && existing !== key) {
+        delete kw[existing];
+      }
+    }
+    kw[key] = val;
+  };
+
+  for (const [k, v] of Object.entries(keywords)) {
+    if (k.length > 0) setKw(k, v);
+  }
+
+  // Re-enforce structural FCS 3.1 keywords after user overrides
+  setKw('$BEGINANALYSIS', '0');
+  setKw('$ENDANALYSIS', '0');
+  setKw('$BEGINSTEXT', '0');
+  setKw('$ENDSTEXT', '0');
+  setKw('$BYTEORD', '1,2,3,4');
+  setKw('$DATATYPE', 'F');
+  setKw('$MODE', 'L');
+  setKw('$PAR', String(par));
+  setKw('$TOT', String(tot));
 
   for (let i = 0; i < par; i++) {
     const ch = channels[i];
     const idx = i + 1;
-    kw[`$P${idx}N`] = ch.name;
-    if (ch.stain) kw[`$P${idx}S`] = ch.stain;
-    kw[`$P${idx}B`] = '32';
-    kw[`$P${idx}E`] = '0,0';
-    kw[`$P${idx}R`] = String(ch.range);
-    kw[`$P${idx}G`] = String(ch.gain ?? 1);
-    if (ch.voltage !== undefined) kw[`$P${idx}V`] = String(ch.voltage);
-    if (ch.display) kw[`$P${idx}D`] = ch.display === 'LOG' ? 'Logarithmic,4,0.1' : `Linear,0,${ch.range}`;
+    setKw(`$P${idx}N`, ch.name);
+    if (ch.stain) setKw(`$P${idx}S`, ch.stain);
+    setKw(`$P${idx}B`, '32');
+    setKw(`$P${idx}E`, '0,0');
+    setKw(`$P${idx}R`, String(ch.range));
+    setKw(`$P${idx}G`, String(ch.gain ?? 1));
+    if (ch.voltage !== undefined) setKw(`$P${idx}V`, String(ch.voltage));
+    if (ch.display) {
+      setKw(`$P${idx}D`, ch.display === 'LOG' ? 'Logarithmic,4,0.1' : `Linear,0,${ch.range}`);
+    }
   }
+
+  // Coerce empty keyword values "" to " " per FCS 3.1 §3.2.4
+  for (const k of Object.keys(kw)) {
+    if (kw[k] === '') kw[k] = ' ';
+  }
+  setKw('$BEGINDATA', '0');
+  setKw('$ENDDATA', '0');
+
+  // Auto-select a safe ASCII delimiter if any key contains '/' or any token starts with '/'
+  const kwKeys = Object.keys(kw);
+  const allTokens = [...kwKeys, ...Object.values(kw)];
+  if (kwKeys.some((k) => k.includes(delimiter)) || allTokens.some((s) => s.startsWith(delimiter))) {
+    const candidates = ['/', '\x0c', '|', '\x1e', '\x1f', '!', '^', '~', '\\'];
+    const safe =
+      candidates.find((d) => allTokens.every((s) => !s.includes(d))) ??
+      candidates.find(
+        (d) => kwKeys.every((k) => !k.includes(d)) && allTokens.every((s) => !s.startsWith(d)),
+      );
+    if (safe) delimiter = safe;
+  }
+
+  const escapeVal = (s: string): string => s.replaceAll(delimiter, delimiter + delimiter);
 
   const encoder = new TextEncoder();
   const dataByteLen = tot * par * 4;
 
-  // Two-pass text sizing so $BEGINDATA / $ENDDATA are exact inside TEXT
+  // Converge $BEGINDATA / $ENDDATA offsets and only break after textBytes matches converged offsets
   let beginData = 0;
   let endData = 0;
   let textBytes = new Uint8Array(0);
   const textStart = 256;
+  let textEnd = textStart;
 
-  for (let pass = 0; pass < 3; pass++) {
-    kw['$BEGINDATA'] = String(beginData);
-    kw['$ENDDATA'] = String(endData);
+  if (dataByteLen === 0) {
+    setKw('$BEGINDATA', '0');
+    setKw('$ENDDATA', '0');
     let text = delimiter;
     for (const [k, v] of Object.entries(kw)) {
-      text += `${escapeVal(k)}${delimiter}${escapeVal(v)}${delimiter}`;
+      text += `${escapeVal(k)}${delimiter}${escapeVal(v === '' ? ' ' : v)}${delimiter}`;
     }
     textBytes = encoder.encode(text);
-    const textEnd = textStart + textBytes.length - 1;
-    beginData = textEnd + 1;
-    endData = dataByteLen > 0 ? beginData + dataByteLen - 1 : beginData;
+    textEnd = textStart + textBytes.length - 1;
+  } else {
+    for (let pass = 0; pass < 10; pass++) {
+      setKw('$BEGINDATA', String(beginData));
+      setKw('$ENDDATA', String(endData));
+      let text = delimiter;
+      for (const [k, v] of Object.entries(kw)) {
+        text += `${escapeVal(k)}${delimiter}${escapeVal(v === '' ? ' ' : v)}${delimiter}`;
+      }
+      textBytes = encoder.encode(text);
+      textEnd = textStart + textBytes.length - 1;
+      const nextBegin = textEnd + 1;
+      const nextEnd = nextBegin + dataByteLen - 1;
+      if (nextBegin === beginData && nextEnd === endData) {
+        break;
+      }
+      beginData = nextBegin;
+      endData = nextEnd;
+    }
   }
 
-  const textEnd = textStart + textBytes.length - 1;
-  const totalBytes = beginData + dataByteLen;
+  const totalBytes = dataByteLen > 0 ? beginData + dataByteLen : textEnd + 1;
   const out = new Uint8Array(totalBytes);
 
-  // 58-byte FCS 3.1 HEADER
-  const pad8 = (n: number): string => {
-    const s = String(n > 99_999_999 ? 0 : n);
-    return s.padStart(8, ' ');
-  };
+  // 58-byte FCS 3.1 HEADER (per §3.2.15, if either DATA offset > 99,999,999, BOTH header DATA offsets MUST be 0)
+  const pad8 = (n: number): string => String(n > 99_999_999 ? 0 : n).padStart(8, ' ');
+  const dataExceedsHeader = beginData > 99_999_999 || endData > 99_999_999;
+  const hdrBeginData = dataExceedsHeader ? 0 : beginData;
+  const hdrEndData = dataExceedsHeader ? 0 : endData;
   const headerStr =
     'FCS3.1' +
     '    ' +
     pad8(textStart) +
     pad8(textEnd) +
-    pad8(beginData) +
-    pad8(endData) +
+    pad8(hdrBeginData) +
+    pad8(hdrEndData) +
     pad8(0) +
     pad8(0);
   const headerBytes = encoder.encode(headerStr);
@@ -93,12 +155,14 @@ export function encodeSimpleFcs31(options: {
   out.set(textBytes, textStart);
 
   // Write interleaved float32 little-endian DATA segment
-  const view = new DataView(out.buffer, out.byteOffset + beginData, dataByteLen);
-  let offset = 0;
-  for (let e = 0; e < tot; e++) {
-    for (let c = 0; c < par; c++) {
-      view.setFloat32(offset, columns[c][e], true);
-      offset += 4;
+  if (dataByteLen > 0) {
+    const view = new DataView(out.buffer, out.byteOffset + beginData, dataByteLen);
+    let offset = 0;
+    for (let e = 0; e < tot; e++) {
+      for (let c = 0; c < par; c++) {
+        view.setFloat32(offset, columns[c][e], true);
+        offset += 4;
+      }
     }
   }
 

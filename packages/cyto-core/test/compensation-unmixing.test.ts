@@ -3,14 +3,18 @@ import {
   generateSpectralAuroraBundle,
   PBMC_COMP_CHANNELS,
   PBMC_GROUND_TRUTH_SPILLOVER,
+  SeededRng,
 } from '@flowcyto/cyto-data';
 import { describe, expect, it } from 'vitest';
 import {
   applyCompensation,
+  buildCompensationMatrix,
   computeSpilloverFromControls,
   computeSpilloverSpreadingMatrix,
   createNnlsScratch,
   extractSpectralSignatures,
+  invertMatrix,
+  matrixConditionNumber,
   parseFcs,
   solveNnlsFromGram,
   unmixSpectral,
@@ -204,5 +208,208 @@ describe('Fluorescence compensation and full-spectrum OLS/NNLS unmixing', () => 
         expect(Math.abs(comp.spillover[r][c] - PBMC_GROUND_TRUTH_SPILLOVER[r][c])).toBeLessThan(0.025);
       }
     }
+  });
+
+  it('P0/P1 regressions: uses universal unstained on unimodal positive controls, guards SSM deltaF<=0, removes WLS Neyman bias, prevents NNLS cycling, and enforces scale-aware matrix validation', () => {
+    const rng = new SeededRng(20261218);
+    const makeSimpleDs = (
+      names: string[],
+      cols: Float32Array[],
+      sampleName = 'Ctrl.fcs',
+    ): FcsDataset => ({
+      version: 'FCS3.1',
+      keywords: { $PAR: String(names.length), $TOT: String(cols[0].length) },
+      channels: names.map((name, i) => ({
+        index: i + 1,
+        name,
+        stain: name,
+        label: name,
+        range: 262144,
+        bits: 32,
+        amplification: [0, 0],
+        gain: 1,
+        isScatterOrTime: false,
+      })),
+      columns: cols,
+      eventCount: cols[0].length,
+      modality: 'conventional',
+      byteOrder: 'LE',
+      dataType: 'F',
+      delimiter: '/',
+      sampleName,
+    });
+
+    // 1. P0-1: Unimodal 100%-positive single-stain controls MUST use universal unstained (not 50/50 Otsu within the positive peak!)
+    const n = 1000;
+    const unstained = makeSimpleDs(
+      ['FITC-A', 'PE-A'],
+      [
+        Float32Array.from({ length: n }, () => rng.normal(200, 30)),
+        Float32Array.from({ length: n }, () => rng.normal(180, 30)),
+      ],
+      'Unstained.fcs',
+    );
+    // 100% positive FITC tube: primary ~ 50,000, spillover into PE = 0.25 -> PE ~ 180 + 0.25 * (FITC - 200)
+    const fitcMain = Float32Array.from({ length: n }, () => rng.normal(50000, 3000));
+    const fitcPe = Float32Array.from(
+      { length: n },
+      (_, i) => 180 + 0.25 * (fitcMain[i] - 200) + rng.normal(0, 600),
+    );
+    const fitcOnlyPos = makeSimpleDs(['FITC-A', 'PE-A'], [fitcMain, fitcPe], 'FITC_OnlyPos.fcs');
+
+    const peMain = Float32Array.from({ length: n }, () => rng.normal(40000, 2500));
+    const peFitc = Float32Array.from(
+      { length: n },
+      (_, i) => 200 + 0.08 * (peMain[i] - 180) + rng.normal(0, 500),
+    );
+    const peOnlyPos = makeSimpleDs(['FITC-A', 'PE-A'], [peFitc, peMain], 'PE_OnlyPos.fcs');
+
+    const compUnimodal = computeSpilloverFromControls({
+      unstained,
+      singleStains: { 'FITC-A': fitcOnlyPos, 'PE-A': peOnlyPos },
+      channels: ['FITC-A', 'PE-A'],
+    });
+    expect(compUnimodal.spillover[0][1]).toBeCloseTo(0.25, 2);
+    expect(compUnimodal.spillover[1][0]).toBeCloseTo(0.08, 2);
+
+    // 2. P0-2: SSM leaves row 0 when deltaF <= 0 (never clamps to 1!) and supports universal unstained on unimodal positive controls
+    const dimFailedCtrl = makeSimpleDs(
+      ['FITC-A', 'PE-A'],
+      [
+        Float32Array.from({ length: n }, () => 150), // constant/dimmer than unstained -> deltaF <= 0
+        Float32Array.from({ length: n }, () => rng.normal(180, 800)), // huge noise that would blow up if divided by sqrt(1)
+      ],
+      'Failed.fcs',
+    );
+    const ssmFailed = computeSpilloverSpreadingMatrix(
+      { 'FITC-A': dimFailedCtrl, 'PE-A': peOnlyPos },
+      compUnimodal,
+      { unstained },
+    );
+    expect(ssmFailed[0][1]).toBe(0); // Must be 0, NOT ~800 from clamping deltaF to 1!
+    // Unimodal positive PE control with universal unstained produces genuine non-zero spreading into FITC
+    expect(ssmFailed[1][0]).toBeGreaterThan(1.0);
+    expect(ssmFailed[1][0]).toBeLessThan(10.0);
+
+    // 3. P0-3: Two-step Poisson-Gaussian WLS eliminates Neyman chi^2 downward bias on dim/moderate signals & stays accurate at bright 2e6 scale
+    const D = 16;
+    const F = 2;
+    const detectors = Array.from({ length: D }, (_, d) => `D${d + 1}`);
+    const signatures: number[][] = Array.from({ length: D }, (_, d) => [
+      Math.exp(-0.5 * ((d - 4) / 2.2) ** 2),
+      Math.exp(-0.5 * ((d - 10) / 2.2) ** 2),
+    ]);
+    const wlsModel = {
+      id: 'wls_bias_test',
+      name: 'WLS Bias Test',
+      detectors,
+      endmembers: ['F1', 'F2'],
+      signatures,
+      includeAutofluorescence: false,
+      conditionNumber: matrixConditionNumber(signatures),
+      method: 'wls' as const,
+    };
+    const nMc = 4000;
+    const trueAbund = [500, 300];
+    const detCols = Array.from({ length: D }, () => new Float32Array(nMc));
+    for (let e = 0; e < nMc; e++) {
+      for (let d = 0; d < D; d++) {
+        const mu = signatures[d][0] * trueAbund[0] + signatures[d][1] * trueAbund[1];
+        const sd = Math.sqrt(400 + mu); // exact Poisson-Gaussian noise variance
+        detCols[d][e] = mu + rng.normal(0, sd);
+      }
+    }
+    const mcDs = makeSimpleDs(detectors, detCols, 'MC_Poisson.fcs');
+    const wlsRes = unmixSpectral(mcDs, wlsModel, 'wls');
+    let meanF1 = 0;
+    let meanF2 = 0;
+    for (let e = 0; e < nMc; e++) {
+      meanF1 += wlsRes.dataset.columns[0][e];
+      meanF2 += wlsRes.dataset.columns[1][e];
+    }
+    meanF1 /= nMc;
+    meanF2 /= nMc;
+    // Unbiased within < 3% (old |y_d| weighting had 15-35% systematic downward bias!)
+    expect(Math.abs(meanF1 - trueAbund[0]) / trueAbund[0]).toBeLessThan(0.03);
+    expect(Math.abs(meanF2 - trueAbund[1]) / trueAbund[1]).toBeLessThan(0.03);
+
+    // Bright 2e6 event WLS must remain exact without over-regularization from tiny raw weights
+    const brightCols = Array.from({ length: D }, (_, d) =>
+      new Float32Array([signatures[d][0] * 2_000_000 + signatures[d][1] * 1_500_000]),
+    );
+    const brightWls = unmixSpectral(makeSimpleDs(detectors, brightCols, 'Bright.fcs'), wlsModel, 'wls');
+    expect(brightWls.dataset.columns[0][0]).toBeCloseTo(2_000_000, -1);
+    expect(brightWls.dataset.columns[1][0]).toBeCloseTo(1_500_000, -1);
+
+    // 4. P0-4: Lawson-Hanson NNLS handles bright 1e6 signals and collinear active-set edge cases without cycling or starving variables
+    // Collinear columns 0 & 1 where adding 0 then 1 hits collinearity, while col 2 is strongly positive
+    const Gcollinear = [
+      new Float64Array([1, 1, 0]),
+      new Float64Array([1, 1, 0]),
+      new Float64Array([0, 0, 2]),
+    ];
+    const cBright = new Float64Array([1e6, 1e6 + 1e-3, 4e6]);
+    const xNnls = new Float64Array(3);
+    solveNnlsFromGram(Gcollinear, cBright, xNnls, createNnlsScratch(3));
+    expect(xNnls[0]).toBeGreaterThanOrEqual(0);
+    expect(xNnls[1]).toBeGreaterThanOrEqual(0);
+    expect(xNnls[0] + xNnls[1]).toBeCloseTo(1e6, -1);
+    expect(xNnls[2]).toBeCloseTo(2e6, -1); // Variable 2 MUST NOT be starved by active-set cycling on (0, 1)!
+
+    // 5. P1-3: Scale-aware invertMatrix & matrixConditionNumber + singular/underdetermined validation + applyCompensation inverse verification
+    expect(matrixConditionNumber([[1e-8, 0], [0, 1e-8]])).toBeCloseTo(1, 8);
+    expect(matrixConditionNumber([[1e8, 1e8], [1e8, 1e8]])).toBe(Infinity);
+    expect(matrixConditionNumber([[1, 0, 0], [0, 1, 0]])).toBe(Infinity); // underdetermined (rows < cols)
+    const invSmall = invertMatrix([[1e-8, 0], [0, 1e-8]]);
+    expect(invSmall[0][0]).toBeCloseTo(1e8, 0);
+
+    // Underdetermined F > D and duplicate endmembers rejected
+    expect(() =>
+      unmixSpectral(mcDs, {
+        ...wlsModel,
+        detectors: ['D1'],
+        endmembers: ['F1', 'F2'],
+        signatures: [[1, 0.5]],
+      }),
+    ).toThrow(/underdetermined/i);
+    expect(() =>
+      extractSpectralSignatures({
+        unstained: makeSimpleDs(['D1', 'D2'], [new Float32Array(50).fill(50), new Float32Array(50).fill(50)]),
+        singleStains: {
+          Autofluorescence: makeSimpleDs(['D1', 'D2'], [new Float32Array(50).fill(1000), new Float32Array(50).fill(200)]),
+        },
+        detectors: ['D1', 'D2'],
+        includeAutofluorescence: true,
+      }),
+    ).toThrow(/duplicate endmember/i);
+
+    // applyCompensation rejects migrated singular matrix carrying a fake identity inverse
+    expect(() =>
+      applyCompensation(unstained, {
+        id: 'bad_migrated',
+        name: 'Singular Placeholder',
+        channels: ['FITC-A', 'PE-A'],
+        spillover: [
+          [1, 1],
+          [1, 1],
+        ],
+        inverse: [
+          [1, 0],
+          [0, 1],
+        ],
+        conditionNumber: 1e12,
+      }),
+    ).toThrow(/singular/i);
+
+    // applyCompensation resolves legacy 1-based numeric channel indices ("1", "2") and Comp- prefix
+    const validComp = buildCompensationMatrix({
+      channels: ['1', 'Comp-PE-A'],
+      matrix: [
+        [1, 0.25],
+        [0, 1],
+      ],
+    });
+    const compLegacy = applyCompensation(fitcOnlyPos, validComp);
+    expect(compLegacy.keywords.FLOWCYTO_COMPENSATED).toBe('true');
   });
 });

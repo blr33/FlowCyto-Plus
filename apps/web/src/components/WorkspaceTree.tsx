@@ -1,12 +1,17 @@
 import { useState, type CSSProperties } from 'react';
-import { fixtures, type Fixture } from '../store/model';
-import { useStudio, viewFor } from '../store/workspaceStore';
+import { fixtures, type Fixture, type Sample } from '../store/model';
+import { MOD_KEY, useStudio, viewFor } from '../store/workspaceStore';
 import { Icon, num, pct } from './UI';
+
+const ROLE_CYCLE: Sample['role'][] = ['sample', 'fmo', 'unstained', 'single_stain'];
+
 export function WorkspaceTree() {
   const s = useStudio(),
     { study, index, gates } = s;
   const [controls, setControls] = useState(false);
   const group = study.samples.filter((x) => x.role === 'sample');
+  const isLocal = study.fixture === 'local';
+  const showControls = controls || group.length === 0;
   const rows = (id: string | null, level = 0): React.ReactNode =>
     gates
       .filter((g) => g.parentId === id)
@@ -17,6 +22,7 @@ export function WorkspaceTree() {
         >
           <button
             className={'population ' + (s.gateId === g.id ? 'active' : '')}
+            aria-current={s.gateId === g.id ? 'true' : undefined}
             style={{ paddingLeft: 9 + Math.min(8, level) * 10 }}
             title={g.name + ' · ' + num(s.count(g.id)) + ' events · Double-click to open'}
             data-testid={'gate-' + g.id}
@@ -45,8 +51,8 @@ export function WorkspaceTree() {
       <div className="workspace-head">
         <div className="row spread">
           <h3>Workspace{s.dirty ? ' •' : ''}</h3>
-          <span className={'badge ' + (study.fixture === 'local' ? 'badgeLocal' : '')}>
-            {study.fixture === 'local' ? 'My Project' : 'Demo'}
+          <span className={'badge ' + (isLocal ? 'badgeLocal' : '')}>
+            {isLocal ? 'My Project' : 'Demo'}
           </span>
         </div>
         <select
@@ -56,7 +62,7 @@ export function WorkspaceTree() {
           value={study.fixture}
           onChange={(e) => s.load(e.target.value as Fixture)}
         >
-          {study.fixture === 'local' && (
+          {isLocal && (
             <optgroup label="Current Project">
               <option value="local">Local Project ({study.samples.length} files)</option>
             </optgroup>
@@ -74,7 +80,7 @@ export function WorkspaceTree() {
             type="button"
             className="wsActionBtn primaryTint"
             data-testid="import-migrate"
-            title="Start a new workspace or open local FCS, LMD, ACS, WSP, or .flowcyto files (⌘O)"
+            title={`Start a new workspace or open local FCS, LMD, ACS, WSP, or .flowcyto files (${MOD_KEY}O)`}
             onClick={() => s.openImport('replace')}
           >
             <Icon name="import" size={13} /> Open / New
@@ -83,7 +89,7 @@ export function WorkspaceTree() {
             type="button"
             className="wsActionBtn"
             data-testid="sidebar-save"
-            title="Save current workspace as .flowcyto.json (⌘S)"
+            title={`Save current workspace as .flowcyto.json (${MOD_KEY}S)`}
             onClick={() => s.saveWorkspaceFile()}
           >
             <Icon name="save" size={13} /> Save
@@ -101,8 +107,12 @@ export function WorkspaceTree() {
               type="button"
               className="flat addSampleBtn"
               data-testid="add-samples-btn"
-              title="Add .fcs / .lmd samples to this workspace"
-              onClick={() => s.openImport('append')}
+              title={
+                isLocal
+                  ? 'Add .fcs / .lmd samples to this workspace'
+                  : 'Switch to your own files first — starts a fresh local project'
+              }
+              onClick={() => s.openImport(isLocal ? 'append' : 'replace')}
             >
               <Icon name="plus" size={12} /> Add
             </button>
@@ -114,13 +124,17 @@ export function WorkspaceTree() {
             return (
               <div key={kind}>
                 {control && (
-                  <button className="flat groupRow" onClick={() => setControls(!controls)}>
-                    <Icon name={controls ? 'down' : 'right'} size={13} />
+                  <button
+                    className="flat groupRow"
+                    aria-expanded={showControls}
+                    onClick={() => setControls(!showControls)}
+                  >
+                    <Icon name={showControls ? 'down' : 'right'} size={13} />
                     <Icon name="folder" size={13} />
                     Controls <code>{n}</code>
                   </button>
                 )}
-                {(!control || controls) &&
+                {(!control || showControls) &&
                   study.samples.map(
                     (a, i) =>
                       control === (a.role !== 'sample') && (
@@ -128,11 +142,13 @@ export function WorkspaceTree() {
                           <button
                             title={a.raw.sampleName + ' · QC ' + (a.qc.passed ? 'PASS' : 'WARN')}
                             data-testid={'sample-' + i}
+                            aria-current={index === i ? 'true' : undefined}
                             className={'sample ' + (index === i ? 'active' : '')}
                             onClick={() => s.change(study, i)}
                             onDoubleClick={() => s.openPlot('root', undefined, i)}
                           >
                             <span
+                              role="img"
                               className={'qcDot ' + (a.qc.passed ? 'good' : 'warn')}
                               aria-label={a.qc.passed ? 'QC PASS' : 'QC WARN'}
                             />
@@ -144,19 +160,41 @@ export function WorkspaceTree() {
                               </div>
                             </div>
                           </button>
-                          {study.fixture === 'local' && study.samples.length > 1 && (
-                            <button
-                              type="button"
-                              className="flat sampleRemoveBtn"
-                              aria-label={'Remove ' + a.name}
-                              title={'Remove ' + a.name}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                s.removeSample(i);
-                              }}
-                            >
-                              <Icon name="close" size={11} />
-                            </button>
+                          {isLocal && (
+                            <div className="sampleRowActions">
+                              <button
+                                type="button"
+                                className="flat sampleRoleBtn"
+                                aria-label={'Change role for ' + a.name}
+                                title={
+                                  'Role: ' +
+                                  a.role.replace('_', ' ') +
+                                  ' · Click to cycle (Sample / FMO / Unstained / Single stain)'
+                                }
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  const nextRole =
+                                    ROLE_CYCLE[(ROLE_CYCLE.indexOf(a.role) + 1) % ROLE_CYCLE.length];
+                                  s.setSampleRole(i, nextRole);
+                                }}
+                              >
+                                {a.role === 'sample' ? 'S' : a.role === 'fmo' ? 'F' : a.role === 'unstained' ? 'U' : 'C'}
+                              </button>
+                              {study.samples.length > 1 && (
+                                <button
+                                  type="button"
+                                  className="flat sampleRemoveBtn"
+                                  aria-label={'Remove ' + a.name}
+                                  title={'Remove ' + a.name}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    s.removeSample(i);
+                                  }}
+                                >
+                                  <Icon name="close" size={11} />
+                                </button>
+                              )}
+                            </div>
                           )}
                         </div>
                       ),
@@ -167,7 +205,7 @@ export function WorkspaceTree() {
           <button
             type="button"
             className="dropHintBtn"
-            onClick={() => s.openImport(study.fixture === 'local' ? 'append' : 'replace')}
+            onClick={() => s.openImport(isLocal ? 'append' : 'replace')}
           >
             <Icon name="import" size={12} />
             <span>Drop .fcs, .lmd, .wsp, or .flowcyto anywhere</span>
@@ -180,6 +218,7 @@ export function WorkspaceTree() {
           </div>
           <button
             onDoubleClick={() => s.openPlot('root')}
+            aria-current={s.gateId === 'root' ? 'true' : undefined}
             className={'population ' + (s.gateId === 'root' ? 'active' : '')}
             onMouseEnter={() => s.setHoveredGateId(null)}
             onClick={() => {
@@ -191,12 +230,22 @@ export function WorkspaceTree() {
             All Events<code>{num(s.count())}</code>
           </button>
           {rows(null)}
+          {!gates.length && (
+            <p className="smallText emptyPopHint">
+              Draw a gate on the plot or click Auto-Gate to start gating.
+            </p>
+          )}
         </div>
       </div>
       <div className="sidebarFoot">
         <button
           className="flat w-full applyGroupBtn"
-          disabled={!gates.length || !group.length}
+          disabled={!gates.length || group.length < 2}
+          title={
+            group.length < 2
+              ? 'Need at least 2 biological samples to apply gates across a group'
+              : 'Copy active sample gates to all other biological samples (replaces existing gates on those samples)'
+          }
           data-testid="apply-group"
           onClick={s.batch}
         >

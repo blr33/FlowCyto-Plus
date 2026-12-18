@@ -13,3 +13,5 @@ test-results/
 *.bak
 .env
 .env.local
+apps/desktop/src-tauri/resources/*.cjs
+assets/x-launch/

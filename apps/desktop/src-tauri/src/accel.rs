@@ -1,10 +1,26 @@
-use crate::vault::{parse_fcs_text_keywords, MAX_FCS_PAR};
+use crate::vault::{
+    is_supported_fcs_version, parse_fcs_byte_order, parse_fcs_text_keywords,
+    parse_header_offset_u64, read_bounded_regular_file, resolve_fcs_data_bounds,
+    resolve_stext_bounds, validate_fcs_float32_channels, FcsStreamReader, VaultError,
+    MAX_FCS_PAR, MAX_FCS_TEXT_BYTES,
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::Path;
 use thiserror::Error;
+
+pub const MAX_FCS_FILE_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_BIN_2D_SIZE: usize = 1024;
+
+impl From<VaultError> for AccelError {
+    fn from(err: VaultError) -> Self {
+        match err {
+            VaultError::Io(e) => AccelError::Io(e),
+            other => AccelError::InvalidFcs(other.to_string()),
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum AccelError {
@@ -73,9 +89,10 @@ pub struct Bin2DResult {
     pub out_of_range: u64,
 }
 
-/// Parses an FCS 3.x float32 listmode file from disk using Rayon-parallel column de-interleaving.
+/// Parses an FCS 3.x float32 listmode file from disk using bounded regular-file I/O and
+/// cache-friendly parallel column de-interleaving.
 pub fn parse_fcs31_file(path: &Path) -> Result<ParsedFcs31, AccelError> {
-    let bytes = fs::read(path)?;
+    let bytes = read_bounded_regular_file(path, MAX_FCS_FILE_BYTES)?;
     parse_fcs31_bytes(&bytes)
 }
 
@@ -91,35 +108,42 @@ pub fn parse_fcs31_bytes(bytes: &[u8]) -> Result<ParsedFcs31, AccelError> {
         .map_err(|_| AccelError::InvalidFcs("non-UTF8 FCS version header".to_string()))?
         .trim()
         .to_string();
-    if !version.starts_with("FCS") {
+    if !is_supported_fcs_version(&version) {
         return Err(AccelError::InvalidFcs(format!(
             "unexpected FCS version magic: {version}"
         )));
     }
 
-    let parse_offset = |slice: &[u8]| -> Result<usize, AccelError> {
-        let s = std::str::from_utf8(slice)
-            .map_err(|_| AccelError::InvalidFcs("invalid ASCII header offset".to_string()))?
-            .trim();
-        if s.is_empty() {
-            return Ok(0);
-        }
-        s.parse::<usize>()
-            .map_err(|_| AccelError::InvalidFcs(format!("invalid numeric offset: {s}")))
-    };
+    let file_len = bytes.len() as u64;
+    let text_start = parse_header_offset_u64(&bytes[10..18])?;
+    let text_end = parse_header_offset_u64(&bytes[18..26])?;
+    let header_data_start = parse_header_offset_u64(&bytes[26..34])?;
+    let header_data_end = parse_header_offset_u64(&bytes[34..42])?;
 
-    let text_start = parse_offset(&bytes[10..18])?;
-    let text_end = parse_offset(&bytes[18..26])?;
-    let header_data_start = parse_offset(&bytes[26..34])?;
-
-    if text_end < text_start || text_end >= bytes.len() {
+    if text_start < 58 || text_end < text_start || text_end >= file_len {
         return Err(AccelError::InvalidFcs(
             "invalid TEXT segment offsets".to_string(),
         ));
     }
+    let text_len = (text_end - text_start)
+        .checked_add(1)
+        .ok_or_else(|| AccelError::InvalidFcs("TEXT segment length overflow".to_string()))?;
+    if text_len > MAX_FCS_TEXT_BYTES {
+        return Err(AccelError::InvalidFcs(format!(
+            "TEXT segment exceeds maximum allowed size of {MAX_FCS_TEXT_BYTES} bytes"
+        )));
+    }
 
-    let keywords = parse_fcs_text_keywords(&bytes[text_start..=text_end])
-        .map_err(|e| AccelError::InvalidFcs(e.to_string()))?;
+    let mut keywords = parse_fcs_text_keywords(&bytes[text_start as usize..=text_end as usize])?;
+
+    // Parse and merge Supplemental TEXT ($BEGINSTEXT / $ENDSTEXT) if present.
+    let stext_bounds = resolve_stext_bounds(&keywords, file_len)?;
+    if let Some((st_start, st_end)) = stext_bounds {
+        let supp = parse_fcs_text_keywords(&bytes[st_start as usize..=st_end as usize])?;
+        for (k, v) in supp {
+            keywords.insert(k, v);
+        }
+    }
 
     let datatype = keywords
         .get("$DATATYPE")
@@ -160,92 +184,107 @@ pub fn parse_fcs31_bytes(bytes: &[u8]) -> Result<ParsedFcs31, AccelError> {
         .parse()
         .map_err(|_| AccelError::InvalidFcs("invalid $TOT".to_string()))?;
 
-    let byteord = keywords
-        .get("$BYTEORD")
-        .map(|s| s.trim())
-        .unwrap_or("1,2,3,4");
-    let little_endian = match byteord {
-        "1,2,3,4" => true,
-        "4,3,2,1" => false,
-        other => {
-            return Err(AccelError::InvalidFcs(format!(
-                "unsupported $BYTEORD '{other}'"
-            )));
-        }
-    };
+    let little_endian = parse_fcs_byte_order(&keywords)?;
+    let channels_meta = validate_fcs_float32_channels(&keywords, par)?;
 
-    let data_start = if header_data_start > 0 {
-        header_data_start
-    } else {
-        keywords
-            .get("$BEGINDATA")
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .unwrap_or(0)
-    };
+    let (data_start_u64, _data_end_u64, expected_bytes_u64) = resolve_fcs_data_bounds(
+        header_data_start,
+        header_data_end,
+        text_start,
+        text_end,
+        stext_bounds,
+        &keywords,
+        tot,
+        par,
+        file_len,
+    )?;
 
-    let stride = par
-        .checked_mul(4)
-        .ok_or_else(|| AccelError::InvalidFcs("stride overflow".to_string()))?;
-    let expected_bytes = tot
-        .checked_mul(stride)
-        .ok_or_else(|| AccelError::InvalidFcs("DATA byte length overflow".to_string()))?;
-
+    let data_start = usize::try_from(data_start_u64)
+        .map_err(|_| AccelError::InvalidFcs("DATA start offset overflow".to_string()))?;
+    let expected_bytes = usize::try_from(expected_bytes_u64)
+        .map_err(|_| AccelError::InvalidFcs("DATA byte length overflow".to_string()))?;
     let data_end_exclusive = data_start
         .checked_add(expected_bytes)
         .ok_or_else(|| AccelError::InvalidFcs("DATA offset overflow".to_string()))?;
 
-    if data_end_exclusive > bytes.len() {
-        return Err(AccelError::InvalidFcs(format!(
-            "DATA segment truncated: need {data_end_exclusive} bytes, file has {}",
-            bytes.len()
-        )));
-    }
-
-    let data_slice = &bytes[data_start..data_end_exclusive];
-
-    let mut channels = Vec::with_capacity(par);
-    for i in 1..=par {
-        let name = keywords
-            .get(&format!("$P{i}N"))
-            .cloned()
-            .unwrap_or_else(|| format!("P{i}"));
-        let stain = keywords.get(&format!("$P{i}S")).cloned();
-        let range = keywords
-            .get(&format!("$P{i}R"))
-            .and_then(|s| s.trim().parse::<f64>().ok())
-            .unwrap_or(262_144.0);
-        channels.push(ChannelInfo {
-            index: i - 1,
+    let channels: Vec<ChannelInfo> = channels_meta
+        .into_iter()
+        .enumerate()
+        .map(|(index, (name, stain, range))| ChannelInfo {
+            index,
             name,
             stain,
             range,
-        });
-    }
-
-    // Parallel column extraction: each channel thread writes a contiguous Vec<f32> without locking.
-    let columns: Vec<Vec<f32>> = (0..par)
-        .into_par_iter()
-        .map(|col_idx| {
-            let mut col = Vec::with_capacity(tot);
-            let col_byte_offset = col_idx * 4;
-            for event_idx in 0..tot {
-                let off = event_idx * stride + col_byte_offset;
-                let raw = [
-                    data_slice[off],
-                    data_slice[off + 1],
-                    data_slice[off + 2],
-                    data_slice[off + 3],
-                ];
-                let v = if little_endian {
-                    f32::from_le_bytes(raw)
-                } else {
-                    f32::from_be_bytes(raw)
-                };
-                col.push(v);
-            }
-            col
         })
         .collect();
+
+    let columns: Vec<Vec<f32>> = if tot == 0 {
+        (0..par).map(|_| Vec::new()).collect()
+    } else {
+        let data_slice = &bytes[data_start..data_end_exclusive];
+        let stride = par * 4;
+        const EVENT_CHUNK: usize = 16_384;
+        if tot <= EVENT_CHUNK {
+            let mut cols: Vec<Vec<f32>> = (0..par).map(|_| Vec::with_capacity(tot)).collect();
+            let mut off = 0usize;
+            for _ in 0..tot {
+                for col in &mut cols {
+                    let raw = [
+                        data_slice[off],
+                        data_slice[off + 1],
+                        data_slice[off + 2],
+                        data_slice[off + 3],
+                    ];
+                    col.push(if little_endian {
+                        f32::from_le_bytes(raw)
+                    } else {
+                        f32::from_be_bytes(raw)
+                    });
+                    off += 4;
+                }
+            }
+            cols
+        } else {
+            // Chunk-parallel sequential decode (1x DRAM pass instead of par*x strided scans).
+            let num_chunks = tot.div_ceil(EVENT_CHUNK);
+            let chunk_cols: Vec<Vec<Vec<f32>>> = (0..num_chunks)
+                .into_par_iter()
+                .map(|chunk_idx| {
+                    let start_ev = chunk_idx * EVENT_CHUNK;
+                    let end_ev = (start_ev + EVENT_CHUNK).min(tot);
+                    let count = end_ev - start_ev;
+                    let mut local: Vec<Vec<f32>> =
+                        (0..par).map(|_| Vec::with_capacity(count)).collect();
+                    let mut off = start_ev * stride;
+                    for _ in 0..count {
+                        for col in &mut local {
+                            let raw = [
+                                data_slice[off],
+                                data_slice[off + 1],
+                                data_slice[off + 2],
+                                data_slice[off + 3],
+                            ];
+                            col.push(if little_endian {
+                                f32::from_le_bytes(raw)
+                            } else {
+                                f32::from_be_bytes(raw)
+                            });
+                            off += 4;
+                        }
+                    }
+                    local
+                })
+                .collect();
+
+            let mut cols: Vec<Vec<f32>> = (0..par).map(|_| Vec::with_capacity(tot)).collect();
+            for chunk in chunk_cols {
+                for (dest, src) in cols.iter_mut().zip(chunk.into_iter()) {
+                    dest.extend_from_slice(&src);
+                }
+            }
+            cols
+        }
+    };
 
     Ok(ParsedFcs31 {
         version,
@@ -257,41 +296,71 @@ pub fn parse_fcs31_bytes(bytes: &[u8]) -> Result<ParsedFcs31, AccelError> {
     })
 }
 
-/// Computes per-channel summary statistics in parallel using Rayon.
+#[derive(Debug, Clone)]
+struct WelfordStats {
+    min_v: f64,
+    max_v: f64,
+    mean: f64,
+    m2: f64,
+    count: usize,
+}
+
+impl WelfordStats {
+    fn new() -> Self {
+        Self {
+            min_v: f64::INFINITY,
+            max_v: f64::NEG_INFINITY,
+            mean: 0.0,
+            m2: 0.0,
+            count: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, raw: f32) {
+        let v = raw as f64;
+        if !v.is_finite() {
+            return;
+        }
+        if v < self.min_v {
+            self.min_v = v;
+        }
+        if v > self.max_v {
+            self.max_v = v;
+        }
+        self.count += 1;
+        let delta = v - self.mean;
+        self.mean += delta / (self.count as f64);
+        let delta2 = v - self.mean;
+        self.m2 += delta * delta2;
+    }
+
+    fn finish(self) -> (f64, f64, f64, f64, usize) {
+        if self.count == 0 {
+            return (0.0, 0.0, 0.0, 0.0, 0);
+        }
+        let std_dev = if self.count > 1 {
+            (self.m2 / ((self.count - 1) as f64)).max(0.0).sqrt()
+        } else {
+            0.0
+        };
+        (self.min_v, self.max_v, self.mean, std_dev, self.count)
+    }
+}
+
+/// Computes per-channel summary statistics in parallel using Welford's online algorithm
+/// (sample standard deviation with `n - 1` divisor, matching `@flowcyto/cyto-core`).
 pub fn summarize_fcs31(parsed: &ParsedFcs31) -> FcsSummary {
     let channel_summaries: Vec<ChannelSummary> = parsed
         .channels
         .par_iter()
         .zip(parsed.columns.par_iter())
         .map(|(meta, col)| {
-            let mut min_v = f64::INFINITY;
-            let mut max_v = f64::NEG_INFINITY;
-            let mut sum = 0.0_f64;
-            let mut sum_sq = 0.0_f64;
-            let mut count = 0usize;
-
+            let mut acc = WelfordStats::new();
             for &raw in col {
-                let v = raw as f64;
-                if v.is_finite() {
-                    if v < min_v {
-                        min_v = v;
-                    }
-                    if v > max_v {
-                        max_v = v;
-                    }
-                    sum += v;
-                    sum_sq += v * v;
-                    count += 1;
-                }
+                acc.push(raw);
             }
-
-            let (min_out, max_out, mean, std_dev) = if count > 0 {
-                let mean = sum / (count as f64);
-                let var = ((sum_sq / (count as f64)) - mean * mean).max(0.0);
-                (min_v, max_v, mean, var.sqrt())
-            } else {
-                (0.0, 0.0, 0.0, 0.0)
-            };
+            let (min_out, max_out, mean, std_dev, count) = acc.finish();
 
             ChannelSummary {
                 name: meta.name.clone(),
@@ -323,10 +392,96 @@ pub fn summarize_fcs31(parsed: &ParsedFcs31) -> FcsSummary {
     }
 }
 
-/// Rayon-parallel 2D density histogram binner (`bins × bins`, e.g. `256×256` or `512×512`).
+/// Streams an FCS 3.x float32 listmode file through `FcsStreamReader` in bounded chunks
+/// (<= 16 MiB RAM peak) and computes per-channel Welford summary statistics without loading
+/// the full event matrix into memory.
+pub fn summarize_fcs31_file(path: &Path) -> Result<FcsSummary, AccelError> {
+    let mut reader = FcsStreamReader::open_file(path)?;
+    let header = reader.header().clone();
+    let par = header.channel_count;
+    let mut accumulators: Vec<WelfordStats> = (0..par).map(|_| WelfordStats::new()).collect();
+
+    const STREAM_CHUNK_EVENTS: usize = 65_536;
+    while let Some(chunk_cols) = reader.read_chunk_columnar(STREAM_CHUNK_EVENTS)? {
+        accumulators
+            .par_iter_mut()
+            .zip(chunk_cols.par_iter())
+            .for_each(|(acc, col)| {
+                for &raw in col {
+                    acc.push(raw);
+                }
+            });
+    }
+
+    let channel_summaries: Vec<ChannelSummary> = accumulators
+        .into_iter()
+        .enumerate()
+        .map(|(idx, acc)| {
+            let (min_out, max_out, mean, std_dev, count) = acc.finish();
+            ChannelSummary {
+                name: header.channel_names[idx].clone(),
+                stain: header.channel_stains[idx].clone(),
+                range: header.channel_ranges[idx],
+                min: min_out,
+                max: max_out,
+                mean,
+                std_dev,
+                finite_count: count,
+            }
+        })
+        .collect();
+
+    let spillover = header
+        .keywords
+        .get("$SPILLOVER")
+        .or_else(|| header.keywords.get("$SPILL"))
+        .or_else(|| header.keywords.get("SPILL"))
+        .cloned();
+
+    Ok(FcsSummary {
+        version: header.version,
+        event_count: header.event_count,
+        channel_count: par,
+        little_endian: header.little_endian,
+        channels: channel_summaries,
+        spillover,
+    })
+}
+
+fn normalize_axis_range_f64(min_v: f64, max_v: f64) -> (f64, f64) {
+    if !min_v.is_finite() || !max_v.is_finite() {
+        return (0.0, 1.0);
+    }
+    let (lo, hi) = if min_v <= max_v {
+        (min_v, max_v)
+    } else {
+        (max_v, min_v)
+    };
+    if !(hi > lo) {
+        let pad = (0.5_f64).max(lo.abs() * 1e-3);
+        (lo - pad, hi + pad)
+    } else {
+        (lo, hi)
+    }
+}
+
+fn clamp_f64_to_finite_f32(v: f64) -> f32 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    v.clamp(f32::MIN as f64, f32::MAX as f64) as f32
+}
+
+/// Rayon-parallel 2D density histogram binner (`bins × bins`, capped at `1..=1024`).
 ///
 /// Output grid is row-major (`counts[by * bins + bx]`), where `bx ∈ [0, bins)` corresponds
 /// to X (`[x_min, x_max]`) and `by ∈ [0, bins)` corresponds to Y (`[y_min, y_max]`).
+/// Matches `@flowcyto/cyto-core`'s `bin2D` semantics:
+/// - Finite out-of-range events are clamped into margin edge bins (`0` / `bins - 1`) while still
+///   incrementing `out_of_range`.
+/// - Constant axes are padded symmetrically (`[c - pad, c + pad]`) so constant events land in the
+///   center bin (`bins / 2`).
+/// - Auto-range uses pairwise finite `(x[i], y[i])` filtering and `f64` span arithmetic.
 pub fn bin_2d_parallel(
     x: &[f32],
     y: &[f32],
@@ -334,6 +489,20 @@ pub fn bin_2d_parallel(
     bins: usize,
     x_range: Option<(f32, f32)>,
     y_range: Option<(f32, f32)>,
+) -> Result<Bin2DResult, AccelError> {
+    bin_2d_parallel_with_options(x, y, mask, bins, x_range, y_range, true)
+}
+
+/// Configurable Rayon-parallel 2D density histogram binner allowing explicit control over
+/// `clamp_out_of_range` (`true` = FlowJo / TS `bin2D` margin clamping, `false` = drop out-of-range).
+pub fn bin_2d_parallel_with_options(
+    x: &[f32],
+    y: &[f32],
+    mask: Option<&[u8]>,
+    bins: usize,
+    x_range: Option<(f32, f32)>,
+    y_range: Option<(f32, f32)>,
+    clamp_out_of_range: bool,
 ) -> Result<Bin2DResult, AccelError> {
     if x.len() != y.len() {
         return Err(AccelError::InvalidBinParams(format!(
@@ -351,53 +520,60 @@ pub fn bin_2d_parallel(
             )));
         }
     }
-    if bins == 0 || bins > 4096 {
+    if bins == 0 || bins > MAX_BIN_2D_SIZE {
         return Err(AccelError::InvalidBinParams(format!(
-            "bins must be in 1..=4096, got {bins}"
+            "bins must be in 1..={MAX_BIN_2D_SIZE}, got {bins}"
         )));
     }
 
-    let (x_min, x_max) = match x_range {
+    let auto_ranges = if x_range.is_none() || y_range.is_none() {
+        Some(compute_joint_finite_ranges(x, y, mask))
+    } else {
+        None
+    };
+
+    let (x_min_f64, x_max_f64) = match x_range {
         Some((lo, hi)) => {
             if !lo.is_finite() || !hi.is_finite() || hi < lo {
                 return Err(AccelError::InvalidBinParams(
                     "x_range must be finite with max >= min".to_string(),
                 ));
             }
-            (lo, hi)
+            normalize_axis_range_f64(lo as f64, hi as f64)
         }
-        None => compute_finite_range(x, mask),
+        None => {
+            let (auto_x, _) = auto_ranges.unwrap();
+            normalize_axis_range_f64(auto_x.0, auto_x.1)
+        }
     };
 
-    let (y_min, y_max) = match y_range {
+    let (y_min_f64, y_max_f64) = match y_range {
         Some((lo, hi)) => {
             if !lo.is_finite() || !hi.is_finite() || hi < lo {
                 return Err(AccelError::InvalidBinParams(
                     "y_range must be finite with max >= min".to_string(),
                 ));
             }
-            (lo, hi)
+            normalize_axis_range_f64(lo as f64, hi as f64)
         }
-        None => compute_finite_range(y, mask),
+        None => {
+            let (_, auto_y) = auto_ranges.unwrap();
+            normalize_axis_range_f64(auto_y.0, auto_y.1)
+        }
     };
 
     let grid_len = bins * bins;
-    let x_span = (x_max - x_min) as f64;
-    let y_span = (y_max - y_min) as f64;
-    let x_scale = if x_span > 0.0 {
-        (bins as f64) / x_span
-    } else {
-        0.0
-    };
-    let y_scale = if y_span > 0.0 {
-        (bins as f64) / y_span
-    } else {
-        0.0
-    };
+    let x_span = x_max_f64 - x_min_f64;
+    let y_span = y_max_f64 - y_min_f64;
+    let has_x_span = x_span > 0.0 && x_span.is_finite();
+    let has_y_span = y_span > 0.0 && y_span.is_finite();
+    let bins_f64 = bins as f64;
 
     const CHUNK_SIZE: usize = 32_768;
     let n = x.len();
     let num_chunks = n.div_ceil(CHUNK_SIZE);
+    let max_bin = (bins - 1) as f64;
+    let center_bin = bins / 2;
 
     let (counts, total_binned, out_of_range) = (0..num_chunks)
         .into_par_iter()
@@ -416,26 +592,46 @@ pub fn bin_2d_parallel(
 
                     let xv = x[i];
                     let yv = y[i];
-                    if !xv.is_finite()
-                        || !yv.is_finite()
-                        || xv < x_min
-                        || xv > x_max
-                        || yv < y_min
-                        || yv > y_max
-                    {
+                    if !xv.is_finite() || !yv.is_finite() {
                         local_oor += 1;
                         continue;
                     }
 
-                    let bx = if x_span > 0.0 {
-                        (((xv - x_min) as f64 * x_scale).floor() as usize).min(bins - 1)
+                    let xvf = xv as f64;
+                    let yvf = yv as f64;
+                    let is_oor =
+                        xvf < x_min_f64 || xvf > x_max_f64 || yvf < y_min_f64 || yvf > y_max_f64;
+                    if is_oor {
+                        local_oor += 1;
+                        if !clamp_out_of_range {
+                            continue;
+                        }
+                    }
+
+                    let bx = if has_x_span {
+                        let raw = (((xvf - x_min_f64) / x_span) * bins_f64).floor();
+                        if !raw.is_finite() || raw <= 0.0 {
+                            0
+                        } else if raw >= max_bin {
+                            bins - 1
+                        } else {
+                            raw as usize
+                        }
                     } else {
-                        0
+                        center_bin.min(bins - 1)
                     };
-                    let by = if y_span > 0.0 {
-                        (((yv - y_min) as f64 * y_scale).floor() as usize).min(bins - 1)
+
+                    let by = if has_y_span {
+                        let raw = (((yvf - y_min_f64) / y_span) * bins_f64).floor();
+                        if !raw.is_finite() || raw <= 0.0 {
+                            0
+                        } else if raw >= max_bin {
+                            bins - 1
+                        } else {
+                            raw as usize
+                        }
                     } else {
-                        0
+                        center_bin.min(bins - 1)
                     };
 
                     local_counts[by * bins + bx] += 1;
@@ -459,10 +655,10 @@ pub fn bin_2d_parallel(
 
     Ok(Bin2DResult {
         bins,
-        x_min,
-        x_max,
-        y_min,
-        y_max,
+        x_min: clamp_f64_to_finite_f32(x_min_f64),
+        x_max: clamp_f64_to_finite_f32(x_max_f64),
+        y_min: clamp_f64_to_finite_f32(y_min_f64),
+        y_max: clamp_f64_to_finite_f32(y_max_f64),
         counts,
         max_count,
         total_binned,
@@ -470,35 +666,84 @@ pub fn bin_2d_parallel(
     })
 }
 
-fn compute_finite_range(values: &[f32], mask: Option<&[u8]>) -> (f32, f32) {
-    let (min_v, max_v) = values
-        .par_iter()
-        .enumerate()
+/// Computes pairwise finite `(x_range, y_range)` in parallel, skipping any event where
+/// `mask[i] == 0` OR either `x[i]` or `y[i]` is non-finite.
+fn compute_joint_finite_ranges(
+    x: &[f32],
+    y: &[f32],
+    mask: Option<&[u8]>,
+) -> ((f64, f64), (f64, f64)) {
+    const CHUNK_SIZE: usize = 32_768;
+    let n = x.len();
+    let num_chunks = n.div_ceil(CHUNK_SIZE);
+
+    let (x_lo, x_hi, y_lo, y_hi) = (0..num_chunks)
+        .into_par_iter()
         .fold(
-            || (f32::INFINITY, f32::NEG_INFINITY),
-            |(lo, hi), (idx, &v)| {
-                if let Some(m) = mask {
-                    if m[idx] == 0 {
-                        return (lo, hi);
+            || {
+                (
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                )
+            },
+            |(mut xl, mut xh, mut yl, mut yh), chunk_idx| {
+                let start = chunk_idx * CHUNK_SIZE;
+                let end = (start + CHUNK_SIZE).min(n);
+                for i in start..end {
+                    if let Some(m) = mask {
+                        if m[i] == 0 {
+                            continue;
+                        }
+                    }
+                    let xv = x[i];
+                    let yv = y[i];
+                    if xv.is_finite() && yv.is_finite() {
+                        let xvf = xv as f64;
+                        let yvf = yv as f64;
+                        if xvf < xl {
+                            xl = xvf;
+                        }
+                        if xvf > xh {
+                            xh = xvf;
+                        }
+                        if yvf < yl {
+                            yl = yvf;
+                        }
+                        if yvf > yh {
+                            yh = yvf;
+                        }
                     }
                 }
-                if v.is_finite() {
-                    (lo.min(v), hi.max(v))
-                } else {
-                    (lo, hi)
-                }
+                (xl, xh, yl, yh)
             },
         )
         .reduce(
-            || (f32::INFINITY, f32::NEG_INFINITY),
-            |(lo1, hi1), (lo2, hi2)| (lo1.min(lo2), hi1.max(hi2)),
+            || {
+                (
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                )
+            },
+            |(xl1, xh1, yl1, yh1), (xl2, xh2, yl2, yh2)| {
+                (xl1.min(xl2), xh1.max(xh2), yl1.min(yl2), yh1.max(yh2))
+            },
         );
 
-    if min_v.is_finite() && max_v.is_finite() {
-        (min_v, max_v)
+    let xr = if x_lo.is_finite() && x_hi.is_finite() {
+        (x_lo, x_hi)
     } else {
         (0.0, 1.0)
-    }
+    };
+    let yr = if y_lo.is_finite() && y_hi.is_finite() {
+        (y_lo, y_hi)
+    } else {
+        (0.0, 1.0)
+    };
+    (xr, yr)
 }
 
 /// Deterministic FCS 3.1 float32 binary encoder used by Rust unit tests to match
@@ -548,7 +793,7 @@ pub(crate) fn encode_test_fcs31(
     let mut end_data = 0usize;
     let mut text_bytes = Vec::new();
 
-    for _ in 0..3 {
+    for _ in 0..8 {
         kw.insert("$BEGINDATA".into(), begin_data.to_string());
         kw.insert("$ENDDATA".into(), end_data.to_string());
         let mut text = String::from("/");
@@ -560,15 +805,23 @@ pub(crate) fn encode_test_fcs31(
         }
         text_bytes = text.into_bytes();
         let text_end = text_start + text_bytes.len() - 1;
-        begin_data = text_end + 1;
-        end_data = if data_byte_len > 0 {
-            begin_data + data_byte_len - 1
+        let next_begin = if data_byte_len > 0 { text_end + 1 } else { 0 };
+        let next_end = if data_byte_len > 0 {
+            next_begin + data_byte_len - 1
         } else {
-            begin_data
+            0
         };
+        if next_begin == begin_data && next_end == end_data {
+            break;
+        }
+        begin_data = next_begin;
+        end_data = next_end;
     }
 
     let text_end = text_start + text_bytes.len() - 1;
+    let header_data_overflow = begin_data > 99_999_999 || end_data > 99_999_999;
+    let hdr_begin = if header_data_overflow { 0 } else { begin_data };
+    let hdr_end = if header_data_overflow { 0 } else { end_data };
     let pad8 = |n: usize| -> String {
         let val = if n > 99_999_999 { 0 } else { n };
         format!("{val:>8}")
@@ -578,13 +831,18 @@ pub(crate) fn encode_test_fcs31(
         "FCS3.1    {}{}{}{}{}{}",
         pad8(text_start),
         pad8(text_end),
-        pad8(begin_data),
-        pad8(end_data),
+        pad8(hdr_begin),
+        pad8(hdr_end),
         pad8(0),
         pad8(0)
     );
 
-    let mut out = vec![b' '; begin_data + data_byte_len];
+    let total_len = if data_byte_len > 0 {
+        begin_data + data_byte_len
+    } else {
+        text_end + 1
+    };
+    let mut out = vec![b' '; total_len];
     out[..header.len()].copy_from_slice(header.as_bytes());
     out[text_start..=text_end].copy_from_slice(&text_bytes);
 
@@ -670,7 +928,7 @@ mod tests {
             )
             .unwrap();
 
-            // Sequential reference calculation
+            // Sequential reference calculation (default margin clamping parity with TS bin2D)
             let mut ref_counts = vec![0u32; bins * bins];
             let mut ref_binned = 0u64;
             let mut ref_oor = 0u64;
@@ -681,12 +939,15 @@ mod tests {
                 }
                 let xv = x[i];
                 let yv = y[i];
-                if !xv.is_finite() || !yv.is_finite() || xv < 0.0 || xv > 100.0 || yv < 0.0 || yv > 100.0 {
+                if !xv.is_finite() || !yv.is_finite() {
                     ref_oor += 1;
                     continue;
                 }
-                let bx = (((xv as f64) * scale).floor() as usize).min(bins - 1);
-                let by = (((yv as f64) * scale).floor() as usize).min(bins - 1);
+                if xv < 0.0 || xv > 100.0 || yv < 0.0 || yv > 100.0 {
+                    ref_oor += 1;
+                }
+                let bx = (((xv as f64) * scale).floor().clamp(0.0, (bins - 1) as f64)) as usize;
+                let by = (((yv as f64) * scale).floor().clamp(0.0, (bins - 1) as f64)) as usize;
                 ref_counts[by * bins + bx] += 1;
                 ref_binned += 1;
             }
@@ -696,20 +957,115 @@ mod tests {
             assert_eq!(par_res.out_of_range, ref_oor);
             assert_eq!(par_res.counts.iter().map(|&c| c as u64).sum::<u64>(), ref_binned);
             assert_eq!(par_res.max_count, *ref_counts.iter().max().unwrap());
-            // Exact (100.0, 100.0) point landed in top-right bin (bins-1, bins-1).
+            // Exact (100.0, 100.0) and clamped y[3]=150.0 landed in top margin bins.
             assert!(par_res.counts[(bins - 1) * bins + (bins - 1)] >= 1);
+
+            // Opt-out drop mode (clamp_out_of_range = false) drops y[3] = 150.0
+            let drop_res = bin_2d_parallel_with_options(
+                &x,
+                &y,
+                Some(&mask),
+                bins,
+                Some((0.0, 100.0)),
+                Some((0.0, 100.0)),
+                false,
+            )
+            .unwrap();
+            assert_eq!(drop_res.total_binned, ref_binned - 1);
+            assert_eq!(drop_res.out_of_range, ref_oor);
         }
     }
 
     #[test]
-    fn bin_2d_rejects_mismatched_lengths_and_handles_constant_axis() {
+    fn bin_2d_rejects_mismatched_lengths_caps_bins_and_centers_constant_axis() {
         assert!(bin_2d_parallel(&[1.0, 2.0], &[1.0], None, 256, None, None).is_err());
         assert!(bin_2d_parallel(&[1.0], &[1.0], None, 0, None, None).is_err());
+        assert!(bin_2d_parallel(&[1.0], &[1.0], None, MAX_BIN_2D_SIZE + 1, None, None).is_err());
 
+        // Constant axis pads [5-0.5, 5+0.5] and [2-0.5, 2+0.5] -> center bin (8, 8) matching TS bin2D.
         let const_res = bin_2d_parallel(&[5.0, 5.0, 5.0], &[2.0, 2.0, 2.0], None, 16, None, None).unwrap();
         assert_eq!(const_res.total_binned, 3);
-        assert_eq!(const_res.counts[0], 3);
+        assert_eq!(const_res.x_min, 4.5);
+        assert_eq!(const_res.x_max, 5.5);
+        assert_eq!(const_res.y_min, 1.5);
+        assert_eq!(const_res.y_max, 2.5);
+        assert_eq!(const_res.counts[8 * 16 + 8], 3);
         assert_eq!(const_res.max_count, 3);
+    }
+
+    #[test]
+    fn bin_2d_avoids_f32_span_overflow_and_uses_pairwise_finite_auto_range() {
+        // f32 subtraction (-2e38 - 2e38) would overflow f32::MAX if not widened to f64 first!
+        let wide_res = bin_2d_parallel(
+            &[-2e38_f32, 0.0, 2e38_f32],
+            &[-2e38_f32, 0.0, 2e38_f32],
+            None,
+            16,
+            Some((-2e38_f32, 2e38_f32)),
+            Some((-2e38_f32, 2e38_f32)),
+        )
+        .unwrap();
+        assert_eq!(wide_res.total_binned, 3);
+        assert_eq!(wide_res.counts[0], 1);
+        assert_eq!(wide_res.counts[8 * 16 + 8], 1);
+        assert_eq!(wide_res.counts[15 * 16 + 15], 1);
+
+        // Pairwise finite auto-range must ignore (1e9, NaN) so valid [0, 10] events are not crushed.
+        let pair_res = bin_2d_parallel(
+            &[0.0, 5.0, 10.0, 1e9],
+            &[0.0, 5.0, 10.0, f32::NAN],
+            None,
+            16,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(pair_res.x_min, 0.0);
+        assert_eq!(pair_res.x_max, 10.0);
+        assert_eq!(pair_res.total_binned, 3);
+        assert_eq!(pair_res.out_of_range, 1);
+        assert_eq!(pair_res.counts[15 * 16 + 15], 1);
+    }
+
+    #[test]
+    fn rejects_zero_data_start_and_streams_welford_summary_accurately() {
+        // P0: header_data_start == 0 with missing/$BEGINDATA == 0 must NOT parse ASCII header as f32!
+        let text = "/$DATATYPE/F/$MODE/L/$PAR/2/$TOT/2/$BYTEORD/1,2,3,4/";
+        let text_start = 64usize;
+        let text_end = text_start + text.len() - 1;
+        let header = format!(
+            "FCS3.1    {:>8}{:>8}{:>8}{:>8}{:>8}{:>8}",
+            text_start, text_end, 0, 0, 0, 0
+        );
+        let mut bad = vec![b' '; 256];
+        bad[..header.len()].copy_from_slice(header.as_bytes());
+        bad[text_start..=text_end].copy_from_slice(text.as_bytes());
+        assert!(matches!(
+            parse_fcs31_bytes(&bad),
+            Err(AccelError::InvalidFcs(_))
+        ));
+
+        // High-baseline channel verifies Welford sample std_dev (n-1 divisor) + streaming file parity.
+        let cols = vec![
+            vec![1_000_001.0_f32, 1_000_002.0, 1_000_003.0],
+            vec![10.0_f32, 20.0, 30.0],
+        ];
+        let bytes = encode_test_fcs31(&["Time", "FSC-A"], &cols, true);
+        let parsed = parse_fcs31_bytes(&bytes).unwrap();
+        let mem_summary = summarize_fcs31(&parsed);
+        assert!((mem_summary.channels[0].mean - 1_000_002.0).abs() < 1e-6);
+        assert!((mem_summary.channels[0].std_dev - 1.0).abs() < 1e-6);
+        assert!((mem_summary.channels[1].std_dev - 10.0).abs() < 1e-6);
+
+        let dir = tempfile::tempdir().unwrap();
+        let fcs_path = dir.path().join("welford.fcs");
+        std::fs::write(&fcs_path, &bytes).unwrap();
+        let stream_summary = summarize_fcs31_file(&fcs_path).unwrap();
+        assert_eq!(stream_summary.event_count, mem_summary.event_count);
+        assert_eq!(stream_summary.channel_count, mem_summary.channel_count);
+        assert!((stream_summary.channels[0].mean - mem_summary.channels[0].mean).abs() < 1e-9);
+        assert!((stream_summary.channels[0].std_dev - mem_summary.channels[0].std_dev).abs() < 1e-9);
+        assert!((stream_summary.channels[1].std_dev - mem_summary.channels[1].std_dev).abs() < 1e-9);
     }
 
     #[test]

@@ -7,13 +7,65 @@ import {
   type ColormapName,
 } from '@flowcyto/cyto-core';
 import { popout } from '../store/windowManager';
-import { useStudio, viewFor, type Drawing } from '../store/workspaceStore';
+import { MOD_KEY, useStudio, viewFor, type Drawing } from '../store/workspaceStore';
 import { useResult, run } from '../store/compute';
 import { AxisScale, GateInspector } from './GateInspector';
-import { CytoPlot, isGateCompatible } from './plots/CytoPlot';
+import { CytoPlot, isGateCompatible, type FmoGuide } from './plots/CytoPlot';
 import { isGateDragging } from './plots/GateOverlay';
-import { Channel, Icon, num, pct } from './UI';
-import type { View } from '../workers/engine';
+import { Channel, HelpTip, Icon, num, pct } from './UI';
+import type { Sample, View } from '../workers/engine';
+
+function matchFmoControl(
+  fmoSamples: Sample[],
+  data: Sample['data'],
+  v: View,
+): { ctrl: Sample; axis: 'x' | 'y'; channel: string; label: string } | undefined {
+  const hist = v.type === 'histogram' || v.type === 'ridge';
+  const axesToCheck: Array<{ axis: 'x' | 'y'; name: string }> = hist
+    ? [{ axis: 'x', name: v.x }]
+    : [
+        { axis: 'y', name: v.y },
+        { axis: 'x', name: v.x },
+      ];
+  for (const { axis, name } of axesToCheck) {
+    const chIdx = resolveChannelIndex(data, name);
+    const ch = chIdx >= 0 ? data.channels[chIdx] : undefined;
+    if (!ch) continue;
+    const chTokens = [ch.name, ch.name.replace(/-[AWH]$/i, ''), ch.stain?.trim() ?? '']
+      .map((t) => t.toLowerCase())
+      .filter((t) => t.length >= 2);
+    for (const ctrl of fmoSamples) {
+      const fmoTokens = ctrl.raw.sampleName
+        .replace(/\.(fcs|lmd)$/i, '')
+        .split(/[-_/\s]+/)
+        .map((t) => t.toLowerCase())
+        .filter((t) => t.length >= 2 && !/^(fmo|ctrl|control|donor\d*|sample\d*|tube\d*)$/.test(t));
+      if (fmoTokens.some((ft) => chTokens.some((ct) => ct === ft || ct.startsWith(ft + '-')))) {
+        const displayLabel = (ch.stain?.trim() || ch.name) + ' FMO';
+        return { ctrl, axis, channel: ch.name, label: displayLabel };
+      }
+    }
+  }
+  return undefined;
+}
+function firstFmoChannel(fmoSamples: Sample[], data: Sample['data']): string | undefined {
+  for (const ctrl of fmoSamples) {
+    const fmoTokens = ctrl.raw.sampleName
+      .replace(/\.(fcs|lmd)$/i, '')
+      .split(/[-_/\s]+/)
+      .map((t) => t.toLowerCase())
+      .filter((t) => t.length >= 2 && !/^(fmo|ctrl|control|donor\d*|sample\d*|tube\d*)$/.test(t));
+    for (const ch of data.channels) {
+      const chTokens = [ch.name, ch.name.replace(/-[AWH]$/i, ''), ch.stain?.trim() ?? '']
+        .map((t) => t.toLowerCase())
+        .filter((t) => t.length >= 2);
+      if (fmoTokens.some((ft) => chTokens.some((ct) => ct === ft || ct.startsWith(ft + '-')))) {
+        return ch.name;
+      }
+    }
+  }
+  return undefined;
+}
 
 const modes = {
   density: 'Pseudocolor Density',
@@ -57,6 +109,11 @@ function Ribbon() {
             <Icon name="pulse" size={14} />
             <strong>Flow-rate QC</strong>
           </button>
+          <HelpTip
+            align="left"
+            label="Flow-rate QC"
+            text="PeacoQC-style flow stability audit across acquisition time bins. Check 'Exclude flagged events' to remove clogs or fluidics spikes from all plots, stats, and exports."
+          />
           <span className={qc.flaggedBinCount ? 'warn' : 'good'}>
             {qc.flaggedBinCount} / {qc.totalBins} bins flagged
           </span>
@@ -117,18 +174,18 @@ function History() {
     <div className="row" style={{ gap: 2 }}>
       <button
         className="flat iconOnly"
-        title="Undo (⌘Z)"
+        title={`Undo (${MOD_KEY}Z)`}
         aria-label="Undo"
-        disabled={!s.history.past.length}
+        disabled={s.busy || !s.history.past.length}
         onClick={() => s.travel()}
       >
         <Icon name="undo" size={15} />
       </button>
       <button
         className="flat iconOnly"
-        title="Redo (⇧⌘Z)"
+        title={`Redo (${MOD_KEY === '⌘' ? '⇧⌘Z' : 'Ctrl+Y'})`}
         aria-label="Redo"
-        disabled={!s.history.future.length}
+        disabled={s.busy || !s.history.future.length}
         onClick={() => s.travel(true)}
       >
         <Icon name="redo" size={15} />
@@ -140,9 +197,20 @@ function History() {
 function AutoGate() {
   const s = useStudio();
   return (
-    <button className="primary" data-testid="ai-propose-gates" onClick={s.propose}>
-      <Icon name="ai" size={14} /> Auto-Gate
-    </button>
+    <div className="row" style={{ gap: 4 }}>
+      <button
+        className="primary"
+        data-testid="ai-propose-gates"
+        title="Offline local heuristic gating for standard immune panels (no cloud AI). Review before applying."
+        onClick={s.propose}
+      >
+        <Icon name="ai" size={14} /> Auto-Gate
+      </button>
+      <HelpTip
+        label="Offline Auto-Gate"
+        text="Runs 100% locally using marker-name & bimodal valley heuristics (no cloud LLM). Best on standard PBMC/immune panels; for custom panels, connect Claude/Codex via AI Agents (MCP) in the bottom-right footer."
+      />
+    </div>
   );
 }
 
@@ -247,18 +315,32 @@ function WorkspaceHeader({ grid, toggle }: { grid: boolean; toggle: () => void }
           <Icon name={grid ? 'grid' : 'focus'} size={15} />
           {grid ? '2 × 3' : '2 × 2'}
         </button>
-        <button className="flat" data-testid="popout-strategy" onClick={s.openStrategy}>
-          Strategy <Icon name="popout" size={14} />
-        </button>
+          <button
+            className="flat"
+            data-testid="popout-strategy"
+            title="Open the full gating hierarchy progression in a separate window"
+            onClick={s.openStrategy}
+          >
+            Strategy <Icon name="popout" size={14} />
+          </button>
         <AutoGate />
       </div>
     </div>
   );
 }
 
-function Options({ ctrl }: { ctrl: boolean }) {
+function Options({
+  hasFmo,
+  fmoMatch,
+  firstFmoCh,
+}: {
+  hasFmo: boolean;
+  fmoMatch: boolean;
+  firstFmoCh?: string;
+}) {
   const s = useStudio();
   const { data, gates, view: v, setView, lut, setLut, fmo, setFmo } = s;
+  const hist = v.type === 'histogram' || v.type === 'ridge';
   function axis(k: 'x' | 'y', ch: string) {
     const t = defaultTransformForChannel(data.channels[resolveChannelIndex(data, ch)], data.modality);
     setView({ ...v, [k]: ch, ['t' + k]: t });
@@ -272,15 +354,31 @@ function Options({ ctrl }: { ctrl: boolean }) {
       <button
         type="button"
         className="flat iconOnly swapBtn"
-        title="Swap X and Y axes (X)"
+        title={hist ? 'Swap unavailable on 1D plots' : 'Swap X and Y axes (X)'}
         aria-label="Swap axes"
+        disabled={hist}
         onClick={s.swapAxes}
       >
         <Icon name="swap" size={14} />
       </button>
-      <div className="axisPair">
-        <Channel axis="Y" ds={data} value={v.y} onChange={(a) => axis('y', a)} />
-        <AxisScale axis="y" />
+      <div className={'axisPair' + (hist ? ' disabled' : '')}>
+        <label className="channel">
+          <b>Y</b>
+          <select
+            aria-label="Y channel"
+            disabled={hist}
+            value={v.y}
+            onChange={(e) => axis('y', e.target.value)}
+          >
+            {data.channels.map((c) => (
+              <option key={c.index} value={c.name}>
+                {c.stain && c.stain !== c.name ? c.stain + ' · ' : ''}
+                {c.name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <AxisScale axis="y" disabled={hist} />
       </div>
       <select
         aria-label="Plot type"
@@ -306,16 +404,36 @@ function Options({ ctrl }: { ctrl: boolean }) {
           </option>
         ))}
       </select>
-      <label title="CCR7 minus-one control · 99th percentile in CD4+">
+      <label
+        title={
+          hasFmo
+            ? 'Fluorescence minus-one (FMO) control · 99th percentile threshold in parent population'
+            : 'Load an FMO control tube to overlay the 99th percentile boundary'
+        }
+      >
         <input
           type="checkbox"
           data-testid="fmo-toggle"
-          disabled={!ctrl}
-          checked={!!ctrl && fmo && v.y === 'BV605-A'}
+          disabled={!hasFmo}
+          checked={hasFmo && fmo && fmoMatch}
           onChange={(e) => {
             setFmo(e.target.checked);
-            if (e.target.checked && v.y !== 'BV605-A')
-              s.select(gates.find((g) => g.type === 'quadrant' && g.yChannel === 'BV605-A')?.id ?? 'root');
+            if (e.target.checked && !fmoMatch && firstFmoCh) {
+              const targetGate = gates.find(
+                (g) =>
+                  g.type !== 'boolean' &&
+                  (g.xChannel === firstFmoCh || ('yChannel' in g && g.yChannel === firstFmoCh)),
+              );
+              if (targetGate) {
+                s.select(targetGate.id);
+              } else {
+                const t = defaultTransformForChannel(
+                  data.channels[resolveChannelIndex(data, firstFmoCh)],
+                  data.modality,
+                );
+                setView(hist ? { ...v, x: firstFmoCh, tx: t } : { ...v, y: firstFmoCh, ty: t });
+              }
+            }
           }}
         />{' '}
         FMO
@@ -373,8 +491,8 @@ function Progression({ grid = false }: { grid?: boolean }) {
     <div className="progression">
       {panels.map(({ g, view, title }, i) => {
         const id = g?.id ?? 'root';
-        const focus = () => s.select(id, gates, view);
-        const open = () => s.openPlot(id, view);
+        const focus = () => s.select(id, gates, g ? undefined : view);
+        const open = () => s.openPlot(id, g ? undefined : view);
         const selected = strategy && (g ? g.id === gate?.id : s.view.x === view.x && s.view.y === view.y);
         return (
           <section
@@ -426,24 +544,33 @@ function Progression({ grid = false }: { grid?: boolean }) {
 function Metrics() {
   const s = useStudio();
   const { data, view: v, gate } = s;
+  const hist = v.type === 'histogram' || v.type === 'ridge';
   const x = data.columns[resolveChannelIndex(data, v.x)];
   const y = data.columns[resolveChannelIndex(data, v.y)];
   const selected = s.mask(gate?.id);
   const ready = !!s.ev && (!gate || !!selected);
   const cachedMfi = useRef<[number, number]>([NaN, NaN]);
   const [mx, my] = useMemo(() => {
-    if (!ready) return [NaN, NaN];
+    if (!ready || !x || !y) return [NaN, NaN];
     if (isGateDragging()) return cachedMfi.current;
     let sumX = 0,
       sumY = 0,
-      n = 0;
+      nx = 0,
+      ny = 0;
     for (let i = 0; i < x.length; i++)
       if (!selected || selected[i]) {
-        sumX += x[i];
-        sumY += y[i];
-        n++;
+        const xv = x[i],
+          yv = y[i];
+        if (Number.isFinite(xv)) {
+          sumX += xv;
+          nx++;
+        }
+        if (Number.isFinite(yv)) {
+          sumY += yv;
+          ny++;
+        }
       }
-    const next: [number, number] = [sumX / n, sumY / n];
+    const next: [number, number] = [nx ? sumX / nx : NaN, ny ? sumY / ny : NaN];
     cachedMfi.current = next;
     return next;
   }, [x, y, selected, ready]);
@@ -470,9 +597,9 @@ function Metrics() {
         <h3>X MFI</h3>
         <code>{num(mx, 1)}</code>
       </div>
-      <div title={'Mean intensity · ' + v.y}>
+      <div className={hist ? 'muted' : undefined} title={hist ? 'Unused on 1D plots' : 'Mean intensity · ' + v.y}>
         <h3>Y MFI</h3>
-        <code>{num(my, 1)}</code>
+        <code>{hist ? '—' : num(my, 1)}</code>
       </div>
     </div>
   );
@@ -514,8 +641,8 @@ function PlotHeader() {
         <button
           type="button"
           className="flat drillBadge"
-          title="Currently viewing this subset · click to step back to parent"
-          onClick={() => s.select(gate.id, gates, v, false)}
+          title="Currently viewing this subset · click to return to parent axes"
+          onClick={() => s.select(gate.id, gates, native, false)}
         >
           Subset · ← Parent
         </button>
@@ -524,7 +651,7 @@ function PlotHeader() {
           <button
             type="button"
             className="flat drillAction"
-            title="Inspect events inside this gate (or double-click gate on plot)"
+            title="Inspect events inside this gate in-place (double-click gate on plot to open pop-out)"
             onClick={() => s.drillGate(gate.id, true)}
           >
             Enter Subset
@@ -554,7 +681,7 @@ function PlotHeader() {
         </select>
       )}
       <div className="ml-auto" />
-      <GateInspector key={s.gateId} />
+      <GateInspector />
       <div className="row tools" role="toolbar" aria-label="Gate tools">
         {tools.map((t) => (
           <button
@@ -607,12 +734,45 @@ export function CanvasWorkspace() {
   const s = useStudio();
   const { gate, data, view: v, lut, fmo } = s;
   const [grid, setGrid] = useState(false);
-  const ctrl = s.study.fixture === 'pbmc' ? s.study.samples.find((a) => a.role === 'fmo') : undefined;
+  const fmoSamples = useMemo(
+    () => s.study.samples.filter((a) => a.role === 'fmo'),
+    [s.study.samples],
+  );
+  const matchedFmo = useMemo(
+    () => matchFmoControl(fmoSamples, data, v),
+    [fmoSamples, data, v.x, v.y, v.type],
+  );
+  const firstFmoCh = useMemo(() => firstFmoChannel(fmoSamples, data), [fmoSamples, data]);
+  const fmoParentId =
+    s.drilled && gate
+      ? gate.id
+      : isGateCompatible(data, gate, v)
+        ? (gate?.parentId ?? null)
+        : (gate?.id ?? null);
   const threshold = useResult(
     async () =>
-      ctrl && fmo ? (await run('propose', data, ctrl.data)).check?.suggestedThresholdRaw : undefined,
-    [data, ctrl, fmo],
+      matchedFmo && fmo
+        ? (
+            await run(
+              'fmoCheck',
+              matchedFmo.ctrl.data,
+              matchedFmo.channel,
+              s.gates,
+              fmoParentId,
+              s.exclude ? matchedFmo.ctrl.qc.mask : undefined,
+            )
+          )?.thresholdRaw
+        : undefined,
+    [matchedFmo?.ctrl.data, matchedFmo?.channel, fmo, s.gates, fmoParentId, s.exclude],
   );
+  const fmoGuide: FmoGuide | undefined =
+    fmo && matchedFmo && threshold.value !== undefined
+      ? {
+          axis: matchedFmo.axis,
+          label: matchedFmo.label,
+          pos: forwardTransformValue(threshold.value, matchedFmo.axis === 'x' ? v.tx : v.ty),
+        }
+      : undefined;
 
   if (popout === 'strategy')
     return (
@@ -636,20 +796,11 @@ export function CanvasWorkspace() {
       data-testid={popout ? 'popout-graph-window' : undefined}
     >
       {!s.zen && <WorkspaceHeader grid={grid} toggle={() => setGrid(!grid)} />}
-      {!s.zen && <Options ctrl={!!ctrl} />}
+      {!s.zen && <Options hasFmo={fmoSamples.length > 0} fmoMatch={!!matchedFmo} firstFmoCh={firstFmoCh} />}
       <div className={'plots ' + (grid && !s.zen ? 'six' : '')}>
         <section className="card primaryPlot">
           <PlotHeader />
-          <CytoPlot
-            v={v}
-            gate={gate}
-            lut={lut}
-            fmo={
-              fmo && v.y === 'BV605-A' && threshold.value !== undefined
-                ? forwardTransformValue(threshold.value, v.ty)
-                : undefined
-            }
-          />
+          <CytoPlot v={v} gate={gate} lut={lut} fmo={fmoGuide} />
           {s.tool !== 'select' ? (
             <div className="drawHint">
               {s.tool === 'polygon'

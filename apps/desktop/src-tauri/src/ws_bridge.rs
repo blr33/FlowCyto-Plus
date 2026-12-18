@@ -31,6 +31,8 @@ pub struct WsBridgeStatus {
     pub url: String,
     pub connected_clients: usize,
     pub allowed_origins: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 /// Strict WebSocket `Host` header allowlist to prevent DNS rebinding attacks against the
@@ -244,7 +246,10 @@ impl WsBridgeHandle {
                     accepted = listener.accept() => {
                         let (mut stream, _peer) = match accepted {
                             Ok(pair) => pair,
-                            Err(_) => continue,
+                            Err(_) => {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                continue;
+                            }
                         };
                         let permit = match Arc::clone(&semaphore).try_acquire_owned() {
                             Ok(p) => p,
@@ -316,6 +321,7 @@ impl WsBridgeHandle {
             url: format!("ws://{}:{}", self.addr.ip(), self.addr.port()),
             connected_clients: self.connected_clients.load(Ordering::SeqCst),
             allowed_origins: allowed_origin_patterns(),
+            last_error: None,
         }
     }
 
@@ -461,42 +467,60 @@ async fn handle_connection(
                         if txt.len() <= MAX_WS_PAYLOAD_BYTES {
                             let raw = txt.to_string();
                             match serde_json::from_str::<serde_json::Value>(&raw) {
-                                Ok(parsed) => {
-                                    let event_type = parsed
+                                Ok(serde_json::Value::Object(map)) => {
+                                    let event_type = map
                                         .get("type")
                                         .and_then(|v| v.as_str())
-                                        .unwrap_or("unknown");
-                                    let msg_id = parsed.get("id").and_then(|v| v.as_str());
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty());
 
-                                    if event_type != "ping" {
-                                        let _ = broadcast_tx.send(BroadcastEnvelope {
-                                            sender_id: Some(client_id),
-                                            payload: raw,
+                                    if let Some(event_type) = event_type {
+                                        let msg_id = map.get("id").and_then(|v| v.as_str());
+
+                                        if event_type != "ping" {
+                                            let _ = broadcast_tx.send(BroadcastEnvelope {
+                                                sender_id: Some(client_id),
+                                                payload: raw,
+                                            });
+                                        }
+
+                                        let mut ack = serde_json::json!({
+                                            "type": "ack",
+                                            "event": event_type,
+                                            "status": "ok"
                                         });
-                                    }
-
-                                    let mut ack = serde_json::json!({
-                                        "type": "ack",
-                                        "event": event_type,
-                                        "status": "ok"
-                                    });
-                                    if let Some(id_val) = msg_id {
-                                        ack["id"] = serde_json::Value::String(id_val.to_string());
-                                    }
-                                    let send_res = tokio::time::timeout(
-                                        timeouts.write,
-                                        ws_sink.send(Message::Text(ack.to_string().into())),
-                                    )
-                                    .await;
-                                    if !matches!(send_res, Ok(Ok(()))) {
-                                        break;
+                                        if let Some(id_val) = msg_id {
+                                            ack["id"] = serde_json::Value::String(id_val.to_string());
+                                        }
+                                        let send_res = tokio::time::timeout(
+                                            timeouts.write,
+                                            ws_sink.send(Message::Text(ack.to_string().into())),
+                                        )
+                                        .await;
+                                        if !matches!(send_res, Ok(Ok(()))) {
+                                            break;
+                                        }
+                                    } else {
+                                        let err_msg = serde_json::json!({
+                                            "type": "error",
+                                            "status": "error",
+                                            "payload": { "message": "Bridge message must be a JSON object with a non-empty string 'type'" }
+                                        });
+                                        let send_res = tokio::time::timeout(
+                                            timeouts.write,
+                                            ws_sink.send(Message::Text(err_msg.to_string().into())),
+                                        )
+                                        .await;
+                                        if !matches!(send_res, Ok(Ok(()))) {
+                                            break;
+                                        }
                                     }
                                 }
-                                Err(_) => {
+                                Ok(_) | Err(_) => {
                                     let err_msg = serde_json::json!({
                                         "type": "error",
                                         "status": "error",
-                                        "payload": { "message": "Invalid JSON bridge message" }
+                                        "payload": { "message": "Invalid JSON bridge message: expected JSON object" }
                                     });
                                     let send_res = tokio::time::timeout(
                                         timeouts.write,
@@ -741,6 +765,25 @@ mod tests {
         assert!(
             echo_check.is_err(),
             "sender must NOT receive its own broadcast echoed back"
+        );
+
+        // 3b. Non-object JSON or missing 'type' returns error and is NOT broadcast to peers.
+        for bad_msg in [r#""primitive""#, r#"123"#, r#"{}"#, r#"{"type":""}"#] {
+            cli_ws.send(Message::Text(bad_msg.into())).await.unwrap();
+            let err_reply = tokio::time::timeout(Duration::from_secs(2), cli_ws.next())
+                .await
+                .expect("timed out waiting for error reply")
+                .expect("cli stream closed")
+                .expect("cli ws error");
+            let err_json: serde_json::Value =
+                serde_json::from_str(err_reply.into_text().unwrap().as_str()).unwrap();
+            assert_eq!(err_json["type"], "error");
+            assert_eq!(err_json["status"], "error");
+        }
+        let peer_check = tokio::time::timeout(Duration::from_millis(120), browser_ws.next()).await;
+        assert!(
+            peer_check.is_err(),
+            "invalid non-object or untyped JSON messages must NOT be broadcast to peers"
         );
 
         // 4. Clean shutdown cancels active client tasks immediately.

@@ -60,6 +60,15 @@ function buildHuffmanTable(lengths: Uint8Array, count: number): HuffmanTable {
     return { table: new Int32Array(1), bits: 0, mask: 0 };
   }
 
+  // Enforce Kraft inequality to reject oversubscribed Huffman trees
+  let left = 1;
+  for (let bits = 1; bits <= maxBits; bits++) {
+    left = (left << 1) - blCount[bits];
+    if (left < 0) {
+      throw new Error('Invalid DEFLATE Huffman code: oversubscribed tree');
+    }
+  }
+
   const nextCode = new Uint16Array(16);
   let code = 0;
   for (let bits = 1; bits <= maxBits; bits++) {
@@ -207,6 +216,11 @@ export function inflateRaw(
         const hlit = readBits(5) + 257;
         const hdist = readBits(5) + 1;
         const hclen = readBits(4) + 4;
+        if (hlit > 286 || hdist > 30) {
+          throw new Error(
+            `Invalid DEFLATE dynamic Huffman header (hlit=${hlit}, hdist=${hdist})`,
+          );
+        }
         const codeLens = new Uint8Array(19);
         for (let i = 0; i < hclen; i++) {
           codeLens[CODE_LEN_ORDER[i]] = readBits(3);
@@ -223,14 +237,23 @@ export function inflateRaw(
           } else if (sym === 16) {
             if (idx === 0) throw new Error('Invalid DEFLATE repeat-previous length at index 0');
             const repeat = readBits(2) + 3;
+            if (idx + repeat > totalCodes) {
+              throw new Error('DEFLATE code-length repeat exceeds table size');
+            }
             const prev = lengths[idx - 1];
-            for (let r = 0; r < repeat && idx < totalCodes; r++) lengths[idx++] = prev;
+            for (let r = 0; r < repeat; r++) lengths[idx++] = prev;
           } else if (sym === 17) {
             const repeat = readBits(3) + 3;
-            for (let r = 0; r < repeat && idx < totalCodes; r++) lengths[idx++] = 0;
+            if (idx + repeat > totalCodes) {
+              throw new Error('DEFLATE zero-length repeat exceeds table size');
+            }
+            for (let r = 0; r < repeat; r++) lengths[idx++] = 0;
           } else if (sym === 18) {
             const repeat = readBits(7) + 11;
-            for (let r = 0; r < repeat && idx < totalCodes; r++) lengths[idx++] = 0;
+            if (idx + repeat > totalCodes) {
+              throw new Error('DEFLATE zero-length repeat exceeds table size');
+            }
+            for (let r = 0; r < repeat; r++) lengths[idx++] = 0;
           } else {
             throw new Error(`Invalid DEFLATE code-length symbol ${sym}`);
           }
@@ -308,14 +331,26 @@ export interface ZipEntry {
 
 /** Create a standard ZIP archive using Store (compression method 0) and exact CRC32. */
 export function createZipArchive(entries: readonly ZipEntry[]): Uint8Array {
+  if (entries.length > 0xfffe) {
+    throw new Error(`ZIP archive entry count (${entries.length}) exceeds non-ZIP64 limit (65534)`);
+  }
   const localParts: Uint8Array[] = [];
   const centralParts: Uint8Array[] = [];
   let offset = 0;
 
   for (const entry of entries) {
     const nameBytes = textEncoder.encode(entry.name);
+    if (nameBytes.length > 0xffff) {
+      throw new Error(`ZIP entry name exceeds 65535 bytes: "${entry.name.slice(0, 64)}..."`);
+    }
     const crc = crc32(entry.data);
     const size = entry.data.length;
+    if (size > 0xfffffffe) {
+      throw new Error(`ZIP entry "${entry.name}" size (${size}) exceeds non-ZIP64 4 GiB limit`);
+    }
+    if (offset > 0xfffffffe) {
+      throw new Error(`ZIP archive offset (${offset}) exceeds non-ZIP64 4 GiB limit`);
+    }
 
     // Local file header (30 bytes + name)
     const local = new Uint8Array(30 + nameBytes.length + size);
@@ -363,6 +398,9 @@ export function createZipArchive(entries: readonly ZipEntry[]): Uint8Array {
 
   const centralOffset = offset;
   const centralSize = centralParts.reduce((a, b) => a + b.length, 0);
+  if (centralOffset > 0xfffffffe || centralSize > 0xfffffffe) {
+    throw new Error('ZIP archive exceeds non-ZIP64 4 GiB central directory limit');
+  }
 
   // End of Central Directory record (22 bytes)
   const eocd = new Uint8Array(22);
@@ -412,6 +450,22 @@ function validateZipEntryName(name: string): void {
   }
 }
 
+function normalizeZipEntryName(name: string): { normalized: string; isDirectory: boolean } {
+  validateZipEntryName(name);
+  const isDirectory = name.endsWith('/') || name.endsWith('\\');
+  const rawSegments = name.replaceAll('\\', '/').split('/');
+  const cleanSegments: string[] = [];
+  for (const seg of rawSegments) {
+    if (seg === '' || seg === '.') continue;
+    cleanSegments.push(seg);
+  }
+  const normalized = cleanSegments.join('/');
+  if (!isDirectory && normalized.length === 0) {
+    throw new Error(`Invalid ZIP entry name "${name}": resolves to empty path`);
+  }
+  return { normalized, isDirectory };
+}
+
 /** Extract entries from a ZIP archive (supports Store method 0 and Deflate method 8; validates CRC32). */
 export function extractZipArchive(
   input: Uint8Array | ArrayBuffer,
@@ -455,20 +509,25 @@ export function extractZipArchive(
   ) {
     throw new Error('Unsupported ZIP64 archive');
   }
+  if (diskNum !== 0 || cdDisk !== 0 || diskEntries !== entryCount) {
+    throw new Error('Unsupported multi-disk ZIP archive');
+  }
   if (centralOffset > eocdPos || centralSize > eocdPos - centralOffset) {
     throw new Error(
       `Invalid ZIP central directory bounds (offset ${centralOffset}, size ${centralSize}, EOCD ${eocdPos})`,
     );
   }
 
+  const cdEnd = centralOffset + centralSize;
   const files: Record<string, Uint8Array> = Object.create(null);
   let pos = centralOffset;
   let totalUncompressed = 0;
 
   for (let i = 0; i < entryCount; i++) {
-    if (pos + 46 > bytes.length || view.getUint32(pos, true) !== 0x02014b50) {
+    if (pos + 46 > cdEnd || view.getUint32(pos, true) !== 0x02014b50) {
       throw new Error(`Invalid ZIP central directory entry at offset ${pos}`);
     }
+    const gpFlags = view.getUint16(pos + 8, true);
     const method = view.getUint16(pos + 10, true);
     const expectedCrc = view.getUint32(pos + 16, true);
     const compSize = view.getUint32(pos + 20, true);
@@ -478,15 +537,21 @@ export function extractZipArchive(
     const commentLen = view.getUint16(pos + 32, true);
     const localOffset = view.getUint32(pos + 42, true);
 
-    if (pos + 46 + nameLen + extraLen + commentLen > bytes.length) {
+    if (pos + 46 + nameLen + extraLen + commentLen > cdEnd) {
       throw new Error(`Truncated ZIP central directory entry at offset ${pos}`);
     }
 
     const name = textDecoder.decode(bytes.subarray(pos + 46, pos + 46 + nameLen));
     pos += 46 + nameLen + extraLen + commentLen;
 
-    validateZipEntryName(name);
-    if (Object.prototype.hasOwnProperty.call(files, name)) {
+    const { normalized: normName, isDirectory } = normalizeZipEntryName(name);
+    if ((gpFlags & 0x0001) !== 0) {
+      throw new Error(`Unsupported encrypted ZIP entry "${name}"`);
+    }
+    if (isDirectory && uncompSize === 0 && compSize === 0) {
+      continue;
+    }
+    if (Object.prototype.hasOwnProperty.call(files, normName)) {
       throw new Error(`Duplicate ZIP entry "${name}"`);
     }
 
@@ -538,6 +603,11 @@ export function extractZipArchive(
     if (method === 8) {
       const rawSlice = bytes.subarray(dataStart, dataStart + compSize);
       const inflated = inflateRaw(rawSlice, 0, entryBudget);
+      if (inflated.length !== uncompSize) {
+        throw new Error(
+          `ZIP entry "${name}" decompressed size (${inflated.length} bytes) does not match declared uncompressed size (${uncompSize} bytes)`,
+        );
+      }
       data = new Uint8Array(inflated);
     } else {
       if (compSize !== uncompSize) {
@@ -567,7 +637,7 @@ export function extractZipArchive(
       );
     }
 
-    files[name] = data;
+    files[normName] = data;
   }
 
   return files;
@@ -611,7 +681,13 @@ export function buildAcsTocXml(entries: readonly AcsTocFileEntry[]): string {
     '<toc:TOC xmlns:toc="http://www.isac-net.org/std/ACS/1.0/toc/" version="1.0">',
   ];
   for (const e of entries) {
-    const uri = e.uri.startsWith('file:///') ? e.uri : `file:///${e.uri.replace(/^\/+/, '')}`;
+    const uri = /^file:\/\/\//i.test(e.uri)
+      ? e.uri
+      : `file:///${e.uri
+          .replace(/^\/+/, '')
+          .split('/')
+          .map((seg) => encodeURIComponent(seg))
+          .join('/')}`;
     const descAttr = e.description ? ` toc:description="${escapeXmlAttr(e.description)}"` : '';
     if (!e.associations || e.associations.length === 0) {
       lines.push(
@@ -654,8 +730,21 @@ export function parseAcsTocXml(xml: string): AcsTocFileEntry[] {
       }
     }
 
+    const trimmedUri = rawUri.trim();
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmedUri) && !/^file:\/\/\//i.test(trimmedUri)) {
+      throw new Error(`Unsupported or unsafe ACS TOC URI scheme: "${trimmedUri}"`);
+    }
+    const strippedUri = trimmedUri.replace(/^file:\/\/\//i, '');
+    let decodedUri: string;
+    try {
+      decodedUri = decodeURIComponent(strippedUri);
+    } catch {
+      throw new Error(`Malformed percent-encoding in ACS TOC URI: "${trimmedUri}"`);
+    }
+    const { normalized: safeUri } = normalizeZipEntryName(decodedUri);
+
     entries.push({
-      uri: rawUri.replace(/^file:\/\/\//, ''),
+      uri: safeUri,
       mimeType,
       description,
       associations: associations.length > 0 ? associations : undefined,
@@ -664,8 +753,10 @@ export function parseAcsTocXml(xml: string): AcsTocFileEntry[] {
   return entries;
 }
 
+const ACS_TOC_REGEX = /^toc(\d*)\.xml$/i;
+
 /**
- * Create an ISAC Archival Cytometry Standard (`.acs`) binary archive.
+ * Create an ISAC Archival Cytometry Standard (`.acs`) binary archive (ISAC ACS 1.0 `TOC1.xml`).
  */
 export function writeAcs(
   files: Record<string, Uint8Array>,
@@ -673,40 +764,66 @@ export function writeAcs(
 ): Uint8Array {
   const tocEntries: AcsTocFileEntry[] = [];
   const zipEntries: ZipEntry[] = [];
+  const seenNames = new Set<string>();
 
   for (const [name, data] of Object.entries(files)) {
-    if (name.toLowerCase() === 'toc.xml') continue;
-    validateZipEntryName(name);
+    if (ACS_TOC_REGEX.test(name)) continue;
+    const { normalized: safeName, isDirectory } = normalizeZipEntryName(name);
+    if (isDirectory || ACS_TOC_REGEX.test(safeName)) continue;
+    if (seenNames.has(safeName)) {
+      throw new Error(`Duplicate ACS entry "${name}" (normalized to "${safeName}")`);
+    }
+    seenNames.add(safeName);
     tocEntries.push({
-      uri: name,
-      mimeType: inferMimeType(name),
+      uri: safeName,
+      mimeType: inferMimeType(safeName),
       description:
         descriptions && Object.prototype.hasOwnProperty.call(descriptions, name)
           ? descriptions[name]
           : undefined,
     });
-    zipEntries.push({ name, data });
+    zipEntries.push({ name: safeName, data });
   }
 
   const tocXml = buildAcsTocXml(tocEntries);
-  zipEntries.unshift({ name: 'TOC.xml', data: textEncoder.encode(tocXml) });
+  zipEntries.unshift({ name: 'TOC1.xml', data: textEncoder.encode(tocXml) });
   return createZipArchive(zipEntries);
 }
 
 /**
  * Parse an ISAC Archival Cytometry Standard (`.acs`) binary archive.
+ * Follows ISAC ACS 1.0 by resolving the highest-numbered `TOC<n>.xml` manifest,
+ * with backward-compatible fallback to legacy `TOC.xml`.
  */
 export function parseAcs(input: Uint8Array | ArrayBuffer): AcsArchive {
   const rawFiles = extractZipArchive(input);
-  const tocKey = Object.keys(rawFiles).find((k) => k.toLowerCase() === 'toc.xml');
+  let bestTocKey: string | undefined;
+  let bestTocVersion = -1;
+  let legacyTocKey: string | undefined;
+
+  for (const k of Object.keys(rawFiles)) {
+    const match = ACS_TOC_REGEX.exec(k);
+    if (!match) continue;
+    if (match[1].length === 0) {
+      legacyTocKey = k;
+    } else {
+      const ver = Number.parseInt(match[1], 10);
+      if (Number.isSafeInteger(ver) && ver > bestTocVersion) {
+        bestTocVersion = ver;
+        bestTocKey = k;
+      }
+    }
+  }
+
+  const tocKey = bestTocKey ?? legacyTocKey;
   if (!tocKey) {
-    throw new Error('Invalid ACS archive: missing TOC.xml manifest');
+    throw new Error('Invalid ACS archive: missing TOC1.xml / TOC.xml manifest');
   }
   const tocXml = textDecoder.decode(rawFiles[tocKey]);
   const tocEntries = parseAcsTocXml(tocXml);
   const files: Record<string, Uint8Array> = Object.create(null);
   for (const [k, v] of Object.entries(rawFiles)) {
-    if (k !== tocKey) files[k] = v;
+    if (!ACS_TOC_REGEX.test(k)) files[k] = v;
   }
   return { tocXml, tocEntries, files };
 }

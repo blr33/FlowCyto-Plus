@@ -1,12 +1,12 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "FlowCyto",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "identifier": "org.flowcyto.desktop",
   "build": {
     "beforeDevCommand": "npm run dev -w @flowcyto/web",
     "devUrl": "http://localhost:5173",
-    "beforeBuildCommand": "npm run build -w @flowcyto/cyto-data && npm run build -w @flowcyto/cyto-core && npm run build -w @flowcyto/web",
+    "beforeBuildCommand": "npm run build -w @flowcyto/cyto-data && npm run build -w @flowcyto/cyto-core && npm run build -w @flowcyto/mcp-server && npm run build -w @flowcyto/cli && npm run build -w @flowcyto/web && npm run bundle-resources -w @flowcyto/desktop",
     "frontendDist": "../../web/dist"
   },
   "app": {
@@ -17,8 +17,8 @@
         "title": "FlowCyto",
         "width": 1440,
         "height": 900,
-        "minWidth": 1280,
-        "minHeight": 800,
+        "minWidth": 960,
+        "minHeight": 640,
         "resizable": true,
         "center": true,
         "dragDropEnabled": false
@@ -34,6 +34,9 @@
     "category": "Medical",
     "shortDescription": "Open-source, local-first, AI-native flow cytometry workbench",
     "longDescription": "FlowCyto is a local-first, cross-platform scientific workbench for conventional, spectral, and mass cytometry with deterministic QC, compensation, unmixing, hierarchical gating, dimensionality reduction, Notion ELN integration, and AI-native CLI/MCP integration.",
+    "resources": [
+      "resources/*"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -48,39 +51,64 @@
         "name": "Flow Cytometry Standard",
         "description": "Flow Cytometry Standard (FCS 2.0-3.2) listmode data file",
         "mimeType": "application/vnd.isac.fcs",
-        "role": "Editor"
+        "role": "Editor",
+        "rank": "Default",
+        "exportedType": {
+          "identifier": "org.isac.fcs",
+          "conformsTo": ["public.data"]
+        }
       },
       {
         "ext": ["wsp"],
         "name": "FlowJo Workspace",
         "description": "FlowJo XML cytometry workspace file",
-        "mimeType": "application/xml",
-        "role": "Editor"
+        "mimeType": "application/vnd.flowjo.wsp+xml",
+        "role": "Editor",
+        "rank": "Alternate",
+        "exportedType": {
+          "identifier": "com.flowjo.wsp",
+          "conformsTo": ["public.xml", "public.data"]
+        }
       },
       {
         "ext": ["flowcyto"],
         "name": "FlowCyto Workspace",
         "description": "FlowCyto JSON cytometry workspace",
         "mimeType": "application/vnd.flowcyto.workspace+json",
-        "role": "Editor"
+        "role": "Editor",
+        "rank": "Owner",
+        "exportedType": {
+          "identifier": "org.flowcyto.workspace",
+          "conformsTo": ["public.json", "public.data"]
+        }
       },
       {
         "ext": ["lmd"],
         "name": "Beckman Coulter Listmode Data",
         "description": "Beckman Coulter LMD multi-dataset cytometry file",
-        "mimeType": "application/octet-stream",
-        "role": "Viewer"
+        "mimeType": "application/vnd.beckmancoulter.lmd",
+        "role": "Viewer",
+        "rank": "Alternate",
+        "exportedType": {
+          "identifier": "com.beckmancoulter.lmd",
+          "conformsTo": ["public.data"]
+        }
       },
       {
         "ext": ["acs"],
         "name": "Archival Cytometry Standard",
         "description": "ISAC Archival Cytometry Standard container",
-        "mimeType": "application/zip",
-        "role": "Editor"
+        "mimeType": "application/vnd.isac.acs+zip",
+        "role": "Editor",
+        "rank": "Alternate",
+        "exportedType": {
+          "identifier": "org.isac.acs",
+          "conformsTo": ["public.zip-archive", "public.data"]
+        }
       }
     ],
     "macOS": {
-      "minimumSystemVersion": "11.0",
+      "minimumSystemVersion": "11.3",
       "dmg": {
         "windowSize": {
           "width": 660,
@@ -100,8 +128,7 @@
       "deb": {
         "depends": [
           "libwebkit2gtk-4.1-0",
-          "libgtk-3-0",
-          "libayatana-appindicator3-1"
+          "libgtk-3-0"
         ],
         "section": "science",
         "priority": "optional"

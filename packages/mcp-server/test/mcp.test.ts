@@ -815,7 +815,7 @@ describe('@flowcyto/mcp-server', () => {
 
     const engine = new FlowCytoMcpEngine({ notionFetch: mockFetch });
 
-    // Vision PNG returns image block + metadata text block
+    // Vision PNG returns image block + metadata text block with true 512x512 IHDR dimensions
     const visionRes: any = engine.handleRequest({
       jsonrpc: '2.0',
       id: 1,
@@ -824,9 +824,12 @@ describe('@flowcyto/mcp-server', () => {
     });
     expect(visionRes.result.content[0].type).toBe('image');
     expect(visionRes.result.content[0].mimeType).toBe('image/png');
-    expect(Buffer.from(visionRes.result.content[0].data, 'base64').subarray(0, 4)).toEqual(
-      Buffer.from([0x89, 0x50, 0x4e, 0x47]),
-    );
+    const pngBuf = Buffer.from(visionRes.result.content[0].data, 'base64');
+    expect(pngBuf.subarray(0, 4)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    expect(pngBuf.readUInt32BE(16)).toBe(512);
+    expect(pngBuf.readUInt32BE(20)).toBe(512);
+    expect(visionRes.result.structuredContent.width).toBe(512);
+    expect(visionRes.result.structuredContent.height).toBe(512);
 
     const studyRes: any = engine.handleRequest({
       jsonrpc: '2.0',
@@ -887,7 +890,9 @@ describe('@flowcyto/mcp-server', () => {
         method: 'tools/call',
         params: { name: 'notion_publish', arguments: { parentPageId: '1234567890abcdef1234567890abcdef' } },
       });
-      expect(missingTok.error.message).toMatch(/token is missing/i);
+      expect(missingTok.error).toBeUndefined();
+      expect(missingTok.result.isError).toBe(true);
+      expect(missingTok.result.content[0].text).toMatch(/token is missing/i);
 
       process.env.NOTION_TOKEN = 'ntn_test_mcp_env_token';
       const pubOk: any = await engine.handleRequestAsync({

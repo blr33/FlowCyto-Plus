@@ -309,28 +309,33 @@ describe('@flowcyto/cli E2E', () => {
       expect(fs.existsSync(r.backupPath)).toBe(true);
     }
 
-    // Verify existing keys/comments/notes survived alongside flowcyto
+    // Verify existing keys/comments/notes survived alongside flowcyto AND executable absolute node + mcp entrypoint + --workspace-root
     const cc = JSON.parse(fs.readFileSync(preFiles[0][0], 'utf8'));
     expect(cc.theme).toBe('dark');
     expect(cc.mcpServers.existing.command).toBe('foo');
-    expect(cc.mcpServers.flowcyto.command).toBe('flowcyto-mcp');
+    expect(cc.mcpServers.flowcyto.command).toBe(process.execPath);
+    expect(cc.mcpServers.flowcyto.args[0]).toMatch(/mcp-server.*index\.js$/);
+    expect(cc.mcpServers.flowcyto.args).toContain('--workspace-root');
     expect(cc.mcpServers.flowcyto.env.FLOWCYTO_WS_PORT).toBe('47831');
     expect(cc.mcpServers.flowcyto.env.FLOWCYTO_WS_URL).toBe('ws://127.0.0.1:47831');
 
     const cd = JSON.parse(fs.readFileSync(preFiles[1][0], 'utf8'));
     expect(cd.mcpServers.other.command).toBe('bar');
-    expect(cd.mcpServers.flowcyto.command).toBe('flowcyto-mcp');
+    expect(cd.mcpServers.flowcyto.command).toBe(process.execPath);
+    expect(cd.mcpServers.flowcyto.args).toContain('--workspace-root');
 
     const codex = fs.readFileSync(preFiles[2][0], 'utf8');
     expect(codex).toContain('# User comment');
     expect(codex).toContain('[mcp_servers.other]');
     expect(codex).toContain('[mcp_servers.flowcyto]');
+    expect(codex).toContain(`command = ${JSON.stringify(process.execPath)}`);
+    expect(codex).toContain('--workspace-root');
     expect(codex).toContain('FLOWCYTO_WS_PORT = "47831"');
     expect(codex).toContain('FLOWCYTO_WS_URL = "ws://127.0.0.1:47831"');
 
     const agy = JSON.parse(fs.readFileSync(preFiles[3][0], 'utf8'));
     expect(agy.mcpServers.keepme.command).toBe('baz');
-    expect(agy.mcpServers.flowcyto.command).toBe('flowcyto-mcp');
+    expect(agy.mcpServers.flowcyto.command).toBe(process.execPath);
 
     const gpt = fs.readFileSync(preFiles[4][0], 'utf8');
     expect(gpt).toContain('Keep this note.');
@@ -339,7 +344,8 @@ describe('@flowcyto/cli E2E', () => {
     const vsc = JSON.parse(fs.readFileSync(preFiles[8][0], 'utf8'));
     expect(vsc.servers.existing.command).toBe('vsc');
     expect(vsc.servers.flowcyto.type).toBe('stdio');
-    expect(vsc.servers.flowcyto.command).toBe('flowcyto-mcp');
+    expect(vsc.servers.flowcyto.command).toBe(process.execPath);
+    expect(vsc.servers.flowcyto.args).toContain('--workspace-root');
   });
 
   it('returns deterministic exit code 2 on invalid commands or schema errors and works via symlinked bin', () => {
@@ -360,7 +366,7 @@ describe('@flowcyto/cli E2E', () => {
       timeout: 10_000,
     });
     expect(verRes.status).toBe(0);
-    expect(JSON.parse(verRes.stdout).version).toBe('0.1.4');
+    expect(JSON.parse(verRes.stdout).version).toBe('0.1.5');
   });
 
   it('supports cell-cycle, proliferation, bead-assay, compensation-aware stats/apply-template, gate --propose --fmo/--unstained, and 7-arg Git diff driver', () => {
@@ -561,6 +567,9 @@ describe('@flowcyto/cli E2E', () => {
 
     const schemaRes = runFlowCyto(['schema', 'analyze_study', '--json']);
     expect(schemaRes.status).toBe(0);
-    expect(JSON.parse(schemaRes.stdout).name).toBe('analyze_study');
+    const schemaJson = JSON.parse(schemaRes.stdout);
+    expect(schemaJson.name).toBe('analyze_study');
+    expect(schemaJson.inputSchema.type).toBe('object');
+    expect(schemaJson.inputSchema.properties).toBeDefined();
   });
 });

@@ -114,35 +114,39 @@ export class LogicleScale {
 
   /**
    * Solve 2*(ln(d) - ln(b)) + w*(b + d) = 0 for d in (0, b]
-   * using safeguarded Newton-Raphson (Moore & Parks 2012).
+   * in log-space u = ln(d) so tiny roots (d < 1e-15 at large W) stay exact.
    */
   private static solveD(b: number, w: number): number {
     if (w === 0) return b;
-    let lo = 1e-15;
-    let hi = b;
-    // Initial guess from asymptotic approximation d ≈ b * exp(-w * b / 2)
-    let d = Math.min(hi * 0.999, Math.max(lo * 10, b * Math.exp(-0.5 * w * b)));
     const lnB = Math.log(b);
+    // Analytic bracket in u = ln(d):
+    // g(u) = 2*(u - ln(b)) + w*(b + exp(u))
+    // g(ln(b) - w*b) = w*b*(exp(-w*b) - 1) < 0
+    // g(ln(b) - 0.5*w*b) = w*b*exp(-0.5*w*b) > 0
+    let uLo = lnB - w * b;
+    let uHi = lnB - 0.5 * w * b;
+    let u = uHi;
 
     for (let iter = 0; iter < 64; iter++) {
-      const fVal = 2 * (Math.log(d) - lnB) + w * (b + d);
-      if (fVal < 0) {
-        lo = d;
+      const eu = Math.exp(u);
+      const g = 2 * (u - lnB) + w * (b + eu);
+      if (g < 0) {
+        uLo = u;
       } else {
-        hi = d;
+        uHi = u;
       }
-      if (Math.abs(fVal) < 1e-15 || hi - lo <= 1e-15 * d) {
-        return d;
+      if (Math.abs(g) <= 1e-15 || uHi - uLo <= 1e-15 * (1 + Math.abs(u))) {
+        return eu;
       }
-      const df = 2 / d + w;
-      const next = d - fVal / df;
-      if (next > lo && next < hi) {
-        d = next;
+      const dg = 2 + w * eu;
+      const next = u - g / dg;
+      if (next > uLo && next < uHi) {
+        u = next;
       } else {
-        d = 0.5 * (lo + hi);
+        u = 0.5 * (uLo + uHi);
       }
     }
-    return d;
+    return Math.exp(u);
   }
 
   /**
@@ -150,7 +154,7 @@ export class LogicleScale {
    * Uses expm1 centered at x1 to eliminate cancellation near zero.
    */
   inverse(y: number): number {
-    if (Number.isNaN(y)) return Number.NaN;
+    if (!Number.isFinite(y)) return y;
     const u = y - this.x1;
     if (u === 0) return 0;
     return this.p * Math.expm1(this.b * u) - this.q * Math.expm1(-this.d * u);
@@ -161,13 +165,12 @@ export class LogicleScale {
    * Uses Halley's method (cubic convergence) on the strictly monotonic expm1 form.
    */
   scale(x: number): number {
-    if (Number.isNaN(x)) return Number.NaN;
+    if (!Number.isFinite(x)) return x;
     if (x === 0) return this.x1;
-    if (!Number.isFinite(x)) return x > 0 ? 1 : 0;
 
     const { p, q, b, d, slopeAtZero } = this;
     const maxU = 600 / b;
-    const minU = d > 0 ? -600 / d : -maxU;
+    const minU = d > 1e-12 ? -600 / d : -1e12;
 
     // Smooth initial guess for u = y - x1
     let u: number;
@@ -221,7 +224,11 @@ export class LogicleScale {
 
       const relChange = Math.abs(nextU - u);
       u = nextU;
-      if (relChange <= tol * (1 + Math.abs(u)) && Math.abs(fx) <= 1e-11 * (1 + Math.abs(x))) {
+      const resTol = 1e-13 * (Math.abs(x) + this.T * 1e-15);
+      if (
+        relChange <= 1e-15 * (1 + Math.abs(u)) ||
+        (relChange <= tol * (1 + Math.abs(u)) && Math.abs(fx) <= resTol)
+      ) {
         break;
       }
     }
@@ -287,6 +294,8 @@ export function forwardTransformValue(x: number, spec: TransformSpec): number {
     case 'log10': {
       const { minD, span, floor, degenerate } = resolveLog10Params(spec);
       if (degenerate) return 0;
+      if (x === Number.NEGATIVE_INFINITY) return Number.NEGATIVE_INFINITY;
+      if (x === Number.POSITIVE_INFINITY) return Number.POSITIVE_INFINITY;
       const val = Math.max(x, floor);
       return (Math.log10(val) - minD) / span;
     }
@@ -371,8 +380,14 @@ export function transformColumn(
         }
       } else {
         const invSpan = 1 / span;
-        for (let i = 0; i < n; i++) {
-          out[i] = (src[i] - min) * invSpan;
+        if (Number.isFinite(invSpan)) {
+          for (let i = 0; i < n; i++) {
+            out[i] = (src[i] - min) * invSpan;
+          }
+        } else {
+          for (let i = 0; i < n; i++) {
+            out[i] = (src[i] - min) / span;
+          }
         }
       }
       break;
@@ -386,13 +401,14 @@ export function transformColumn(
         break;
       }
       const invSpan = 1 / span;
+      const useInv = Number.isFinite(invSpan);
       for (let i = 0; i < n; i++) {
         const raw = src[i];
-        if (Number.isNaN(raw)) {
-          out[i] = Number.NaN;
+        if (!Number.isFinite(raw)) {
+          out[i] = raw;
         } else {
           const v = raw > floor ? raw : floor;
-          out[i] = (Math.log10(v) - minD) * invSpan;
+          out[i] = useInv ? (Math.log10(v) - minD) * invSpan : (Math.log10(v) - minD) / span;
         }
       }
       break;
@@ -400,13 +416,17 @@ export function transformColumn(
     case 'arcsinh': {
       const cf = safeArcsinhCofactor(spec.cofactor);
       const invCf = 1 / cf;
+      const useInvCf = Number.isFinite(invCf);
       if (spec.min !== undefined && spec.max !== undefined) {
-        const lo = Math.asinh(spec.min * invCf);
-        const span = Math.asinh(spec.max * invCf) - lo;
+        const lo = Math.asinh(spec.min / cf);
+        const span = Math.asinh(spec.max / cf) - lo;
         if (Number.isFinite(span) && span !== 0) {
           const invSpan = 1 / span;
+          const useInvSpan = Number.isFinite(invSpan);
           for (let i = 0; i < n; i++) {
-            out[i] = (Math.asinh(src[i] * invCf) - lo) * invSpan;
+            const scaled = useInvCf ? src[i] * invCf : src[i] / cf;
+            const raw = Math.asinh(scaled) - lo;
+            out[i] = useInvSpan ? raw * invSpan : raw / span;
           }
         } else {
           for (let i = 0; i < n; i++) {
@@ -415,7 +435,7 @@ export function transformColumn(
         }
       } else {
         for (let i = 0; i < n; i++) {
-          out[i] = Math.asinh(src[i] * invCf);
+          out[i] = Math.asinh(useInvCf ? src[i] * invCf : src[i] / cf);
         }
       }
       break;
@@ -507,43 +527,144 @@ export function inverseTransformColumn(
 
 /**
  * Suggest an appropriate default TransformSpec for a channel given its metadata and modality.
+ * Scales Logicle M dynamically for high-range instruments (e.g., Cytek Aurora 4.19M, CytoFLEX 16.7M),
+ * honors $PnE log-decoded ranges, checks marker stain for DNA dyes, and handles Time/CyTOF cleanly.
  */
 export function defaultTransformForChannel(
-  channel: Pick<ChannelMeta, 'name' | 'range' | 'isScatterOrTime' | 'display'>,
+  channel: Pick<ChannelMeta, 'name' | 'range' | 'isScatterOrTime' | 'display'> &
+    Partial<Pick<ChannelMeta, 'stain' | 'amplification'>>,
   modality: string = 'conventional',
+  values?: Float32Array,
 ): TransformSpec {
-  if (channel.isScatterOrTime || modality === 'cell_cycle') {
-    if (
-      channel.isScatterOrTime ||
-      /^(PI|DAPI|DNA|7-?AAD)/i.test(channel.name)
-    ) {
-      return { type: 'linear', min: 0, max: channel.range > 0 ? channel.range : 262144 };
+  const hasFiniteRange = Number.isFinite(channel.range) && channel.range > 0;
+  const r = hasFiniteRange ? channel.range : 262144;
+  const isTime = /^time$/i.test(channel.name);
+
+  if (channel.isScatterOrTime || isTime) {
+    if (isTime && values && values.length > 0) {
+      let minV = Infinity;
+      let maxV = -Infinity;
+      for (let i = 0; i < values.length; i++) {
+        const v = values[i];
+        if (!Number.isFinite(v)) continue;
+        if (v < minV) minV = v;
+        if (v > maxV) maxV = v;
+      }
+      if (Number.isFinite(maxV) && maxV > 0) {
+        return { type: 'linear', min: Math.min(0, minV), max: maxV };
+      }
+    }
+    return { type: 'linear', min: 0, max: r };
+  }
+
+  if (modality === 'cell_cycle') {
+    const labelStr = `${channel.name} ${channel.stain ?? ''}`;
+    const isDnaDye =
+      /(?:^|[^a-z0-9])(PI|DAPI|DNA|7-?AAD|Hoechst|DRAQ5|FxCycle)(?:$|[^a-z0-9])/i.test(labelStr) &&
+      !/viab|live|dead/i.test(channel.stain ?? '');
+    if (isDnaDye) {
+      return { type: 'linear', min: 0, max: r };
     }
   }
+
   if (modality === 'cytof') {
+    if (values && values.length > 0) {
+      let minV = Infinity;
+      let maxV = -Infinity;
+      for (let i = 0; i < values.length; i++) {
+        const v = values[i];
+        if (!Number.isFinite(v)) continue;
+        if (v < minV) minV = v;
+        if (v > maxV) maxV = v;
+      }
+      if (Number.isFinite(minV) && Number.isFinite(maxV) && maxV > minV) {
+        return {
+          type: 'arcsinh',
+          cofactor: 5,
+          min: Math.min(-10, minV),
+          max: Math.max(1000, maxV * 1.05),
+        };
+      }
+    }
     return {
       type: 'arcsinh',
       cofactor: 5,
-      min: -5,
-      max: Math.max(channel.range || 10000, 1000),
+      min: -10,
+      max: hasFiniteRange ? Math.max(channel.range, 10000) : 10000,
     };
   }
-  const T = channel.range > 1000 ? channel.range : 262144;
+
+  // Handle FCS 2.0/3.0 $PnE log-decoded channels whose linearized values reach f2 * 10^f1 > $PnR
+  let T = r;
+  if (
+    channel.amplification &&
+    Number.isFinite(channel.amplification[0]) &&
+    channel.amplification[0] > 0
+  ) {
+    const f1 = channel.amplification[0];
+    const f2 =
+      Number.isFinite(channel.amplification[1]) && channel.amplification[1] > 0
+        ? channel.amplification[1]
+        : 1;
+    const logTop = f2 * Math.pow(10, f1);
+    if (Number.isFinite(logTop) && logTop > 0) {
+      T = Math.max(T, logTop);
+    }
+  }
+
+  // Scale Logicle M with T so linear zone T*10^-M stays ~8-10 FI across 18-bit (262k), 22-bit (4.19M), and 24-bit (16.7M)
+  let M: number;
+  if (T > 262144) {
+    M = Math.max(4.5, Math.min(8, Number((Math.log10(T) - 0.92).toFixed(2))));
+  } else if (T === 262144) {
+    M = 4.5;
+  } else {
+    M = Math.max(2.5, Math.min(4.5, Number((Math.log10(T) - 0.5).toFixed(2))));
+  }
+
   return {
     type: 'logicle',
     T,
     W: 0.5,
-    M: 4.5,
+    M,
     A: 0,
   };
 }
 
-function formatCompactLinear(v: number): string {
+function formatCompactLinear(v: number, step?: number): string {
   const abs = Math.abs(v);
-  if (abs === 0) return '0';
-  if (abs >= 1_000_000) return `${Number((v / 1_000_000).toFixed(1))}M`;
-  if (abs >= 1_000) return `${Number((v / 1_000).toFixed(0))}k`;
-  return String(Number(v.toFixed(1)));
+  if (abs === 0 || (step !== undefined && Number.isFinite(step) && step > 0 && abs < step * 1e-9)) {
+    return '0';
+  }
+  const decimalsFor = (unitScale: number, defaultDec: number): number => {
+    if (step === undefined || !Number.isFinite(step) || step <= 0) return defaultDec;
+    const scaledStep = step / unitScale;
+    if (scaledStep >= 1) {
+      if (Math.abs(scaledStep - Math.round(scaledStep)) < 1e-9) return 0;
+      for (let d = 1; d <= 4; d++) {
+        const mult = scaledStep * Math.pow(10, d);
+        if (Math.abs(mult - Math.round(mult)) < 1e-6) return d;
+      }
+      return 2;
+    }
+    const leading = Math.max(0, -Math.floor(Math.log10(scaledStep) + 1e-12));
+    for (let d = leading; d <= Math.min(6, leading + 2); d++) {
+      const mult = scaledStep * Math.pow(10, d);
+      if (Math.abs(mult - Math.round(mult)) < 1e-6) return d;
+    }
+    return Math.min(6, leading + 1);
+  };
+
+  if (abs >= 1_000_000) {
+    const d = decimalsFor(1_000_000, 1);
+    return `${Number((v / 1_000_000).toFixed(d))}M`;
+  }
+  if (abs >= 1_000) {
+    const d = decimalsFor(1_000, 1);
+    return `${Number((v / 1_000).toFixed(d))}k`;
+  }
+  const d = decimalsFor(1, 1);
+  return String(Number(v.toFixed(d)));
 }
 
 function formatDecadeLabel(exp: number, sign: 1 | -1 = 1): string {
@@ -569,8 +690,12 @@ function formatDecadeLabel(exp: number, sign: 1 | -1 = 1): string {
 
 /**
  * Generate clean scientific axis ticks (major + minor) in normalized [0, 1] display space.
+ * Pass optional `displayRange` (in transformed space) for unbounded `arcsinh` axes to align with binned plots.
  */
-export function generateAxisTicks(spec: TransformSpec): AxisTick[] {
+export function generateAxisTicks(
+  spec: TransformSpec,
+  displayRange?: [number, number],
+): AxisTick[] {
   const ticks: AxisTick[] = [];
 
   if (spec.type === 'linear') {
@@ -578,11 +703,14 @@ export function generateAxisTicks(spec: TransformSpec): AxisTick[] {
     const max = spec.max ?? 262144;
     if (!Number.isFinite(min) || !Number.isFinite(max)) return [];
     const span = max - min;
-    if (!Number.isFinite(span) || span <= 0) {
+    if (!Number.isFinite(span) || span === 0) {
       return [{ position: 0, value: min, label: formatCompactLinear(min), major: true }];
     }
+    const lo = Math.min(min, max);
+    const hi = Math.max(min, max);
+    const absSpan = hi - lo;
     // Choose clean step (~5 ticks)
-    const rawStep = span / 5;
+    const rawStep = absSpan / 5;
     const pow = Math.pow(10, Math.floor(Math.log10(rawStep)));
     const mult = rawStep / pow;
     const step = (mult <= 1.5 ? 1 : mult <= 3.5 ? 2.5 : mult <= 7 ? 5 : 10) * pow;
@@ -592,16 +720,16 @@ export function generateAxisTicks(spec: TransformSpec): AxisTick[] {
         { position: 1, value: max, label: formatCompactLinear(max), major: true },
       ];
     }
-    const start = Math.ceil(min / step) * step;
+    const start = Math.ceil(lo / step) * step;
     const maxTicks = 64;
     let iter = 0;
-    for (let v = start; v <= max + step * 1e-6 && iter < maxTicks; iter++) {
+    for (let v = start; v <= hi + step * 1e-6 && iter < maxTicks; iter++) {
       const pos = (v - min) / span;
       if (pos >= -1e-6 && pos <= 1 + 1e-6) {
         ticks.push({
           position: Math.max(0, Math.min(1, pos)),
-          value: v,
-          label: formatCompactLinear(v),
+          value: Math.abs(v) < step * 1e-9 ? 0 : v,
+          label: formatCompactLinear(v, step),
           major: true,
         });
       }
@@ -609,21 +737,21 @@ export function generateAxisTicks(spec: TransformSpec): AxisTick[] {
       if (!(next > v)) break;
       v = next;
     }
+    if (span < 0) ticks.sort((a, b) => a.position - b.position);
     return ticks;
   }
 
   if (spec.type === 'log10') {
-    const rawMinD = spec.minDecade ?? 0;
-    const rawMaxD = spec.maxDecade ?? 5.5;
-    if (!Number.isFinite(rawMinD) || !Number.isFinite(rawMaxD) || rawMaxD <= rawMinD) {
-      return [];
-    }
+    const { minD: rawMinD, span, floor, degenerate } = resolveLog10Params(spec);
+    if (degenerate) return [];
+    const rawMaxD = rawMinD + span;
     const minD = Math.max(-300, Math.floor(rawMinD));
     const maxD = Math.min(300, Math.ceil(rawMaxD));
     for (let exp = minD; exp <= maxD; exp++) {
       const val = Math.pow(10, exp);
-      const pos = forwardTransformValue(val, spec);
-      if (pos >= -1e-6 && pos <= 1 + 1e-6) {
+      // Use unclamped exact log position and skip candidates below floor to avoid stacked phantom ticks
+      const pos = (exp - rawMinD) / span;
+      if (val >= floor * (1 - 1e-12) && pos >= -1e-6 && pos <= 1 + 1e-6) {
         ticks.push({
           position: Math.max(0, Math.min(1, pos)),
           value: val,
@@ -633,8 +761,8 @@ export function generateAxisTicks(spec: TransformSpec): AxisTick[] {
       }
       for (let m = 2; m <= 9; m++) {
         const mv = m * val;
-        const mp = forwardTransformValue(mv, spec);
-        if (mp > 0 && mp < 1) {
+        const mp = (exp + Math.log10(m) - rawMinD) / span;
+        if (mv >= floor * (1 - 1e-12) && mp > 0 && mp < 1) {
           ticks.push({ position: mp, value: mv, label: '', major: false });
         }
       }
@@ -642,14 +770,16 @@ export function generateAxisTicks(spec: TransformSpec): AxisTick[] {
     return ticks;
   }
 
-  // Handle degenerate arcsinh min === max (e.g. min === max === 0) or non-finite bounds
+  // Handle arcsinh (bounded [min, max], reversed bounds, or unbounded with optional displayRange)
   if (spec.type === 'arcsinh') {
     const cf = safeArcsinhCofactor(spec.cofactor);
+    let effMin: number;
+    let effMax: number;
     if (spec.min !== undefined && spec.max !== undefined) {
       if (!Number.isFinite(spec.min) || !Number.isFinite(spec.max)) {
         return [];
       }
-      if (spec.max <= spec.min) {
+      if (spec.max === spec.min) {
         return [
           {
             position: 0,
@@ -659,23 +789,58 @@ export function generateAxisTicks(spec: TransformSpec): AxisTick[] {
           },
         ];
       }
+      effMin = spec.min;
+      effMax = spec.max;
+    } else if (
+      displayRange &&
+      Number.isFinite(displayRange[0]) &&
+      Number.isFinite(displayRange[1]) &&
+      displayRange[1] !== displayRange[0]
+    ) {
+      effMin = cf * Math.sinh(displayRange[0]);
+      effMax = cf * Math.sinh(displayRange[1]);
+      if (!Number.isFinite(effMin) || !Number.isFinite(effMax)) {
+        effMin = spec.min ?? -cf;
+        effMax = spec.max ?? cf * 2000;
+      }
+    } else {
+      // Scale default display bounds sensibly with cofactor (cf=5 -> [-5, 10k], cf=150 -> [-150, 300k])
+      effMin = spec.min !== undefined && Number.isFinite(spec.min) ? spec.min : -cf;
+      effMax = spec.max !== undefined && Number.isFinite(spec.max) ? spec.max : cf * 2000;
+      if (effMax === effMin) {
+        effMax = effMin + cf * 2000;
+      }
     }
-    const normalizedSpec: TransformSpec =
-      spec.min === undefined || spec.max === undefined
-        ? { type: 'arcsinh', cofactor: cf, min: -5, max: 10000 }
-        : { type: 'arcsinh', cofactor: cf, min: spec.min, max: spec.max };
 
-    const maxPosVal = Math.max(10, Math.abs(normalizedSpec.max ?? 10000));
+    const normalizedSpec: TransformSpec = {
+      type: 'arcsinh',
+      cofactor: cf,
+      min: effMin,
+      max: effMax,
+    };
+
+    const loVal = Math.min(effMin, effMax);
+    const hiVal = Math.max(effMin, effMax);
+    const maxPosVal = Math.max(10, Math.abs(hiVal));
     const maxExp = Math.max(6, Math.min(12, Math.ceil(Math.log10(maxPosVal))));
-    const maxNegVal = Math.max(100, Math.abs(Math.min(0, normalizedSpec.min ?? -5)));
+    const maxNegVal = Math.max(100, Math.abs(Math.min(0, loVal)));
     const maxNegExp = Math.max(3, Math.min(12, Math.ceil(Math.log10(maxNegVal))));
 
     const candidates: Array<{ value: number; label: string; major: boolean }> = [];
     for (let exp = maxNegExp; exp >= 2; exp--) {
       candidates.push({ value: -Math.pow(10, exp), label: formatDecadeLabel(exp, -1), major: true });
     }
+    if (cf <= 10) {
+      candidates.push({ value: -10, label: formatDecadeLabel(1, -1), major: true });
+    }
     candidates.push({ value: 0, label: '0', major: true });
-    candidates.push({ value: 10, label: formatDecadeLabel(1), major: cf <= 10 });
+    const tenIsMajor = cf <= 10;
+    candidates.push({ value: 10, label: formatDecadeLabel(1), major: tenIsMajor });
+    if (tenIsMajor) {
+      for (let m = 2; m <= 9; m++) {
+        candidates.push({ value: m * 10, label: '', major: false });
+      }
+    }
     for (let exp = 2; exp <= maxExp; exp++) {
       candidates.push({ value: Math.pow(10, exp), label: formatDecadeLabel(exp), major: true });
     }
@@ -690,7 +855,7 @@ export function generateAxisTicks(spec: TransformSpec): AxisTick[] {
     for (const c of candidates) {
       const pos = forwardTransformValue(c.value, normalizedSpec);
       if (pos >= -0.001 && pos <= 1.001) {
-        if (c.value < 0 && Math.abs(pos - zeroPos) < 0.06) {
+        if (c.major && c.value !== 0 && Math.abs(pos - zeroPos) < 0.055) {
           continue;
         }
         ticks.push({
@@ -713,12 +878,21 @@ export function generateAxisTicks(spec: TransformSpec): AxisTick[] {
   const minNegVal = Math.abs(Math.min(0, scale.inverse(0)));
   const maxNegExp = Math.max(3, Math.min(12, Math.ceil(Math.log10(Math.max(100, minNegVal)))));
 
+  const zeroPos = scale.scale(0);
+  const tenPos = scale.scale(10);
+  const tenIsMajor = maxPosVal <= 10000 && tenPos - zeroPos >= 0.08;
+
   const candidates: Array<{ value: number; label: string; major: boolean }> = [];
   for (let exp = maxNegExp; exp >= 2; exp--) {
     candidates.push({ value: -Math.pow(10, exp), label: formatDecadeLabel(exp, -1), major: true });
   }
   candidates.push({ value: 0, label: '0', major: true });
-  candidates.push({ value: 10, label: formatDecadeLabel(1), major: false });
+  candidates.push({ value: 10, label: formatDecadeLabel(1), major: tenIsMajor });
+  if (tenIsMajor) {
+    for (let m = 2; m <= 9; m++) {
+      candidates.push({ value: m * 10, label: '', major: false });
+    }
+  }
   for (let exp = 2; exp <= maxExp; exp++) {
     candidates.push({ value: Math.pow(10, exp), label: formatDecadeLabel(exp), major: true });
   }
@@ -729,15 +903,11 @@ export function generateAxisTicks(spec: TransformSpec): AxisTick[] {
     }
   }
 
-  const zeroPos = scale.scale(0);
   for (const c of candidates) {
     const pos = scale.scale(c.value);
     if (pos >= -0.001 && pos <= 1.001) {
-      // Avoid crowding negative ticks right next to 0
-      if (c.value < 0 && Math.abs(pos - zeroPos) < 0.06) {
-        continue;
-      }
-      if (c.value === 100 && Math.abs(pos - zeroPos) < 0.05) {
+      // Avoid crowding negative or dim positive major ticks right next to 0
+      if (c.major && c.value !== 0 && Math.abs(pos - zeroPos) < 0.055) {
         continue;
       }
       ticks.push({

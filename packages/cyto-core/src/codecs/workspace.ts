@@ -1,30 +1,56 @@
 import { z } from 'zod';
 import type { FcsDataset, FlowCytoWorkspace, GateNode } from '../types.js';
 
+const MAX_FINITE_CONDITION_NUMBER = 1e15;
+
+const finiteNumber = z.number().finite();
+
+const lowerBoundNumber = z.preprocess(
+  (v) => (v === null || v === '-Infinity' ? -Infinity : v === 'Infinity' ? Infinity : v),
+  z.number().refine((v) => v === -Infinity || Number.isFinite(v), {
+    message: 'Expected finite number or -Infinity',
+  }),
+);
+
+const upperBoundNumber = z.preprocess(
+  (v) => (v === null || v === 'Infinity' ? Infinity : v === '-Infinity' ? -Infinity : v),
+  z.number().refine((v) => v === Infinity || Number.isFinite(v), {
+    message: 'Expected finite number or Infinity',
+  }),
+);
+
+const finiteConditionNumber = z.preprocess(
+  (v) =>
+    v === null || v === 'Infinity' || v === Infinity || v === '-Infinity' || v === -Infinity
+      ? MAX_FINITE_CONDITION_NUMBER
+      : v,
+  z.number().finite(),
+);
+
 export const TransformSpecSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('linear'),
-    min: z.number().optional(),
-    max: z.number().optional(),
+    min: finiteNumber.optional(),
+    max: finiteNumber.optional(),
   }),
   z.object({
     type: z.literal('log10'),
-    minDecade: z.number().optional(),
-    maxDecade: z.number().optional(),
-    floor: z.number().optional(),
+    minDecade: finiteNumber.optional(),
+    maxDecade: finiteNumber.optional(),
+    floor: finiteNumber.optional(),
   }),
   z.object({
     type: z.literal('arcsinh'),
-    cofactor: z.number().positive(),
-    min: z.number().optional(),
-    max: z.number().optional(),
+    cofactor: finiteNumber.positive(),
+    min: finiteNumber.optional(),
+    max: finiteNumber.optional(),
   }),
   z.object({
     type: z.literal('logicle'),
-    T: z.number().positive(),
-    W: z.number().min(0),
-    M: z.number().positive(),
-    A: z.number(),
+    T: finiteNumber.positive(),
+    W: finiteNumber.min(0),
+    M: finiteNumber.positive(),
+    A: finiteNumber,
   }),
 ]);
 
@@ -38,7 +64,7 @@ const BaseGateSchema = z.object({
   yTransform: TransformSpecSchema.optional(),
   metadata: z
     .object({
-      confidence: z.number().optional(),
+      confidence: finiteNumber.optional(),
       rationale: z.string().optional(),
       proposedBy: z.enum(['user', 'ai', 'template', 'wsp', 'gatingml']).optional(),
       fmoChecked: z.boolean().optional(),
@@ -46,52 +72,55 @@ const BaseGateSchema = z.object({
     .optional(),
 });
 
-export const GateNodeSchema: z.ZodType<GateNode> = z.discriminatedUnion('type', [
-  BaseGateSchema.extend({
-    type: z.literal('polygon'),
-    xChannel: z.string().min(1),
-    yChannel: z.string().min(1),
-    vertices: z.array(z.tuple([z.number(), z.number()])).min(3),
-  }),
-  BaseGateSchema.extend({
-    type: z.literal('rectangle'),
-    xChannel: z.string().min(1),
-    yChannel: z.string().min(1),
-    xMin: z.number(),
-    xMax: z.number(),
-    yMin: z.number(),
-    yMax: z.number(),
-  }),
-  BaseGateSchema.extend({
-    type: z.literal('ellipse'),
-    xChannel: z.string().min(1),
-    yChannel: z.string().min(1),
-    cx: z.number(),
-    cy: z.number(),
-    rx: z.number().positive(),
-    ry: z.number().positive(),
-    angleRad: z.number(),
-  }),
-  BaseGateSchema.extend({
-    type: z.literal('quadrant'),
-    xChannel: z.string().min(1),
-    yChannel: z.string().min(1),
-    cx: z.number(),
-    cy: z.number(),
-    region: z.enum(['Q1', 'Q2', 'Q3', 'Q4']),
-  }),
-  BaseGateSchema.extend({
-    type: z.literal('range'),
-    xChannel: z.string().min(1),
-    min: z.number(),
-    max: z.number(),
-  }),
-  BaseGateSchema.extend({
-    type: z.literal('boolean'),
-    op: z.enum(['AND', 'OR', 'NOT']),
-    refs: z.array(z.string().min(1)).min(1),
-  }),
-]);
+export const GateNodeSchema: z.ZodType<GateNode, z.ZodTypeDef, unknown> = z.discriminatedUnion(
+  'type',
+  [
+    BaseGateSchema.extend({
+      type: z.literal('polygon'),
+      xChannel: z.string().min(1),
+      yChannel: z.string().min(1),
+      vertices: z.array(z.tuple([finiteNumber, finiteNumber])).min(3),
+    }),
+    BaseGateSchema.extend({
+      type: z.literal('rectangle'),
+      xChannel: z.string().min(1),
+      yChannel: z.string().min(1),
+      xMin: lowerBoundNumber,
+      xMax: upperBoundNumber,
+      yMin: lowerBoundNumber,
+      yMax: upperBoundNumber,
+    }),
+    BaseGateSchema.extend({
+      type: z.literal('ellipse'),
+      xChannel: z.string().min(1),
+      yChannel: z.string().min(1),
+      cx: finiteNumber,
+      cy: finiteNumber,
+      rx: finiteNumber.positive(),
+      ry: finiteNumber.positive(),
+      angleRad: finiteNumber,
+    }),
+    BaseGateSchema.extend({
+      type: z.literal('quadrant'),
+      xChannel: z.string().min(1),
+      yChannel: z.string().min(1),
+      cx: finiteNumber,
+      cy: finiteNumber,
+      region: z.enum(['Q1', 'Q2', 'Q3', 'Q4']),
+    }),
+    BaseGateSchema.extend({
+      type: z.literal('range'),
+      xChannel: z.string().min(1),
+      min: lowerBoundNumber,
+      max: upperBoundNumber,
+    }),
+    BaseGateSchema.extend({
+      type: z.literal('boolean'),
+      op: z.enum(['AND', 'OR', 'NOT']),
+      refs: z.array(z.string().min(1)).min(1),
+    }),
+  ],
+);
 
 export const FlowCytoWorkspaceSchema = z.object({
   schemaVersion: z.literal('1.0.0'),
@@ -119,8 +148,8 @@ export const FlowCytoWorkspaceSchema = z.object({
       compensationId: z.string().optional(),
       unmixingId: z.string().optional(),
       qcPassed: z.boolean().optional(),
-      qcGoodFraction: z.number().optional(),
-      eventCount: z.number().optional(),
+      qcGoodFraction: finiteNumber.optional(),
+      eventCount: finiteNumber.optional(),
     }),
   ),
   gates: z.array(GateNodeSchema),
@@ -129,10 +158,10 @@ export const FlowCytoWorkspaceSchema = z.object({
       id: z.string(),
       name: z.string(),
       channels: z.array(z.string()),
-      spillover: z.array(z.array(z.number())),
-      inverse: z.array(z.array(z.number())),
-      conditionNumber: z.number(),
-      ssm: z.array(z.array(z.number())).optional(),
+      spillover: z.array(z.array(finiteNumber)),
+      inverse: z.array(z.array(finiteNumber)),
+      conditionNumber: finiteConditionNumber,
+      ssm: z.array(z.array(finiteNumber)).optional(),
     }),
   ),
   unmixingModels: z.array(
@@ -141,9 +170,9 @@ export const FlowCytoWorkspaceSchema = z.object({
       name: z.string(),
       detectors: z.array(z.string()),
       endmembers: z.array(z.string()),
-      signatures: z.array(z.array(z.number())),
+      signatures: z.array(z.array(finiteNumber)),
       includeAutofluorescence: z.boolean(),
-      conditionNumber: z.number(),
+      conditionNumber: finiteConditionNumber,
       method: z.enum(['ols', 'wls', 'nnls']),
     }),
   ),
@@ -179,8 +208,18 @@ export function parseWorkspaceJson(input: string | unknown): FlowCytoWorkspace {
 }
 
 export function serializeWorkspaceJson(workspace: FlowCytoWorkspace): string {
-  FlowCytoWorkspaceSchema.parse(workspace);
-  return JSON.stringify(workspace, null, 2) + '\n';
+  const validated = FlowCytoWorkspaceSchema.parse(workspace);
+  return (
+    JSON.stringify(
+      validated,
+      (_key, value) => {
+        if (value === Infinity) return 'Infinity';
+        if (value === -Infinity) return '-Infinity';
+        return value;
+      },
+      2,
+    ) + '\n'
+  );
 }
 
 export function createEmptyWorkspace(name = 'Untitled FlowCyto Workspace'): FlowCytoWorkspace {

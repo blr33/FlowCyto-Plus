@@ -26,7 +26,7 @@ export function parseCompensationMatrixText(
       ? 'flowjo-xml'
       : trimmed.includes('<') && trimmed.includes('>') && !trimmed.includes(',')
         ? 'mtx'
-        : trimmed.includes('\t')
+        : content.includes('\t')
           ? 'tsv'
           : 'csv');
 
@@ -60,21 +60,23 @@ export function parseCompensationMatrixText(
     return { channels, matrix, sourceKeyword: 'imported' };
   }
 
+  // Preserve leading/trailing tabs (critical for labeled TSV with an empty top-left corner cell `\tFITC-A\tPE-A`)
+  const rawLines = content
+    .split(/\r?\n/)
+    .map((l) => l.replace(/\r$/, ''))
+    .filter((l) => l.trim().length > 0 && !l.trim().startsWith('#'));
+
+  if (rawLines.length === 0) {
+    throw new Error('Empty compensation matrix input');
+  }
+
   // FlowJo legacy `.mtx` format:
   // Line 1: matrix name
   // Line 2: <delimiter> (e.g. "<>" or tab)
   // Line 3: channel names separated by delimiter
   // Lines 4..: numeric rows
-  const lines = trimmed
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0 && !l.startsWith('#'));
-
-  if (lines.length === 0) {
-    throw new Error('Empty compensation matrix input');
-  }
-
-  if (detected === 'mtx' || (lines.length >= 4 && /^<.*>$/.test(lines[1]))) {
+  if (detected === 'mtx' || (rawLines.length >= 4 && /^<.*>$/.test(rawLines[1].trim()))) {
+    const lines = rawLines.map((l) => l.trim());
     if (lines.length < 4) {
       throw new Error(
         `Invalid .mtx compensation matrix: expected at least 4 lines (name, delimiter, channels, rows), got ${lines.length}`,
@@ -105,7 +107,7 @@ export function parseCompensationMatrixText(
   }
 
   // CSV / TSV / Cytobank CSV / OMIQ CSV
-  if (lines.length < 2) {
+  if (rawLines.length < 2) {
     throw new Error('Invalid compensation matrix: expected header and at least one data row');
   }
   const sep = detected === 'tsv' ? '\t' : ',';
@@ -114,23 +116,43 @@ export function parseCompensationMatrixText(
       .split(sep)
       .map((c) => c.trim().replace(/^"(.*)"$/, '$1'));
 
-  const header = splitLine(lines[0]);
-  // Check if first column is row labels (e.g., Cytobank / OMIQ / labeled CSV)
-  const firstRow = splitLine(lines[1] ?? '');
+  const header = splitLine(rawLines[0]);
+  // Check if first column is row labels (e.g., Cytobank / OMIQ / labeled CSV / R write.table)
+  const firstRow = splitLine(rawLines[1] ?? '');
   const hasRowLabels =
     header[0] === '' ||
     /^(channel|fluorophore|detector|parameter|name|spillover)/i.test(header[0]) ||
     !/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?%?$/i.test((firstRow[0] ?? '').trim());
 
-  const channels = hasRowLabels ? header.slice(1) : header;
+  let channels: string[];
+  if (hasRowLabels) {
+    if (header.length === firstRow.length) {
+      // Standard corner-labeled header: ["", "FITC-A", "PE-A"] or ["Channel", "FITC-A", "PE-A"]
+      channels = header.slice(1);
+    } else if (header.length === firstRow.length - 1) {
+      // R write.table / FlowJo CSV style: N headers, N+1 body columns (row label + N numbers)
+      channels = header;
+    } else {
+      channels = header[0] === '' ? header.slice(1) : header;
+    }
+  } else {
+    channels = header;
+  }
+
   const n = channels.length;
   if (n === 0) {
     throw new Error('Empty compensation matrix header');
   }
+  const dataRowCount = rawLines.length - 1;
+  if (dataRowCount < n) {
+    throw new Error(
+      `Invalid compensation matrix: header specifies ${n} channels, but only ${dataRowCount} data rows found`,
+    );
+  }
 
   const matrix: number[][] = [];
   for (let r = 0; r < n; r++) {
-    const cells = splitLine(lines[1 + r] ?? '');
+    const cells = splitLine(rawLines[1 + r] ?? '');
     const numCells = hasRowLabels ? cells.slice(1) : cells;
     if (numCells.length < n) {
       throw new Error(`Compensation matrix row ${r} has ${numCells.length} entries, expected ${n}`);
@@ -208,6 +230,8 @@ export interface MigrationReport {
   importedMatrices: number;
   importedSamples: number;
   warnings: string[];
+  /** Per-sample gate hierarchies preserved from multi-sample FlowJo `.wsp` files */
+  sampleGates?: Record<string, GateNode[]>;
 }
 
 /**
@@ -294,18 +318,46 @@ export function migrateWorkspace(options: {
     }
   };
 
+  let sampleGates: Record<string, GateNode[]> | undefined;
+
   if (sourceType === 'wsp') {
     const wsp = parseWsp(trimmed);
     workspace.gates = wsp.gates;
     workspace.transforms = wsp.transforms;
+    if (wsp.groups && wsp.groups.length > 0) {
+      workspace.groups = wsp.groups;
+    }
+    if (wsp.warnings && wsp.warnings.length > 0) {
+      warnings.push(...wsp.warnings);
+    }
+
+    const perSampleMap: Record<string, GateNode[]> = {};
+    const primarySig = JSON.stringify(wsp.gates);
+    let overrideSamples = 0;
+
     for (const s of wsp.samples) {
       workspace.samples.push({
         id: s.sampleId,
         name: s.name,
         filePath: s.uri,
-        groupId: 'all_samples',
+        groupId: s.groupId ?? workspace.groups[0]?.id ?? 'all_samples',
         modality: 'conventional',
+        ...(s.spilloverMatrixId ? { compensationId: s.spilloverMatrixId } : {}),
       });
+      if (s.gates.length > 0) {
+        perSampleMap[s.sampleId] = s.gates;
+        if (JSON.stringify(s.gates) !== primarySig) {
+          overrideSamples++;
+        }
+      }
+    }
+    if (Object.keys(perSampleMap).length > 0) {
+      sampleGates = perSampleMap;
+    }
+    if (overrideSamples > 0) {
+      warnings.push(
+        `${overrideSamples} sample(s) contain sample-specific gate overrides differing from the primary workspace hierarchy; preserved in MigrationReport.sampleGates.`,
+      );
     }
     for (const m of wsp.spilloverMatrices) {
       workspace.compensationMatrices.push(toCompEntry(m.id, m.name, m.spillover));
@@ -359,5 +411,6 @@ export function migrateWorkspace(options: {
     importedMatrices: workspace.compensationMatrices.length,
     importedSamples: workspace.samples.length,
     warnings,
+    ...(sampleGates ? { sampleGates } : {}),
   };
 }

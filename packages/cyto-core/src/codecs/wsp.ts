@@ -3,10 +3,14 @@ import type {
   GateNode,
   SpilloverMatrixData,
   TransformSpec,
+  WorkspaceGroup,
 } from '../types.js';
 import {
+  fasinhAToMin,
   fasinhCofactorToM,
+  fasinhMinToA,
   fasinhMToCofactor,
+  logicleWToFlowJoWidth,
   normalizeLogicleParams,
   parseGatingMlGateNode,
   serializeGatingMlGate,
@@ -25,6 +29,8 @@ export interface WspSampleEntry {
   sampleId: string;
   name: string;
   uri: string;
+  groupId?: string;
+  spilloverMatrixId?: string;
   gates: GateNode[];
   spillover?: SpilloverMatrixData;
   transforms: Record<string, TransformSpec>;
@@ -33,11 +39,15 @@ export interface WspSampleEntry {
 export interface WspWorkspaceData {
   version: string;
   samples: WspSampleEntry[];
-  /** Convenience flattened gates from primary sample */
+  /** Groups parsed from FlowJo <Groups>/<GroupNode> */
+  groups?: WorkspaceGroup[];
+  /** Convenience flattened gates from primary populated sample */
   gates: GateNode[];
   /** Convenience spillover matrices discovered in workspace */
   spilloverMatrices: Array<{ id: string; name: string; spillover: SpilloverMatrixData }>;
   transforms: Record<string, TransformSpec>;
+  /** Non-fatal migration/parsing advisories */
+  warnings?: string[];
 }
 
 function serializeSpilloverMatrixXml(
@@ -76,17 +86,24 @@ function serializeWspTransforms(
   const items = entries.map(([ch, spec]) => {
     const paramXml = `<data-type:parameter data-type:name="${escapeXml(ch)}"/>`;
     switch (spec.type) {
-      case 'logicle':
-        return `${indent}  <transforms:biex transforms:length="256" transforms:maxRange="${spec.T}" transforms:neg="${spec.A}" transforms:width="${spec.W}" transforms:pos="${spec.M}">${paramXml}</transforms:biex>`;
+      case 'logicle': {
+        const widthBasis = logicleWToFlowJoWidth(spec.T, spec.W, spec.M);
+        return `${indent}  <transforms:biex transforms:length="256" transforms:maxRange="${spec.T}" transforms:neg="${spec.A}" transforms:width="${widthBasis}" transforms:pos="${spec.M}">${paramXml}</transforms:biex>`;
+      }
       case 'arcsinh': {
         const T = spec.max ?? 10000;
         const M = fasinhCofactorToM(T, spec.cofactor);
-        return `${indent}  <transforms:fasinh transforms:T="${T}" transforms:M="${M}" transforms:A="${spec.min ?? 0}">${paramXml}</transforms:fasinh>`;
+        const A = fasinhMinToA(spec.cofactor, spec.min);
+        return `${indent}  <transforms:fasinh transforms:T="${T}" transforms:M="${M}" transforms:A="${A}">${paramXml}</transforms:fasinh>`;
       }
       case 'linear':
         return `${indent}  <transforms:linear transforms:minRange="${spec.min ?? 0}" transforms:maxRange="${spec.max ?? 262144}">${paramXml}</transforms:linear>`;
-      case 'log10':
-        return `${indent}  <transforms:log transforms:offset="${spec.minDecade ?? 0}" transforms:decades="${(spec.maxDecade ?? 5.5) - (spec.minDecade ?? 0)}">${paramXml}</transforms:log>`;
+      case 'log10': {
+        const minDec = spec.minDecade ?? 0;
+        const maxDec = spec.maxDecade ?? 5.5;
+        const offset = Math.pow(10, minDec);
+        return `${indent}  <transforms:log transforms:offset="${offset}" transforms:decades="${maxDec - minDec}">${paramXml}</transforms:log>`;
+      }
     }
   });
   return `${indent}<Transformations>\n${items.join('\n')}\n${indent}</Transformations>`;
@@ -121,6 +138,7 @@ function renderPopulationTree(
   indent: string,
   visited: Set<string>,
   knownIds: Set<string>,
+  transforms?: Record<string, TransformSpec>,
 ): string {
   const children = gates.filter((g) => {
     if (visited.has(g.id)) return false;
@@ -133,9 +151,9 @@ function renderPopulationTree(
   if (children.length === 0) return '';
   const blocks = children.map((g) => {
     visited.add(g.id);
-    const sub = renderPopulationTree(gates, g.id, indent + '    ', visited, knownIds);
+    const sub = renderPopulationTree(gates, g.id, indent + '    ', visited, knownIds, transforms);
     const subXml = sub ? `\n${indent}  <Subpopulations>\n${sub}\n${indent}  </Subpopulations>` : '';
-    const gateInner = serializeGatingMlGate(g, indent + '    ');
+    const gateInner = serializeGatingMlGate(g, indent + '    ', { transforms, mode: 'wsp' });
     return `${indent}<Population name="${escapeXml(g.name)}" annotation="" owningGroup="" expanded="1" sortPriority="10">
 ${indent}  <Graph smoothing="0" backColor="#ffffff" foreColor="#000000" type="Pseudocolor" fast="1"/>
 ${indent}  <Gate gating:id="${escapeXml(g.id)}"${g.parentId ? ` gating:parent_id="${escapeXml(g.parentId)}"` : ''}>
@@ -148,6 +166,7 @@ ${indent}</Population>`;
 
 /**
  * Serialize samples, gates, spillover matrices, and transforms into a FlowJo-compatible `.wsp` XML file.
+ * Display-space gates are inverse-transformed to raw FCS coordinates whenever channel transforms are provided.
  */
 export function writeWsp(options: {
   samples: Array<{
@@ -168,7 +187,14 @@ export function writeWsp(options: {
     const txXml = s.transforms ? serializeWspTransforms(s.transforms, '      ') : '';
     validateAcyclicParents(s.gates);
     const knownIds = new Set(s.gates.map((g) => g.id));
-    const popTree = renderPopulationTree(s.gates, null, '          ', new Set<string>(), knownIds);
+    const popTree = renderPopulationTree(
+      s.gates,
+      null,
+      '          ',
+      new Set<string>(),
+      knownIds,
+      s.transforms,
+    );
     const subpops = popTree ? `\n        <Subpopulations>\n${popTree}\n        </Subpopulations>` : '';
 
     return `    <Sample>
@@ -254,7 +280,7 @@ function parseWspTransforms(txRoot: XmlNode | undefined): Record<string, Transfo
       const rawT = Number.parseFloat(getAttr(child, 'T') ?? '10000');
       const T = Number.isFinite(rawT) && rawT > 0 ? rawT : 10000;
       const rawA = Number.parseFloat(getAttr(child, 'A') ?? '0');
-      const A = Number.isFinite(rawA) ? rawA : 0;
+      const A = Number.isFinite(rawA) && rawA >= 0 ? rawA : 0;
       const explicitCf = getAttr(child, 'cofactor');
       const rawM = getAttr(child, 'M');
       let cofactor: number;
@@ -268,16 +294,26 @@ function parseWspTransforms(txRoot: XmlNode | undefined): Record<string, Transfo
       } else {
         cofactor = 5;
       }
+      const safeCf = Number.isFinite(cofactor) && cofactor > 0 ? cofactor : 5;
       out[ch] = {
         type: 'arcsinh',
-        cofactor: Number.isFinite(cofactor) && cofactor > 0 ? cofactor : 5,
-        min: A,
+        cofactor: safeCf,
+        min: fasinhAToMin(safeCf, A),
         max: T,
       };
     } else if (tag === 'linear' || tag === 'flin') {
-      const rawMin = Number.parseFloat(getAttr(child, 'minRange') ?? getAttr(child, 'A') ?? '0');
+      const minRangeAttr = getAttr(child, 'minRange');
+      const aAttr = getAttr(child, 'A');
+      let min = 0;
+      if (minRangeAttr !== undefined) {
+        const rawMin = Number.parseFloat(minRangeAttr);
+        min = Number.isFinite(rawMin) ? rawMin : 0;
+      } else if (aAttr !== undefined) {
+        // Gating-ML 2.0 flin uses x_min = -A
+        const rawA = Number.parseFloat(aAttr);
+        min = Number.isFinite(rawA) ? (rawA === 0 ? 0 : -rawA) : 0;
+      }
       const rawMax = Number.parseFloat(getAttr(child, 'maxRange') ?? getAttr(child, 'T') ?? '262144');
-      const min = Number.isFinite(rawMin) ? rawMin : 0;
       const max = Number.isFinite(rawMax) && rawMax > min ? rawMax : Math.max(min + 1, 262144);
       out[ch] = {
         type: 'linear',
@@ -301,14 +337,15 @@ function parseWspTransforms(txRoot: XmlNode | undefined): Record<string, Transfo
           maxDecade: maxD,
         };
       } else {
-        const rawOffset = Number.parseFloat(getAttr(child, 'offset') ?? '0');
-        const offset = Number.isFinite(rawOffset) ? rawOffset : 0;
+        // FlowJo <transforms:log offset="1" decades="4.5"> stores linear floor offset (e.g. 1 = 10^0, 10 = 10^1)
+        const rawOffset = Number.parseFloat(getAttr(child, 'offset') ?? '1');
+        const minDecade = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.log10(rawOffset) : 0;
         const rawDecades = Number.parseFloat(getAttr(child, 'decades') ?? getAttr(child, 'M') ?? '4.5');
         const decades = Number.isFinite(rawDecades) && rawDecades > 0 ? rawDecades : 4.5;
         out[ch] = {
           type: 'log10',
-          minDecade: offset,
-          maxDecade: offset + decades,
+          minDecade,
+          maxDecade: minDecade + decades,
         };
       }
     }
@@ -321,7 +358,18 @@ interface PopulationParseContext {
   usedIds: Set<string>;
   pathToId: Map<string, string>;
   nameToId: Map<string, string>;
-  pendingBoolNodes: Array<{ gate: BooleanGateNode; rawRefs: string[] }>;
+  nameCounts: Map<string, number>;
+  innerIdAlias: Map<string, string>;
+  pendingBoolNodes: Array<{ gate: BooleanGateNode; rawRefs: string[]; parentPath: string }>;
+  transforms?: Record<string, TransformSpec>;
+}
+
+function registerName(ctx: PopulationParseContext, name: string, id: string): void {
+  const prevCount = ctx.nameCounts.get(name) ?? 0;
+  ctx.nameCounts.set(name, prevCount + 1);
+  if (prevCount === 0) {
+    ctx.nameToId.set(name, id);
+  }
 }
 
 function ensureUniqueGateId(baseId: string, usedIds: Set<string>): string {
@@ -334,6 +382,23 @@ function ensureUniqueGateId(baseId: string, usedIds: Set<string>): string {
   const unique = `${baseId}_${n}`;
   usedIds.add(unique);
   return unique;
+}
+
+function normalizeRelativePath(parentPath: string, rawPath: string): string {
+  const segs = rawPath.startsWith('/')
+    ? []
+    : parentPath
+      ? parentPath.split('/').filter(Boolean)
+      : [];
+  for (const part of rawPath.split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      segs.pop();
+    } else {
+      segs.push(part);
+    }
+  }
+  return segs.join('/');
 }
 
 function validateWspGateGraph(gates: readonly GateNode[]): void {
@@ -417,19 +482,76 @@ function collectPopulations(
 
       if (inner) {
         const wrapId = gateWrap ? getAttr(gateWrap, 'id') : getAttr(child, 'id');
-        const parsed = parseGatingMlGateNode(inner, wrapId, parentGateId, popName);
+        const innerOrigId = getAttr(inner, 'id');
+        const wrapInverted =
+          (gateWrap ? getAttr(gateWrap, 'eventsInside') === '0' : false) ||
+          getAttr(child, 'eventsInside') === '0';
+        const parsed = parseGatingMlGateNode(
+          inner,
+          wrapId,
+          parentGateId,
+          popName,
+          ctx.transforms,
+          wrapInverted,
+        );
+        // Track remapped IDs inside this parsed batch (important for eventsInside="0" & nested boolean helpers)
+        const localRename = new Map<string, string>();
         for (const g of parsed) {
-          g.id = ensureUniqueGateId(g.id, ctx.usedIds);
-          g.metadata = { ...g.metadata, proposedBy: 'wsp' };
-          ctx.out.push(g);
-          thisGateId = g.id;
-          ctx.pathToId.set(curPath, g.id);
-          ctx.nameToId.set(g.name, g.id);
-          if (parsed.length === 1) {
-            ctx.nameToId.set(popName, g.id);
+          const prevId = g.id;
+          const uniqueId = ensureUniqueGateId(g.id, ctx.usedIds);
+          if (uniqueId !== prevId) {
+            localRename.set(prevId, uniqueId);
+            g.id = uniqueId;
           }
           if (g.type === 'boolean') {
-            ctx.pendingBoolNodes.push({ gate: g, rawRefs: [...g.refs] });
+            g.refs = g.refs.map((r) => localRename.get(r) ?? r);
+          }
+          g.metadata = { ...g.metadata, proposedBy: 'wsp' };
+          ctx.out.push(g);
+        }
+
+        const lastParsed = parsed[parsed.length - 1];
+        const isInvertedBatch =
+          parsed.length >= 2 &&
+          lastParsed !== undefined &&
+          lastParsed.type === 'boolean' &&
+          lastParsed.op === 'NOT' &&
+          parsed[0].id.endsWith('__inner');
+
+        const isNestedBoolBatch =
+          parsed.length >= 2 &&
+          parsed.every((g) => g.type === 'boolean') &&
+          parsed[0].id.includes('__sub_');
+
+        if (parsed.length === 1 || isInvertedBatch || isNestedBoolBatch) {
+          const primaryGate = parsed[parsed.length - 1];
+          thisGateId = primaryGate.id;
+          ctx.pathToId.set(curPath, primaryGate.id);
+          registerName(ctx, primaryGate.name, primaryGate.id);
+          if (popName !== primaryGate.name) {
+            registerName(ctx, popName, primaryGate.id);
+          }
+          if (innerOrigId && innerOrigId !== primaryGate.id) {
+            ctx.innerIdAlias.set(innerOrigId, primaryGate.id);
+          }
+          for (const g of parsed) {
+            if (g.type === 'boolean') {
+              ctx.pendingBoolNodes.push({ gate: g, rawRefs: [...g.refs], parentPath });
+            }
+          }
+        } else {
+          // Multi-quadrant QuadrantGate: keep distinct paths per quadrant instead of clobbering
+          for (const g of parsed) {
+            const qPath = `${curPath}/${g.name}`;
+            ctx.pathToId.set(qPath, g.id);
+            if (g.type === 'quadrant') {
+              ctx.pathToId.set(`${curPath}/${g.region}`, g.id);
+            }
+            registerName(ctx, g.name, g.id);
+          }
+          if (parsed.length > 0) {
+            thisGateId = parsed[0].id;
+            ctx.pathToId.set(curPath, parsed[0].id);
           }
         }
       }
@@ -459,9 +581,19 @@ function collectPopulations(
       if (rawRefs.length === 0 && gateWrap) {
         const innerBool = findChild(gateWrap, 'BooleanGate');
         if (innerBool) {
-          const parsed = parseGatingMlGateNode(innerBool, gateId, parentGateId, popName);
-          if (parsed[0] && parsed[0].type === 'boolean') {
-            rawRefs.push(...parsed[0].refs);
+          const parsed = parseGatingMlGateNode(innerBool, gateId, parentGateId, popName, ctx.transforms);
+          const rootBool = parsed[parsed.length - 1];
+          if (rootBool && rootBool.type === 'boolean') {
+            for (let i = 0; i < parsed.length - 1; i++) {
+              const h = parsed[i];
+              h.id = ensureUniqueGateId(h.id, ctx.usedIds);
+              h.metadata = { ...h.metadata, proposedBy: 'wsp' };
+              ctx.out.push(h);
+              if (h.type === 'boolean') {
+                ctx.pendingBoolNodes.push({ gate: h, rawRefs: [...h.refs], parentPath });
+              }
+            }
+            rawRefs.push(...rootBool.refs);
           }
         }
       }
@@ -478,29 +610,168 @@ function collectPopulations(
       };
       ctx.out.push(boolGate);
       ctx.pathToId.set(curPath, gateId);
-      ctx.nameToId.set(popName, gateId);
-      ctx.pendingBoolNodes.push({ gate: boolGate, rawRefs });
+      registerName(ctx, popName, gateId);
+      ctx.pendingBoolNodes.push({ gate: boolGate, rawRefs, parentPath });
 
       collectPopulations(child, gateId, curPath, ctx);
     }
   }
 }
 
+function resolveBooleanRefs(
+  sampleName: string,
+  gates: readonly GateNode[],
+  ctx: PopulationParseContext,
+): void {
+  const idSet = new Set(gates.map((g) => g.id));
+  const samplePrefix = `${sampleName}/`;
+  const sampleBase = sampleName.replace(/\.fcs$/i, '');
+  const sampleBasePrefix = `${sampleBase}/`;
+
+  for (const { gate, rawRefs, parentPath } of ctx.pendingBoolNodes) {
+    gate.refs = rawRefs.map((raw) => {
+      if (idSet.has(raw)) return raw;
+      const aliased = ctx.innerIdAlias.get(raw);
+      if (aliased && idSet.has(aliased)) return aliased;
+
+      let cleanPath = raw.replace(/^\/+/, '');
+      if (sampleName && cleanPath.startsWith(samplePrefix)) {
+        cleanPath = cleanPath.slice(samplePrefix.length);
+      } else if (sampleBase && cleanPath.startsWith(sampleBasePrefix)) {
+        cleanPath = cleanPath.slice(sampleBasePrefix.length);
+      }
+
+      // 1. Relative path resolution against boolean node's parentPath (e.g. "../IFNg+")
+      if (cleanPath.includes('..') || cleanPath.startsWith('./')) {
+        const resolvedRel = normalizeRelativePath(parentPath, cleanPath);
+        const byRel = ctx.pathToId.get(resolvedRel);
+        if (byRel) return byRel;
+      }
+
+      // 2. Exact full path match
+      const byPath = ctx.pathToId.get(cleanPath);
+      if (byPath) return byPath;
+
+      // 3. Sibling-relative path match inside parentPath
+      if (parentPath && !cleanPath.includes('/')) {
+        const sibling = ctx.pathToId.get(`${parentPath}/${cleanPath}`);
+        if (sibling) return sibling;
+      }
+
+      // 4. Unambiguous name fallback (only when unique to prevent silent cross-lineage misbinding!)
+      if (ctx.nameCounts.get(cleanPath) === 1) {
+        const exactUnique = ctx.nameToId.get(cleanPath);
+        if (exactUnique) return exactUnique;
+      }
+      const lastSeg = cleanPath.split('/').pop() ?? cleanPath;
+      if (!cleanPath.includes('/') && ctx.nameCounts.get(lastSeg) === 1) {
+        const segUnique = ctx.nameToId.get(lastSeg);
+        if (segUnique) return segUnique;
+      }
+      return raw;
+    });
+  }
+}
+
 /**
- * Parse a FlowJo `.wsp` XML workspace into FlowCyto gates, samples, spillover matrices, and transforms.
+ * Parse a FlowJo `.wsp` XML workspace into FlowCyto gates, groups, samples, spillover matrices, and transforms.
  */
 export function parseWsp(xml: string): WspWorkspaceData {
   const root = parseXml(xml);
   const version = getAttr(root, 'version') ?? '20.0';
   const samples: WspSampleEntry[] = [];
   const spilloverMatrices: Array<{ id: string; name: string; spillover: SpilloverMatrixData }> = [];
+  const matrixSigToId = new Map<string, string>();
+  const usedMatrixIds = new Set<string>();
+  const warnings: string[] = [];
 
-  // Also capture top-level workspace spillover matrices (FlowJo v10 <Matrices>)
-  for (const matNode of findDescendants(root, 'spilloverMatrix')) {
-    const parsed = parseSpilloverMatrixNode(matNode);
-    if (parsed && !spilloverMatrices.some((m) => m.id === parsed.id)) {
-      spilloverMatrices.push(parsed);
+  const registerSpilloverMatrix = (
+    parsed: { id: string; name: string; spillover: SpilloverMatrixData },
+    disambigSuffix?: string,
+  ): string => {
+    const sig = JSON.stringify({
+      channels: parsed.spillover.channels,
+      matrix: parsed.spillover.matrix,
+    });
+    const existingSameContent = matrixSigToId.get(sig);
+    if (existingSameContent) {
+      return existingSameContent;
     }
+    let finalId = parsed.id || 'wsp_comp';
+    if (usedMatrixIds.has(finalId)) {
+      const candidate = disambigSuffix ? `${finalId}_${disambigSuffix}` : `${finalId}_${usedMatrixIds.size + 1}`;
+      let unique = candidate;
+      let idx = 2;
+      while (usedMatrixIds.has(unique)) {
+        unique = `${candidate}_${idx++}`;
+      }
+      finalId = unique;
+    }
+    usedMatrixIds.add(finalId);
+    matrixSigToId.set(sig, finalId);
+    spilloverMatrices.push({
+      id: finalId,
+      name: parsed.name,
+      spillover: parsed.spillover,
+    });
+    return finalId;
+  };
+
+  // Capture top-level workspace spillover matrices (FlowJo v10 <Matrices>)
+  const matricesNode = findChild(root, 'Matrices');
+  if (matricesNode) {
+    for (const matNode of findDescendants(matricesNode, 'spilloverMatrix')) {
+      const parsed = parseSpilloverMatrixNode(matNode);
+      if (parsed) registerSpilloverMatrix(parsed);
+    }
+  }
+
+  // Parse FlowJo <Groups>/<GroupNode> membership and group-level template gates
+  const groups: WorkspaceGroup[] = [];
+  const sampleToGroupId = new Map<string, string>();
+  const groupGatesMap = new Map<string, GateNode[]>();
+  const groupsNode = findChild(root, 'Groups');
+  if (groupsNode) {
+    const groupNodes = findChildren(groupsNode, 'GroupNode');
+    const palette = ['#0ea5e9', '#10b981', '#f59e0b', '#8b5cf6', '#ef4444', '#ec4899'];
+    groupNodes.forEach((gn, gIdx) => {
+      const gName = getAttr(gn, 'name') ?? `Group ${gIdx + 1}`;
+      const gId = getAttr(gn, 'groupID') ?? `wsp_group_${gIdx + 1}`;
+      const gColor = getAttr(gn, 'color') ?? palette[gIdx % palette.length];
+      groups.push({ id: gId, name: gName, color: gColor });
+
+      const groupInner = findChild(gn, 'Group');
+      const refsContainer = groupInner ? findChild(groupInner, 'SampleRefs') : findChild(gn, 'SampleRefs');
+      if (refsContainer) {
+        for (const sRef of findChildren(refsContainer, 'SampleRef')) {
+          const sid = getAttr(sRef, 'sampleID');
+          if (sid && (!sampleToGroupId.has(sid) || gName.toLowerCase() !== 'all samples')) {
+            sampleToGroupId.set(sid, gId);
+          }
+        }
+      }
+
+      // Extract group-level gates if present
+      const subParent = findChild(gn, 'Subpopulations') ? gn : groupInner;
+      if (subParent && findChild(subParent, 'Subpopulations')) {
+        const gGates: GateNode[] = [];
+        const gCtx: PopulationParseContext = {
+          out: gGates,
+          usedIds: new Set(),
+          pathToId: new Map(),
+          nameToId: new Map(),
+          nameCounts: new Map(),
+          innerIdAlias: new Map(),
+          pendingBoolNodes: [],
+        };
+        collectPopulations(subParent, null, '', gCtx);
+        resolveBooleanRefs(gName, gGates, gCtx);
+        if (gGates.length > 0) {
+          validateWspGateGraph(gGates);
+          groupGatesMap.set(gId, gGates);
+        }
+      }
+    });
   }
 
   const sampleList = findChild(root, 'SampleList');
@@ -522,6 +793,7 @@ export function parseWsp(xml: string): WspWorkspaceData {
 
     const spillNode = findChild(sNode, 'spilloverMatrix');
     const parsedSpill = spillNode ? parseSpilloverMatrixNode(spillNode) : undefined;
+    const spilloverMatrixId = parsedSpill ? registerSpilloverMatrix(parsedSpill, sampleId) : undefined;
     const txNode = findChild(sNode, 'Transformations');
     const transforms = parseWspTransforms(txNode);
 
@@ -532,40 +804,71 @@ export function parseWsp(xml: string): WspWorkspaceData {
         usedIds: new Set(),
         pathToId: new Map(),
         nameToId: new Map(),
+        nameCounts: new Map(),
+        innerIdAlias: new Map(),
         pendingBoolNodes: [],
+        transforms,
       };
       collectPopulations(sampleNode, null, '', ctx);
-      const idSet = new Set(gates.map((g) => g.id));
-      for (const { gate, rawRefs } of ctx.pendingBoolNodes) {
-        gate.refs = rawRefs.map((raw) => {
-          if (idSet.has(raw)) return raw;
-          const cleanPath = raw.replace(/^\/+/, '');
-          const byPath = ctx.pathToId.get(cleanPath);
-          if (byPath) return byPath;
-          const lastSeg = cleanPath.split('/').pop() ?? cleanPath;
-          const byName = ctx.nameToId.get(cleanPath) ?? ctx.nameToId.get(lastSeg);
-          if (byName) return byName;
-          return raw;
-        });
-      }
+      resolveBooleanRefs(name, gates, ctx);
       validateWspGateGraph(gates);
     }
+
+    const groupId = sampleToGroupId.get(sampleId);
+    const effectiveGates =
+      gates.length > 0 ? gates : groupId && groupGatesMap.has(groupId) ? groupGatesMap.get(groupId)! : gates;
 
     samples.push({
       sampleId,
       name,
       uri,
-      gates,
+      ...(groupId ? { groupId } : {}),
+      ...(spilloverMatrixId ? { spilloverMatrixId } : {}),
+      gates: effectiveGates,
       spillover: parsedSpill?.spillover,
       transforms,
     });
   }
 
+  // Catch any standalone spilloverMatrix outside <Matrices> and direct <Sample> children
+  for (const matNode of findDescendants(root, 'spilloverMatrix')) {
+    const parsed = parseSpilloverMatrixNode(matNode);
+    if (parsed) registerSpilloverMatrix(parsed);
+  }
+
+  // Select primary gates from first populated sample (not blindly samples[0], which may be an unstained control)
+  const primarySampleWithGates = samples.find((s) => s.gates.length > 0);
+  let primaryGates: GateNode[] = primarySampleWithGates?.gates ?? [];
+  if (primaryGates.length === 0) {
+    const firstGroupGates = groupGatesMap.values().next().value;
+    if (firstGroupGates) primaryGates = firstGroupGates;
+  }
+  if (samples.length > 1 && samples[0].gates.length === 0 && primarySampleWithGates) {
+    warnings.push(
+      `Sample 0 ("${samples[0].name}") has 0 gates; defaulted workspace gates to "${primarySampleWithGates.name}" (${primarySampleWithGates.gates.length} gates).`,
+    );
+  }
+
+  // Build primary transforms (null-prototype) preferring primary populated sample and merging missing channels
+  const primaryTransforms: Record<string, TransformSpec> = Object.create(null);
+  const txSourceOrder = primarySampleWithGates
+    ? [primarySampleWithGates, ...samples.filter((s) => s !== primarySampleWithGates)]
+    : samples;
+  for (const s of txSourceOrder) {
+    for (const [k, v] of Object.entries(s.transforms)) {
+      if (!Object.prototype.hasOwnProperty.call(primaryTransforms, k)) {
+        primaryTransforms[k] = v;
+      }
+    }
+  }
+
   return {
     version,
     samples,
-    gates: samples[0]?.gates ?? [],
+    ...(groups.length > 0 ? { groups } : {}),
+    gates: primaryGates,
     spilloverMatrices,
-    transforms: samples[0]?.transforms ?? Object.create(null),
+    transforms: primaryTransforms,
+    ...(warnings.length > 0 ? { warnings } : {}),
   };
 }

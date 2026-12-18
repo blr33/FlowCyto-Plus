@@ -1,4 +1,4 @@
-import { Component, lazy, Suspense, useRef, useState, type ReactNode } from 'react';
+import { Component, lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import '@fontsource/ibm-plex-sans/400.css';
 import '@fontsource/ibm-plex-sans/500.css';
@@ -16,7 +16,7 @@ import '@fontsource/source-code-pro/400.css';
 import '@fontsource/source-code-pro/500.css';
 import '@fontsource/source-code-pro/600.css';
 import '@fontsource/source-code-pro/700.css';
-import { useStudio, useWorkspace, Context, tabs, type Tab } from './store/workspaceStore';
+import { MOD_KEY, useStudio, useWorkspace, Context, tabs, type Tab } from './store/workspaceStore';
 import { start, popout, notionEmbed } from './store/windowManager';
 import { WorkspaceTree } from './components/WorkspaceTree';
 import { CanvasWorkspace } from './components/CanvasWorkspace';
@@ -61,9 +61,9 @@ function NotionEmbedView() {
   return (
     <div className="notionEmbed" data-testid="notion-embed-view">
       <div className="notionEmbedBar row spread">
-        <div className="row" style={{ gap: 8 }}>
+        <div className="row min-w-0" style={{ gap: 8 }}>
           <BrandGlyph />
-          <strong>{s.sample.name}</strong>
+          <strong className="truncate">{s.sample.name}</strong>
           <code className="muted" data-testid="gate-count">
             {num(activeCount)} ({pct(activeCount, parentCount)})
           </code>
@@ -102,10 +102,38 @@ function Studio() {
   const s = useWorkspace();
   const [draggingFiles, setDraggingFiles] = useState(false);
   const dragDepth = useRef(0);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = s.light ? 'light' : 'dark';
+  }, [s.light]);
+
+  useEffect(() => {
+    dragDepth.current = 0;
+    setDraggingFiles(false);
+  }, [s.dialog]);
+
+  useEffect(() => {
+    const clearDrag = () => {
+      dragDepth.current = 0;
+      setDraggingFiles(false);
+    };
+    window.addEventListener('drop', clearDrag, true);
+    window.addEventListener('dragend', clearDrag, true);
+    window.addEventListener('blur', clearDrag);
+    return () => {
+      window.removeEventListener('drop', clearDrag, true);
+      window.removeEventListener('dragend', clearDrag, true);
+      window.removeEventListener('blur', clearDrag);
+    };
+  }, []);
+
   if (s.syncError)
     return (
       <div className="loading" role="alert">
-        {s.syncError}
+        <p>{s.syncError}</p>
+        <button type="button" className="primary" onClick={() => window.location.reload()}>
+          Reload Studio
+        </button>
       </div>
     );
   const Page = {
@@ -124,6 +152,7 @@ function Studio() {
   ]
     .filter(Boolean)
     .join(' ');
+  const isLocal = s.study.fixture === 'local';
   return (
     <Context.Provider value={s}>
       <div
@@ -133,7 +162,7 @@ function Studio() {
           if (e.dataTransfer?.types?.includes('Files')) {
             e.preventDefault();
             dragDepth.current++;
-            setDraggingFiles(true);
+            if (s.dialog !== 'migration') setDraggingFiles(true);
           }
         }}
         onDragOver={(e) => {
@@ -147,7 +176,15 @@ function Studio() {
           e.preventDefault();
           dragDepth.current = 0;
           setDraggingFiles(false);
-          if (e.dataTransfer.files.length) s.upload(e.dataTransfer.files);
+          if (!e.dataTransfer.files.length) return;
+          const files = e.dataTransfer.files;
+          let mode: 'replace' | 'append' = 'replace';
+          if (s.dialog === 'migration') {
+            mode = isLocal ? s.importMode : 'replace';
+          } else if (isLocal && Array.from(files).every((f) => /\.(fcs|lmd)$/i.test(f.name))) {
+            mode = 'append';
+          }
+          s.upload(files, undefined, mode);
         }}
       >
         {popout ? (
@@ -162,8 +199,13 @@ function Studio() {
                   <button
                     type="button"
                     className="flat railToggle"
-                    title={s.sidebarCollapsed ? 'Show sidebar (⌘\\)' : 'Hide sidebar (⌘\\)'}
+                    title={
+                      s.sidebarCollapsed
+                        ? `Show sidebar (${MOD_KEY}\\)`
+                        : `Hide sidebar (${MOD_KEY}\\)`
+                    }
                     aria-label="Toggle sidebar"
+                    aria-expanded={!s.sidebarCollapsed}
                     onClick={() => s.setSidebarCollapsed(!s.sidebarCollapsed)}
                   >
                     <Icon name="sidebar" size={15} />
@@ -171,11 +213,12 @@ function Studio() {
                   <BrandGlyph />
                   <span>FlowCyto</span>
                 </div>
-                <nav className="row">
+                <nav className="row" aria-label="Primary navigation">
                   {(Object.keys(tabs) as Tab[]).map((k) => (
                     <button
                       key={k}
                       data-testid={'tab-' + k}
+                      aria-current={s.tab === k ? 'page' : undefined}
                       className={s.tab === k ? 'current' : ''}
                       onClick={() => s.setTab(k)}
                     >
@@ -189,7 +232,7 @@ function Studio() {
                     type="button"
                     className="headerOpenBtn"
                     data-testid="header-open-data"
-                    title="New workspace, load FCS/LMD/WSP files, or pick a demo (⌘O)"
+                    title={`New workspace, load FCS/LMD/WSP files, or pick a demo (${MOD_KEY}O)`}
                     onClick={() => s.openImport('replace')}
                   >
                     <Icon name="folder" size={14} />
@@ -199,11 +242,13 @@ function Studio() {
                     type="button"
                     className="headerSaveBtn"
                     data-testid="header-save-workspace"
-                    title="Save workspace as .flowcyto.json (⌘S)"
+                    aria-label={s.dirty ? 'Save workspace (unsaved changes)' : 'Save workspace'}
+                    title={`Save workspace as .flowcyto.json (${MOD_KEY}S)`}
                     onClick={() => s.saveWorkspaceFile()}
                   >
                     <Icon name="save" size={14} />
-                    <span>Save{s.dirty ? ' •' : ''}</span>
+                    <span>Save</span>
+                    {s.dirty && <span className="dirtyDot" aria-hidden>•</span>}
                   </button>
                   <button
                     type="button"
@@ -213,7 +258,17 @@ function Studio() {
                   >
                     <Icon name="search" size={14} />
                     <span>Commands</span>
-                    <code>⌘K</code>
+                    <code>{MOD_KEY}K</code>
+                  </button>
+                  <button
+                    type="button"
+                    className="flat iconOnly"
+                    data-testid="header-guide"
+                    aria-label="Quick Guide & Shortcuts"
+                    title="Quick Guide & Shortcuts (?)"
+                    onClick={() => s.setDialog('guide')}
+                  >
+                    <Icon name="help" size={15} />
                   </button>
                   <button
                     type="button"
@@ -234,8 +289,7 @@ function Studio() {
                 <Page
                   key={
                     s.study.fixture +
-                    s.index +
-                    s.data.sampleName +
+                    '|' +
                     s.data.channels.map((c) => c.name).join('|')
                   }
                 />
@@ -245,20 +299,36 @@ function Studio() {
           </>
         )}
         <Overlays />
-        {draggingFiles && (
+        {draggingFiles && s.dialog !== 'migration' && (
           <div className="dropVeil" aria-hidden>
             <div className="card dropCard">
               <Icon name="import" size={26} />
-              <strong>Drop files to open</strong>
+              <strong>
+                {isLocal
+                  ? 'Drop FCS/LMD files to add to current project'
+                  : 'Drop files to start a local workspace'}
+              </strong>
               <span className="muted">.fcs · .lmd · .acs · .wsp · .xml · .flowcyto</span>
             </div>
           </div>
         )}
         {s.notice && (
-          <button className="toast" role="status" onClick={() => s.notify('')}>
-            {s.notice}
-            <Icon name="close" />
-          </button>
+          <div
+            className={'toast toast-' + s.noticeTone}
+            role={s.noticeTone === 'error' ? 'alert' : 'status'}
+            onMouseEnter={() => s.setNoticePaused(true)}
+            onMouseLeave={() => s.setNoticePaused(false)}
+          >
+            <span className="toastText">{s.notice}</span>
+            <button
+              type="button"
+              className="flat iconOnly toastClose"
+              aria-label="Dismiss notification"
+              onClick={() => s.notify('')}
+            >
+              <Icon name="close" size={14} />
+            </button>
+          </div>
         )}
         {s.busy && (
           <div className="busy" aria-label="Computing">
@@ -282,9 +352,10 @@ class StudioErrorBoundary extends Component<
       const message =
         this.state.error instanceof Error ? this.state.error.message : String(this.state.error);
       return (
-        <div className="loading" role="alert">
+        <div className="loading errorScreen" role="alert">
           <p>FlowCyto encountered a rendering error: {message}</p>
           <button
+            type="button"
             className="primary"
             onClick={() => {
               this.setState({ hasError: false, error: null });
@@ -315,4 +386,13 @@ start()
       </StudioErrorBoundary>,
     ),
   )
-  .catch((e) => root.render(<p role="alert">{String(e)}</p>));
+  .catch((e) =>
+    root.render(
+      <div className="loading errorScreen" role="alert">
+        <p>{e instanceof Error ? e.message : String(e)}</p>
+        <button type="button" className="primary" onClick={() => window.location.reload()}>
+          Reload Studio
+        </button>
+      </div>,
+    ),
+  );

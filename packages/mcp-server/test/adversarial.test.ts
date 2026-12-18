@@ -631,14 +631,15 @@ describe('@flowcyto/mcp-server adversarial hardening', () => {
     });
     expect(goodGml.error).toBeUndefined();
 
-    // PNG plot validates xChannel, supports sampleName fallback, and applies transforms
+    // PNG plot validates xChannel (standard MCP isError: true), supports sampleName fallback, and applies transforms
     const badPng: any = engine.handleRequest({
       jsonrpc: '2.0',
       id: 10,
       method: 'tools/call',
       params: { name: 'plot', arguments: { sampleId: 'donor1.fcs', format: 'png' } },
     });
-    expect(badPng.error).toBeDefined();
+    expect(badPng.error).toBeUndefined();
+    expect(badPng.result?.isError).toBe(true);
 
     const ds1Name = engine.context.datasets.get('donor1.fcs')!.sampleName;
     const goodPng: any = engine.handleRequest({
@@ -841,5 +842,255 @@ describe('@flowcyto/mcp-server adversarial hardening', () => {
       body: JSON.stringify({ jsonrpc: '2.0', id: 2000, method: 'ping' }),
     });
     expect(evictedCheck.status).toBe(404);
+  });
+
+  it('Track F P0/P1: root / security check, IPv6 origin, LRU cache cap, HTTP session isolation, isError:true tool errors, single-comp consistency, .flowcyto support, and Notion database schema discovery', async () => {
+    const tmp = makeTempDir('flowcyto-mcp-trackf-');
+    cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+    // 1. Root '/' workspaceRoot does not falsely block valid paths, IPv6 origin allowed, Host port pinning works
+    if (process.platform !== 'win32') {
+      expect(resolveSafeWorkspacePath('/', tmp)).toBe(fs.realpathSync(tmp));
+    }
+    expect(isAllowedOrigin('http://[::1]:5173')).toBe(true);
+    expect(isAllowedHost('127.0.0.1:47832', 47832)).toBe(true);
+    expect(isAllowedHost('127.0.0.1:9999', 47832)).toBe(false);
+
+    // 2. LRU dataset cache cap prevents unbounded memory growth
+    const pbmc = generatePbmcStarterBundle(200);
+    for (let i = 1; i <= 5; i++) {
+      fs.writeFileSync(path.join(tmp, `sample_${i}.fcs`), pbmc.files['PBMC_Healthy_Donor1.fcs']);
+    }
+    const lruEngine = new FlowCytoMcpEngine({
+      workspaceRoot: tmp,
+      preloadStarterFixture: false,
+      maxCachedDatasets: 3,
+    });
+    for (let i = 1; i <= 5; i++) {
+      const r: any = lruEngine.handleRequest({
+        jsonrpc: '2.0',
+        id: i,
+        method: 'tools/call',
+        params: { name: 'inspect', arguments: { filePath: `sample_${i}.fcs` } },
+      });
+      expect(r.result?.isError).toBe(false);
+    }
+    expect(lruEngine.context.datasets.size).toBe(3);
+    expect(lruEngine.context.datasets.has('sample_1.fcs')).toBe(false);
+    expect(lruEngine.context.datasets.has('sample_5.fcs')).toBe(true);
+
+    // 3. .flowcyto extension supported in list_files and load_workspace
+    lruEngine.handleRequest({
+      jsonrpc: '2.0',
+      id: 10,
+      method: 'tools/call',
+      params: { name: 'save_workspace', arguments: { filePath: 'saved.flowcyto' } },
+    });
+    const listed: any = lruEngine.handleRequest({
+      jsonrpc: '2.0',
+      id: 11,
+      method: 'tools/call',
+      params: { name: 'list_files', arguments: {} },
+    });
+    expect(listed.result.structuredContent.files.some((f: any) => f.name === 'saved.flowcyto')).toBe(true);
+    const loadedAlt: any = lruEngine.handleRequest({
+      jsonrpc: '2.0',
+      id: 12,
+      method: 'tools/call',
+      params: { name: 'load_workspace', arguments: { filePath: 'saved.flowcyto' } },
+    });
+    expect(loadedAlt.error).toBeUndefined();
+    expect(loadedAlt.result.isError).toBe(false);
+
+    // 4. Standard MCP isError:true for runtime errors (unknown gateId, missing fmoSampleId) & compensation consistency
+    const compEngine = new FlowCytoMcpEngine({ workspaceRoot: tmp, preloadStarterFixture: true });
+    const badGatePlot: any = compEngine.handleRequest({
+      jsonrpc: '2.0',
+      id: 20,
+      method: 'tools/call',
+      params: { name: 'plot', arguments: { xChannel: 'FSC-A', yChannel: 'SSC-A', format: 'png', gateId: 'NO_SUCH_GATE' } },
+    });
+    expect(badGatePlot.error).toBeUndefined();
+    expect(badGatePlot.result.isError).toBe(true);
+    expect(badGatePlot.result.content[0].text).toMatch(/not found/i);
+
+    const missingFmo: any = compEngine.handleRequest({
+      jsonrpc: '2.0',
+      id: 21,
+      method: 'tools/call',
+      params: { name: 'gate', arguments: { action: 'check_fmo' } },
+    });
+    expect(missingFmo.error).toBeUndefined();
+    expect(missingFmo.result.isError).toBe(true);
+    expect(missingFmo.result.content[0].text).toMatch(/fmoSampleId/i);
+
+    // analyze_study -> stats & flowcyto://workspace/stats match single-compensated values (not raw, not double-compensated!)
+    const studyRes: any = compEngine.handleRequest({
+      jsonrpc: '2.0',
+      id: 22,
+      method: 'tools/call',
+      params: { name: 'analyze_study', arguments: { applyToWorkspace: true } },
+    });
+    expect(studyRes.result.isError).toBe(false);
+    const statsRes: any = compEngine.handleRequest({
+      jsonrpc: '2.0',
+      id: 23,
+      method: 'tools/call',
+      params: { name: 'stats', arguments: { sampleId: 'PBMC_Healthy_Donor1.fcs' } },
+    });
+    const studyPeMean = studyRes.result.structuredContent.populationStats[0].channels['PE-A'].mean;
+    const statsPeMean = statsRes.result.structuredContent.stats[0].channels['PE-A'].mean;
+    // Both evaluated in compensated space (small delta only from PeacoQC rootMask vs ungated root)
+    expect(Math.abs(statsPeMean - studyPeMean)).toBeLessThan(150);
+
+    // Re-running analyze_study on an already-compensated workspace must NOT double-compensate!
+    const studyRes2: any = compEngine.handleRequest({
+      jsonrpc: '2.0',
+      id: 24,
+      method: 'tools/call',
+      params: { name: 'analyze_study', arguments: { applyToWorkspace: true } },
+    });
+    const studyPeMean2 = studyRes2.result.structuredContent.populationStats[0].channels['PE-A'].mean;
+    expect(Math.abs(studyPeMean2 - studyPeMean)).toBeLessThan(1.0);
+
+    // 5. HTTP per-session isolation: Session A mutations do not leak into Session B
+    const httpSrv = await startHttpMcpServer({
+      port: 0,
+      workspaceRoot: tmp,
+      preloadStarterFixture: false,
+    });
+    cleanups.push(() => httpSrv.close());
+    const base = `http://127.0.0.1:${httpSrv.port}`;
+    const initA = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } }),
+    });
+    const sidA = initA.headers.get('mcp-session-id')!;
+    expect((await initA.json()).result.protocolVersion).toBe('2025-06-18');
+
+    const initB = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'initialize', params: {} }),
+    });
+    const sidB = initB.headers.get('mcp-session-id')!;
+
+    await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sidA },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'inspect', arguments: { filePath: 'sample_1.fcs' } },
+      }),
+    });
+    const summaryBResp = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sidB },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'resources/read',
+        params: { uri: 'flowcyto://workspace/summary' },
+      }),
+    });
+    const summaryB = JSON.parse((await summaryBResp.json()).result.contents[0].text);
+    expect(summaryB.samples).toHaveLength(0);
+
+    // 6. Notion databaseId publish discovers real title property & filters unknown columns (no HTTP 400)
+    let capturedPageBody: any = null;
+    const mockDbFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/v1/databases/')) {
+        return new Response(
+          JSON.stringify({
+            id: '12345678-1234-1234-1234-1234567890ab',
+            properties: {
+              Experiment: { type: 'title' },
+              Events: { type: 'number' },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith('/v1/pages') && init?.method === 'POST') {
+        capturedPageBody = JSON.parse(String(init.body));
+        return new Response(
+          JSON.stringify({ id: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', url: 'https://notion.so/db-row' }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ id: 'fu_1', status: 'uploaded' }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const notionEngine = new FlowCytoMcpEngine({ workspaceRoot: tmp, notionFetch: mockDbFetch });
+    const prevTok = process.env.NOTION_TOKEN;
+    process.env.NOTION_TOKEN = 'ntn_db_schema_test';
+    try {
+      const dbPub: any = await notionEngine.handleRequestAsync({
+        jsonrpc: '2.0',
+        id: 50,
+        method: 'tools/call',
+        params: {
+          name: 'notion_publish',
+          arguments: {
+            title: 'DB Schema Test',
+            databaseId: '123456781234123412341234567890ab',
+            includePlots: false,
+          },
+        },
+      });
+      expect(dbPub.error).toBeUndefined();
+      expect(dbPub.result.isError).toBe(false);
+      expect(capturedPageBody).not.toBeNull();
+      expect(Object.keys(capturedPageBody.properties).sort()).toEqual(['Events', 'Experiment']);
+    } finally {
+      if (prevTok === undefined) delete process.env.NOTION_TOKEN;
+      else process.env.NOTION_TOKEN = prevTok;
+    }
+
+    // 7. WS bridge rejects non-zero RSV bits & oversized control frames (> 125 bytes) with close 1002
+    const wsBridge = new CanvasWsBridge({ port: 0 });
+    const wsPort = await wsBridge.start();
+    cleanups.push(() => wsBridge.stop());
+    await new Promise<void>((resolve, reject) => {
+      const sock = net.createConnection({ host: '127.0.0.1', port: wsPort });
+      cleanups.push(() => sock.destroy());
+      let upgraded = false;
+      let buf = Buffer.alloc(0);
+      sock.on('error', reject);
+      sock.on('connect', () => {
+        sock.write(
+          [
+            'GET / HTTP/1.1',
+            `Host: 127.0.0.1:${wsPort}`,
+            'Upgrade: websocket',
+            'Connection: Upgrade',
+            `Sec-WebSocket-Key: ${crypto.randomBytes(16).toString('base64')}`,
+            'Sec-WebSocket-Version: 13',
+            '\r\n',
+          ].join('\r\n'),
+        );
+      });
+      sock.on('data', (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        if (!upgraded) {
+          const end = buf.indexOf('\r\n\r\n');
+          if (end < 0) return;
+          upgraded = true;
+          buf = buf.subarray(end + 4);
+          // Send masked text frame with RSV1=1 (0xC1 instead of 0x81)
+          const mask = crypto.randomBytes(4);
+          sock.write(Buffer.concat([Buffer.from([0xc1, 0x80]), mask]));
+          return;
+        }
+        if (buf.length >= 4 && (buf[0] & 0x0f) === 0x8) {
+          expect(buf.readUInt16BE(2)).toBe(1002);
+          resolve();
+        }
+      });
+    });
   });
 });

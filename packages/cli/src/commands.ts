@@ -10,6 +10,7 @@ import {
   buildCompensationMatrix,
   buildNotionPagePayload,
   checkFmoBoundary,
+  classifySampleRole,
   compareSamples,
   computePopulationStats,
   computeSpilloverFromControls,
@@ -47,17 +48,23 @@ import {
   runUmap,
   serializeWorkspaceJson,
   unmixSpectral,
+  validateNotionId,
   writeAcs,
   writeFcs,
   writeGatingMl,
   writeWsp,
   type ColormapName,
+  type CompensationMatrix,
   type CytoToolName,
   type FcsDataset,
   type FlowCytoWorkspace,
   type GateNode,
   type NotionPlotAttachment,
+  type NotionPublishOptions,
+  type NotionPublishResult,
   type NotionReportInput,
+  type PanelDiagnosticsResult,
+  type PopulationStats,
 } from '@flowcyto/cyto-core';
 import {
   BUILTIN_GATING_TEMPLATES,
@@ -78,6 +85,7 @@ export const EXIT_OK = 0;
 export const EXIT_ERROR = 1;
 export const EXIT_USAGE = 2;
 export const EXIT_QC_FAIL = 3;
+const CLI_VERSION = '0.1.5';
 
 export class CliError extends Error {
   readonly exitCode: number;
@@ -134,6 +142,7 @@ const VALUE_FLAGS = new Set([
   'token',
   'target',
   'config-dir',
+  'mcp-bin',
   'gate',
   'dna-channel',
   'dye-channel',
@@ -196,7 +205,13 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
     if (arg.startsWith('--')) {
       const eqIdx = arg.indexOf('=');
       if (eqIdx > 2) {
-        flags[arg.slice(2, eqIdx)] = arg.slice(eqIdx + 1);
+        const key = arg.slice(2, eqIdx);
+        const rawVal = arg.slice(eqIdx + 1);
+        if (!VALUE_FLAGS.has(key) && (rawVal === 'true' || rawVal === 'false')) {
+          flags[key] = rawVal === 'true';
+        } else {
+          flags[key] = rawVal;
+        }
       } else {
         const key = arg.slice(2);
         if (VALUE_FLAGS.has(key)) {
@@ -305,6 +320,77 @@ function writeCliOutputFile(outPath: string, data: string | Uint8Array): void {
   }
 }
 
+function recordCliProvenance(
+  ws: FlowCytoWorkspace,
+  tool: string,
+  summary: string,
+  params?: Record<string, unknown>,
+): void {
+  const now = new Date().toISOString();
+  ws.updatedAt = now;
+  ws.provenance.push({
+    timestamp: now,
+    tool,
+    actor: 'cli',
+    summary,
+    ...(params ? { params } : {}),
+  });
+}
+
+function shellSingleQuote(val: string): string {
+  return `'${val.replace(/'/g, `'\\''`)}'`;
+}
+
+function isDatasetAlreadyCompensated(ds: FcsDataset): boolean {
+  const compEntry = Object.entries(ds.keywords).find(([k]) => {
+    const upper = k.trim().toUpperCase();
+    return upper === 'FLOWCYTO_COMPENSATED' || upper === '$FLOWCYTO_COMPENSATED';
+  });
+  const alreadyComp = String(compEntry?.[1] ?? '')
+    .trim()
+    .toLowerCase();
+  return alreadyComp === 'true' || alreadyComp === '1';
+}
+
+function canApplyCompMatrix(ds: FcsDataset, comp: CompensationMatrix): boolean {
+  if (!comp || comp.channels.length === 0) return false;
+  return comp.channels.every((ch) => ds.channels.some((c) => c.name === ch));
+}
+
+function sanitizeDiagnostics(diag: PanelDiagnosticsResult): PanelDiagnosticsResult {
+  return {
+    ...diag,
+    issues: diag.issues.map((iss) => ({
+      ...iss,
+      recommendation: iss.recommendation.replace(
+        /flowcyto compensate --use-embedded/g,
+        'flowcyto compensate <sample.fcs> --out <out.fcs>',
+      ),
+    })),
+  };
+}
+
+function resolveGateMaskOrThrow(
+  ds: FcsDataset,
+  ws: FlowCytoWorkspace,
+  gateId: string | undefined,
+): Uint8Array | null {
+  if (!gateId) return null;
+  if (!ws.gates.some((g) => g.id === gateId)) {
+    const available = ws.gates.map((g) => g.id).join(', ');
+    throw new CliError(
+      `Gate "${gateId}" not found in workspace${available ? ` (available: ${available})` : ' (no gates loaded; pass --workspace <file>)'}`,
+      EXIT_USAGE,
+    );
+  }
+  const ev = evaluateGateDag(ds, ws.gates, { transforms: ws.transforms });
+  const mask = ev.masks.get(gateId);
+  if (!mask) {
+    throw new CliError(`Gate "${gateId}" could not be evaluated on "${ds.sampleName}"`, EXIT_USAGE);
+  }
+  return mask;
+}
+
 /**
  * Apply the workspace's active compensation matrix (or embedded `$SPILLOVER` if present)
  * unless the user explicitly passed `--raw` or the dataset is already compensated.
@@ -315,14 +401,7 @@ function maybeCompensateDataset(
   rawFlag: boolean,
 ): FcsDataset {
   if (rawFlag) return ds;
-  const compEntry = Object.entries(ds.keywords).find(([k]) => {
-    const upper = k.trim().toUpperCase();
-    return upper === 'FLOWCYTO_COMPENSATED' || upper === '$FLOWCYTO_COMPENSATED';
-  });
-  const alreadyComp = String(compEntry?.[1] ?? '')
-    .trim()
-    .toLowerCase();
-  if (alreadyComp === 'true' || alreadyComp === '1') return ds;
+  if (isDatasetAlreadyCompensated(ds)) return ds;
   const sampleRef = ws.samples.find(
     (s) => s.name === ds.sampleName || s.id === ds.sampleName,
   );
@@ -330,16 +409,11 @@ function maybeCompensateDataset(
     ? ws.compensationMatrices.find((m) => m.id === sampleRef.compensationId)
     : ws.compensationMatrices[ws.compensationMatrices.length - 1];
 
-  if (preferredMat && preferredMat.channels.length > 0) {
-    const overlap = preferredMat.channels.filter((ch) =>
-      ds.channels.some((c) => c.name === ch),
-    ).length;
-    if (overlap === preferredMat.channels.length) {
-      return applyCompensation(ds, preferredMat);
-    }
+  if (preferredMat && canApplyCompMatrix(ds, preferredMat)) {
+    return applyCompensation(ds, preferredMat);
   }
 
-  if (ds.spillover) {
+  if (ds.spillover && ds.modality === 'conventional') {
     const embedded = buildCompensationMatrix(
       ds.spillover,
       `embedded_${ds.sampleName}`,
@@ -349,6 +423,485 @@ function maybeCompensateDataset(
   }
 
   return ds;
+}
+
+function sanitizeAcsFcsName(rawName: string): string {
+  const leaf = rawName.split(/[\\/]/).filter(Boolean).pop() ?? 'sample.fcs';
+  const cleaned = leaf.replace(/[^a-zA-Z0-9._-]/g, '_') || 'sample';
+  return /\.fcs$/i.test(cleaned) ? cleaned : `${cleaned}.fcs`;
+}
+
+function disambiguateSampleFiles(
+  files: readonly string[],
+): Array<{ fp: string; key: string; safeStem: string }> {
+  const baseCounts = new Map<string, number>();
+  for (const fp of files) {
+    const base = path.basename(fp);
+    baseCounts.set(base, (baseCounts.get(base) ?? 0) + 1);
+  }
+  const usedKeys = new Set<string>();
+  return files.map((fp) => {
+    const resolved = path.resolve(fp);
+    const base = path.basename(resolved);
+    const stem = path.basename(resolved, path.extname(resolved));
+    if ((baseCounts.get(base) ?? 0) <= 1 && !usedKeys.has(base)) {
+      usedKeys.add(base);
+      return { fp, key: base, safeStem: stem };
+    }
+    const parts = resolved.split(path.sep).filter(Boolean);
+    let key = base;
+    let safeStem = stem;
+    for (let depth = 2; depth <= parts.length; depth++) {
+      const slice = parts.slice(-depth);
+      const cand = slice.join('/');
+      if (!usedKeys.has(cand)) {
+        key = cand;
+        const prefix = slice.slice(0, -1).join('__').replace(/[^a-zA-Z0-9._-]/g, '_');
+        safeStem = `${prefix}__${stem}`;
+        break;
+      }
+    }
+    usedKeys.add(key);
+    return { fp, key, safeStem };
+  });
+}
+
+function matchSimplePattern(text: string, pattern: string): boolean {
+  const lowerText = text.toLowerCase();
+  const lowerPat = pattern.toLowerCase();
+  if (lowerPat.includes('*') || lowerPat.includes('?')) {
+    const escaped = lowerPat.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
+    return new RegExp(`^${escaped}$`, 'i').test(lowerText) || new RegExp(escaped, 'i').test(lowerText);
+  }
+  return lowerText.includes(lowerPat);
+}
+
+/**
+ * Load single-stain, unstained, and FMO control datasets from a directory, matching single-stain
+ * tubes to sample channels by $SRC first and longest exact/base token score (preventing PE from
+ * matching PE-Cy7 controls and supporting tubes without `-A` suffixes).
+ */
+function loadControlsFromDir(
+  controlsDir: string,
+  sampleDs: FcsDataset,
+  excludeSamplePath?: string,
+): {
+  unstained?: FcsDataset;
+  singleStains: Record<string, FcsDataset>;
+  fmoChannels: string[];
+  fmoDatasets: Record<string, FcsDataset>;
+} {
+  const ctrlFiles = listFcsFiles(controlsDir);
+  const excludeAbs = excludeSamplePath ? path.resolve(excludeSamplePath) : undefined;
+  let unstained: FcsDataset | undefined;
+  const singleStains: Record<string, FcsDataset> = {};
+  const fmoChannels: string[] = [];
+  const fmoDatasets: Record<string, FcsDataset> = {};
+
+  for (const f of ctrlFiles) {
+    if (excludeAbs && path.resolve(f) === excludeAbs) continue;
+    const ctrlDs = loadDatasetFile(f);
+    const base = path.basename(f, path.extname(f));
+    const lowerBase = base.toLowerCase();
+    const role = classifySampleRole(ctrlDs);
+
+    if (role === 'unstained' || lowerBase.includes('unstained')) {
+      unstained = ctrlDs;
+      continue;
+    }
+
+    if (role === 'fmo' || /(?:^|[^a-z])fmo(?:$|[^a-z])/i.test(lowerBase)) {
+      const afterFmo = base.replace(/^.*FMO[-_\s]?/i, '');
+      const parts = afterFmo.split(/[-_/\s]+/).filter(Boolean);
+      let matchedCh: string | undefined;
+      for (const part of parts) {
+        const idx = resolveChannelIndex(sampleDs, part);
+        if (idx >= 0 && !sampleDs.channels[idx].isScatterOrTime) {
+          matchedCh = sampleDs.channels[idx].name;
+          break;
+        }
+      }
+      if (!matchedCh) {
+        const allParts = base.split(/[^a-zA-Z0-9]+/).filter((t) => t.length >= 2 && t.toLowerCase() !== 'fmo');
+        for (const part of allParts) {
+          const idx = resolveChannelIndex(sampleDs, part);
+          if (idx >= 0 && !sampleDs.channels[idx].isScatterOrTime) {
+            matchedCh = sampleDs.channels[idx].name;
+            break;
+          }
+        }
+      }
+      if (matchedCh) {
+        if (!fmoChannels.includes(matchedCh)) fmoChannels.push(matchedCh);
+        fmoDatasets[matchedCh] = ctrlDs;
+      }
+      continue;
+    }
+
+    // Check $SRC keyword (e.g. "Single Stain Control PE-Cy7-A") first
+    const src = (ctrlDs.keywords.$SRC ?? '').trim();
+    const srcMatch = /^Single Stain Control\s+(.+)$/i.exec(src);
+    if (srcMatch) {
+      const idx = resolveChannelIndex(sampleDs, srcMatch[1].trim());
+      if (idx >= 0 && !sampleDs.channels[idx].isScatterOrTime) {
+        singleStains[sampleDs.channels[idx].name] = ctrlDs;
+        continue;
+      }
+    }
+
+    // Skip obvious biological tubes when scanning a mixed study folder
+    if (
+      role === 'sample' &&
+      /(?:healthy|stimulated|donor|patient|pbmc|sample)/i.test(lowerBase) &&
+      !/(?:comp|single|bead|ref|ctrl|control)/i.test(lowerBase)
+    ) {
+      continue;
+    }
+
+    // Score candidate channels using stripped-prefix exact match > full channel > base channel (longest wins)
+    const strippedFile = lowerBase
+      .replace(/^(?:single[\s_-]*stain|comp|spectral[\s_-]*ref|ref|ctrl|control|beads?)[\s_-]+/i, '')
+      .replace(/[\s_-]+(?:beads?|ctrl|control|comp|ref)$/i, '');
+    const normStripped = strippedFile.replace(/[^a-z0-9]/g, '');
+    const normFile = lowerBase.replace(/[^a-z0-9]/g, '');
+    const fileTokens = lowerBase.split(/[^a-z0-9]+/).filter(Boolean);
+
+    let bestCh: (typeof sampleDs.channels)[number] | undefined;
+    let bestScore = 0;
+    for (const ch of sampleDs.channels) {
+      if (ch.isScatterOrTime) continue;
+      const normFull = ch.name.toLowerCase().replace(/[^a-z0-9]/g, '');
+      const baseNoSuffix = ch.name.toLowerCase().replace(/[-_][ahw]$/i, '');
+      const normBase = baseNoSuffix.replace(/[^a-z0-9]/g, '');
+      const normStain = ch.stain.toLowerCase().replace(/[^a-z0-9]/g, '');
+
+      let score = 0;
+      if (normStripped === normFull || normStripped === normBase) {
+        score = 10000 + normFull.length;
+      } else if (normStain.length >= 2 && normStripped === normStain) {
+        score = 9000 + normStain.length;
+      } else if (normFull.length >= 2 && normFile.includes(normFull)) {
+        score = 2000 + normFull.length;
+      } else if (normBase.length >= 2 && (fileTokens.includes(normBase) || normStripped === normBase)) {
+        score = 1500 + normBase.length;
+      } else if (normBase.length >= 2 && normFile.includes(normBase)) {
+        score = 1000 + normBase.length;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestCh = ch;
+      }
+    }
+    if (bestCh) {
+      singleStains[bestCh.name] = ctrlDs;
+    }
+  }
+
+  return { unstained, singleStains, fmoChannels, fmoDatasets };
+}
+
+function exportMultiSampleStatsTable(
+  perSample: ReadonlyArray<{ sampleName: string; stats: readonly PopulationStats[] }>,
+  format: 'csv' | 'tsv',
+): string {
+  if (perSample.length === 0) return '';
+  if (perSample.length === 1) {
+    return exportStatsTable(perSample[0].stats, format, perSample[0].sampleName);
+  }
+  const sep = format === 'tsv' ? '\t' : ',';
+  const esc = (v: string | number): string => {
+    const s = String(v);
+    if (s.includes(sep) || s.includes('"') || s.includes('\n')) {
+      return `"${s.replace(/"/g, '""')}"`;
+    }
+    return s;
+  };
+  const channelOrder: string[] = [];
+  const channelSet = new Set<string>();
+  for (const entry of perSample) {
+    for (const st of entry.stats) {
+      for (const chName of Object.keys(st.channels)) {
+        if (!channelSet.has(chName)) {
+          channelSet.add(chName);
+          channelOrder.push(chName);
+        }
+      }
+    }
+  }
+  const header = [
+    'Sample',
+    'GateID',
+    'Population',
+    'ParentID',
+    'Count',
+    'PctParent',
+    'PctTotal',
+    ...channelOrder.flatMap((c) => [`${c}_Median`, `${c}_gMFI`, `${c}_Mean`, `${c}_rCV`]),
+  ];
+  const lines: string[] = [header.map(esc).join(sep)];
+  for (const entry of perSample) {
+    for (const row of entry.stats) {
+      const cells: Array<string | number> = [
+        entry.sampleName,
+        row.gateId,
+        row.gateName,
+        row.parentId ?? 'root',
+        row.count,
+        row.pctParent.toFixed(3),
+        row.pctTotal.toFixed(3),
+      ];
+      for (const chName of channelOrder) {
+        const cs = row.channels[chName];
+        if (cs) {
+          cells.push(cs.median.toFixed(2), cs.gMFI.toFixed(2), cs.mean.toFixed(2), cs.rCV.toFixed(2));
+        } else {
+          cells.push('', '', '', '');
+        }
+      }
+      lines.push(cells.map(esc).join(sep));
+    }
+  }
+  return lines.join('\n') + '\n';
+}
+
+async function publishReportToNotionSmart(
+  reportInput: NotionReportInput,
+  options: NotionPublishOptions,
+): Promise<NotionPublishResult> {
+  const baseFetch = options.fetchImpl ?? globalThis.fetch;
+  if (typeof baseFetch !== 'function') {
+    throw new Error('Global fetch() is unavailable in this runtime');
+  }
+  const apiBase = (options.apiBaseUrl ?? 'https://api.notion.com').replace(/\/+$/, '');
+  const token = options.token.trim();
+
+  const hardenedFetch = (input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> => {
+    const mergedInit: RequestInit = {
+      ...init,
+      redirect: init?.redirect ?? 'error',
+      signal:
+        init?.signal ??
+        (typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
+          ? AbortSignal.timeout(30_000)
+          : undefined),
+    };
+    return baseFetch(input, mergedInit);
+  };
+
+  let dbTitleProp: string | undefined;
+  let dbSchemaTypes: Record<string, string> | undefined;
+  if (options.databaseId && options.databaseId.trim().length > 0 && token) {
+    try {
+      const dbId = validateNotionId(options.databaseId);
+      const dbRes = await hardenedFetch(`${apiBase}/v1/databases/${encodeURIComponent(dbId)}`, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Notion-Version': '2022-06-28',
+        },
+      });
+      if (dbRes.ok) {
+        const dbJson = (await dbRes.json().catch(() => null)) as {
+          properties?: Record<string, { type?: string }>;
+        } | null;
+        if (dbJson && dbJson.properties && typeof dbJson.properties === 'object') {
+          const types: Record<string, string> = {};
+          for (const [propName, def] of Object.entries(dbJson.properties)) {
+            if (def && typeof def === 'object' && typeof def.type === 'string') {
+              types[propName] = def.type;
+              if (def.type === 'title' && !dbTitleProp) {
+                dbTitleProp = propName;
+              }
+            }
+          }
+          if (Object.keys(types).length > 0) dbSchemaTypes = types;
+        }
+      }
+    } catch {
+      // Fallback handled on POST /v1/pages
+    }
+  }
+
+  const schemaAwareFetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> => {
+    const url = String(input);
+    const isDbPagePost =
+      Boolean(options.databaseId) &&
+      url.endsWith('/v1/pages') &&
+      (init?.method ?? 'GET').toUpperCase() === 'POST' &&
+      typeof init?.body === 'string';
+
+    if (isDbPagePost && dbSchemaTypes) {
+      try {
+        const bodyObj = JSON.parse(init!.body as string) as {
+          properties?: Record<string, Record<string, unknown>>;
+        };
+        if (bodyObj.properties && typeof bodyObj.properties === 'object') {
+          const titleKey = dbTitleProp ?? 'Name';
+          const originalTitle =
+            bodyObj.properties[titleKey] ?? bodyObj.properties.Name ?? bodyObj.properties.title;
+          const filtered: Record<string, unknown> = {};
+          if (originalTitle) filtered[titleKey] = originalTitle;
+          for (const [propName, propVal] of Object.entries(bodyObj.properties)) {
+            if (propName === titleKey || propName === 'Name') continue;
+            const expectedType = dbSchemaTypes[propName];
+            if (
+              expectedType &&
+              propVal &&
+              typeof propVal === 'object' &&
+              Object.prototype.hasOwnProperty.call(propVal, expectedType)
+            ) {
+              filtered[propName] = propVal;
+            }
+          }
+          bodyObj.properties = filtered as Record<string, Record<string, unknown>>;
+          return hardenedFetch(input, { ...init, body: JSON.stringify(bodyObj) });
+        }
+      } catch {
+        // Fall through
+      }
+    }
+
+    const res = await hardenedFetch(input, init);
+    if (isDbPagePost && !dbSchemaTypes && res.status === 400) {
+      const errBody = await res.clone().text().catch(() => '');
+      if (/is not a property that exists/i.test(errBody)) {
+        try {
+          const bodyObj = JSON.parse(init!.body as string) as {
+            properties?: Record<string, unknown>;
+          };
+          const titleKey = dbTitleProp ?? 'Name';
+          const titleVal = bodyObj.properties?.[titleKey] ?? bodyObj.properties?.Name;
+          if (titleVal) {
+            bodyObj.properties = { [titleKey]: titleVal };
+            return hardenedFetch(input, { ...init, body: JSON.stringify(bodyObj) });
+          }
+        } catch {
+          // Return original response
+        }
+      }
+    }
+    return res;
+  }) as unknown as typeof fetch;
+
+  return publishReportToNotion(reportInput, {
+    ...options,
+    propertyMap: dbTitleProp ? { ...options.propertyMap, title: dbTitleProp } : options.propertyMap,
+    fetchImpl: schemaAwareFetch,
+  });
+}
+
+/**
+ * Execute `analyzeStudy` without double-compensating already-compensated FCS files
+ * and without crashing on partial-channel workspace matrices, honoring `--raw`.
+ */
+function runAnalyzeStudySafe(
+  rawDatasets: Map<string, FcsDataset>,
+  ws: FlowCytoWorkspace,
+  options: {
+    templateId?: string;
+    minGoodFraction?: number;
+    applyToWorkspace?: boolean;
+    channels?: string[];
+    rawFlag?: boolean;
+  },
+) {
+  const rawFlag = Boolean(options.rawFlag);
+  const existingComp = ws.compensationMatrices.at(-1);
+  const allEntries = Array.from(rawDatasets.entries()).map(([id, ds]) => ({
+    id,
+    ds,
+    role: classifySampleRole(ds),
+  }));
+  const primaryEntry = allEntries.find((e) => e.role === 'sample') ?? allEntries[0];
+
+  let effectiveComp: CompensationMatrix | undefined;
+  if (!rawFlag && primaryEntry) {
+    const pDs = primaryEntry.ds;
+    if (existingComp && canApplyCompMatrix(pDs, existingComp)) {
+      effectiveComp = existingComp;
+    } else if (
+      !existingComp &&
+      pDs.spillover &&
+      pDs.modality === 'conventional' &&
+      !isDatasetAlreadyCompensated(pDs)
+    ) {
+      effectiveComp = buildCompensationMatrix(
+        pDs.spillover,
+        `embedded_${pDs.sampleName}`,
+        `${pDs.sampleName} Embedded`,
+      );
+    }
+  }
+
+  const safeDatasets = new Map<string, FcsDataset>();
+  const evalDatasets = new Map<string, FcsDataset>();
+  let anyCompensated = false;
+  const fmoChannels: string[] = [];
+
+  for (const [id, rawDs] of rawDatasets.entries()) {
+    let evalDs = rawDs;
+    if (!rawFlag) {
+      if (isDatasetAlreadyCompensated(rawDs)) {
+        anyCompensated = true;
+      } else if (effectiveComp && rawDs.modality === 'conventional' && canApplyCompMatrix(rawDs, effectiveComp)) {
+        evalDs = applyCompensation(rawDs, effectiveComp);
+        anyCompensated = true;
+      }
+    }
+    evalDatasets.set(id, evalDs);
+    safeDatasets.set(id, { ...evalDs, spillover: undefined });
+
+    if (primaryEntry && classifySampleRole(rawDs) === 'fmo') {
+      const stem = rawDs.sampleName.replace(/\.(fcs|lmd)$/i, '');
+      const afterFmo = stem.replace(/^.*FMO[-_\s]?/i, '');
+      for (const part of afterFmo.split(/[-_/\s]+/).filter(Boolean)) {
+        const idx = resolveChannelIndex(primaryEntry.ds, part);
+        if (idx >= 0 && !primaryEntry.ds.channels[idx].isScatterOrTime) {
+          const chName = primaryEntry.ds.channels[idx].name;
+          if (!fmoChannels.includes(chName)) fmoChannels.push(chName);
+          break;
+        }
+      }
+    }
+  }
+
+  const wsProxy: FlowCytoWorkspace = {
+    ...ws,
+    compensationMatrices: [],
+    gates: [...ws.gates],
+    provenance: [...ws.provenance],
+  };
+
+  const res = analyzeStudy({
+    datasets: safeDatasets,
+    workspace: wsProxy,
+    templateId: options.templateId,
+    minGoodFraction: options.minGoodFraction,
+    applyToWorkspace: options.applyToWorkspace,
+    channels: options.channels,
+  });
+
+  if (options.applyToWorkspace !== false) {
+    ws.gates = wsProxy.gates;
+    if (effectiveComp && !ws.compensationMatrices.some((m) => m.id === effectiveComp!.id)) {
+      ws.compensationMatrices.push(effectiveComp);
+    }
+  }
+
+  res.compensationApplied = anyCompensated;
+  const primaryEvalDs = evalDatasets.get(res.primarySampleId) ?? primaryEntry?.ds;
+  if (primaryEvalDs) {
+    res.diagnostics = sanitizeDiagnostics(
+      diagnosePanel(primaryEvalDs, {
+        comp: rawFlag ? undefined : effectiveComp,
+        model: ws.unmixingModels.at(-1),
+        transforms: ws.transforms,
+        fmoChannels,
+      }),
+    );
+  }
+
+  return { res, evalDatasets, effectiveComp };
 }
 
 /** Parse `--fmo` specifier (`file.fcs` or `CH=file.fcs[,CH2=file2.fcs]`) into a channel-keyed FMO map. */
@@ -474,7 +1027,33 @@ function emitOutput(parsed: ParsedCliArgs, data: unknown, humanText: string): vo
 }
 
 function listFcsFiles(target: string): string[] {
+  // Support Windows / PowerShell literal glob patterns like "*.fcs" or "./dir/*.fcs"
+  if (/[*?]/.test(target) && !fs.existsSync(path.resolve(target))) {
+    const dirPart = path.dirname(target);
+    const patPart = path.basename(target);
+    const resolvedDir = path.resolve(dirPart || '.');
+    if (!fs.existsSync(resolvedDir) || !fs.statSync(resolvedDir).isDirectory()) {
+      throw new CliError(`Directory not found for glob "${target}"`, EXIT_ERROR);
+    }
+    const reStr =
+      '^' +
+      patPart
+        .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+        .replace(/\*/g, '.*')
+        .replace(/\?/g, '.') +
+      '$';
+    const re = new RegExp(reStr, 'i');
+    return fs
+      .readdirSync(resolvedDir)
+      .filter((f) => re.test(f) && /\.(fcs|lmd|acs)$/i.test(f))
+      .sort()
+      .map((f) => path.join(resolvedDir, f));
+  }
+
   const resolved = path.resolve(target);
+  if (!fs.existsSync(resolved)) {
+    throw new CliError(`File or directory not found: ${target}`, EXIT_ERROR);
+  }
   const stat = fs.statSync(resolved); // follows symlinks cleanly!
   if (stat.isDirectory()) {
     return fs
@@ -544,7 +1123,7 @@ export async function runCli(argv: string[]): Promise<number> {
   const { command, positionals, flags } = parsed;
 
   if (flags.version || command === 'version') {
-    emitOutput(parsed, { name: '@flowcyto/cli', version: '0.1.4' }, 'flowcyto 0.1.4');
+    emitOutput(parsed, { name: '@flowcyto/cli', version: CLI_VERSION }, `flowcyto ${CLI_VERSION}`);
     return EXIT_OK;
   }
   if (flags.help || command === 'help') {
@@ -552,7 +1131,7 @@ export async function runCli(argv: string[]): Promise<number> {
       parsed,
       {
         name: '@flowcyto/cli',
-        version: '0.1.4',
+        version: CLI_VERSION,
         usage: CLI_HELP_TEXT.trim(),
       },
       CLI_HELP_TEXT.trim(),
@@ -623,6 +1202,9 @@ export async function runCli(argv: string[]): Promise<number> {
         throw new CliError('--min-good must be between 0 and 1', EXIT_USAGE);
       }
       const files = positionals.flatMap(listFcsFiles);
+      if (files.length === 0) {
+        throw new CliError('No FCS/LMD files found for qc', EXIT_USAGE);
+      }
       const results = files.map((fp) => {
         const ds = loadDatasetFile(fp);
         const r = runTimeSeriesQc(ds, {
@@ -678,37 +1260,30 @@ export async function runCli(argv: string[]): Promise<number> {
         const spill = parseCompensationMatrixText(fs.readFileSync(path.resolve(matrixPath), 'utf8'));
         comp = buildCompensationMatrix(spill, 'cli_comp', path.basename(matrixPath));
       } else if (controlsDir) {
-        const ctrlFiles = listFcsFiles(controlsDir);
-        let unstained: FcsDataset | undefined;
-        const singleStains: Record<string, FcsDataset> = {};
-        for (const f of ctrlFiles) {
-          const base = path.basename(f).toLowerCase();
-          const ctrlDs = loadDatasetFile(f);
-          if (base.includes('unstained')) {
-            unstained = ctrlDs;
-          } else {
-            // Match single-stain filename to dataset channel name
-            const matchedCh = ds.channels.find((ch) => {
-              const normCh = ch.name.toLowerCase().replace(/[^a-z0-9]/g, '');
-              const normFile = base.replace(/[^a-z0-9]/g, '');
-              return normFile.includes(normCh);
-            });
-            if (matchedCh) singleStains[matchedCh.name] = ctrlDs;
-          }
+        const loadedCtrls = loadControlsFromDir(controlsDir, ds, positionals[0]);
+        if (Object.keys(loadedCtrls.singleStains).length < 2) {
+          throw new CliError(
+            `Found fewer than 2 matching single-stain control tubes in "${controlsDir}"`,
+            EXIT_USAGE,
+          );
         }
-        comp = computeSpilloverFromControls({ unstained, singleStains });
+        comp = computeSpilloverFromControls({
+          unstained: loadedCtrls.unstained,
+          singleStains: loadedCtrls.singleStains,
+        });
       } else if (ds.spillover) {
         comp = buildCompensationMatrix(ds.spillover, 'embedded_comp', `${ds.sampleName} Embedded`);
       } else {
         throw new CliError('No --controls, --matrix, or embedded $SPILLOVER found', EXIT_USAGE);
       }
 
-      const compensated = applyCompensation(ds, comp);
+      const compensated = isDatasetAlreadyCompensated(ds) ? ds : applyCompensation(ds, comp);
       const ws = loadWorkspaceOrNew(parsed.workspacePath);
       ws.compensationMatrices = [
         ...ws.compensationMatrices.filter((m) => m.id !== comp.id),
         comp,
       ];
+      recordCliProvenance(ws, 'compensate', `Compensated ${ds.sampleName} across ${comp.channels.length} channels`);
       saveWorkspaceIfRequested(parsed.workspacePath, ws);
       const outPath = strFlag(flags, 'out');
       if (outPath) {
@@ -746,17 +1321,45 @@ export async function runCli(argv: string[]): Promise<number> {
         throw new CliError('unmix requires --controls <dir>', EXIT_USAGE);
       }
       const ds = loadDatasetFile(positionals[0]);
+      const sampleAbs = path.resolve(positionals[0]);
       const ctrlFiles = listFcsFiles(controlsDir);
       let unstained: FcsDataset | undefined;
       const singleStains: Record<string, FcsDataset> = {};
       for (const f of ctrlFiles) {
+        if (path.resolve(f) === sampleAbs) continue;
+        const ctrlDs = loadDatasetFile(f);
         const base = path.basename(f, path.extname(f));
-        if (base.toLowerCase().includes('unstained')) {
-          unstained = loadDatasetFile(f);
-        } else if (base.toLowerCase().includes('ref') || base.toLowerCase().includes('comp')) {
-          const fluorName = base.replace(/^.*?(ref|comp)[_-]/i, '') || base;
-          singleStains[fluorName] = loadDatasetFile(f);
+        const lowerBase = base.toLowerCase();
+        const role = classifySampleRole(ctrlDs);
+        if (role === 'unstained' || lowerBase.includes('unstained')) {
+          unstained = ctrlDs;
+          continue;
         }
+        if (role === 'fmo' || /(?:^|[^a-z])fmo(?:$|[^a-z])/i.test(lowerBase)) {
+          continue;
+        }
+        // Skip obvious biological tubes when scanning a shared folder
+        if (
+          role === 'sample' &&
+          /(?:healthy|stimulated|donor|patient|pbmc|sample)/i.test(lowerBase) &&
+          !/(?:ref|comp|single|bead|ctrl|control)/i.test(lowerBase)
+        ) {
+          continue;
+        }
+        const fluorName =
+          base
+            .replace(/^(?:spectral[\s_-]*ref|single[\s_-]*stain|comp|ref|ctrl|control)[\s_-]+/i, '')
+            .replace(/[\s_-]+(?:beads?|ctrl|control|ref)$/i, '') || base;
+        singleStains[fluorName] = ctrlDs;
+      }
+      if (Object.keys(singleStains).length === 0) {
+        throw new CliError(`No single-stain reference controls found in "${controlsDir}"`, EXIT_USAGE);
+      }
+      if (flags.autofluorescence && !flags['no-autofluorescence'] && !unstained) {
+        throw new CliError(
+          `--autofluorescence requires an unstained control tube in "${controlsDir}"`,
+          EXIT_USAGE,
+        );
       }
       const detectors = ds.channels.filter((c) => !c.isScatterOrTime).map((c) => c.name);
       const method = (strFlag(flags, 'method') ?? 'ols') as 'ols' | 'wls' | 'nnls';
@@ -774,6 +1377,7 @@ export async function runCli(argv: string[]): Promise<number> {
       const res = unmixSpectral(ds, model, method);
       const ws = loadWorkspaceOrNew(parsed.workspacePath);
       ws.unmixingModels = [...ws.unmixingModels.filter((m) => m.id !== model.id), model];
+      recordCliProvenance(ws, 'unmix', `Unmixed ${ds.sampleName} via ${method.toUpperCase()} (${model.endmembers.length} endmembers)`);
       saveWorkspaceIfRequested(parsed.workspacePath, ws);
       const outPath = strFlag(flags, 'out');
       if (outPath) {
@@ -832,6 +1436,7 @@ export async function runCli(argv: string[]): Promise<number> {
           fmoDatasets,
         });
         ws.gates = proposals.map((p) => p.gate);
+        recordCliProvenance(ws, 'gate:propose', `Proposed ${proposals.length} gates on ${ds.sampleName}`);
         saveWorkspaceIfRequested(parsed.workspacePath, ws);
 
         // If FMO controls were provided, also audit matching proposed gates for leakage
@@ -902,6 +1507,7 @@ export async function runCli(argv: string[]): Promise<number> {
           );
         }
         ws.gates = [...ws.gates.filter((g) => g.id !== gateObj.id), gateObj];
+        recordCliProvenance(ws, 'gate:add', `Added gate "${gateObj.name}" (${gateObj.id})`);
         saveWorkspaceIfRequested(parsed.workspacePath, ws);
       }
 
@@ -955,6 +1561,9 @@ export async function runCli(argv: string[]): Promise<number> {
         let targetGate: GateNode | null = null;
         if (gateId) {
           targetGate = ws.gates.find((g) => g.id === gateId) ?? null;
+          if (!targetGate) {
+            throw new CliError(`Gate "${gateId}" not found in workspace`, EXIT_USAGE);
+          }
         } else {
           const reversed = [...ws.gates].reverse();
           if (inferredChannel) {
@@ -1064,13 +1673,17 @@ export async function runCli(argv: string[]): Promise<number> {
       const ws = loadWorkspaceOrNew(parsed.workspacePath);
       const rawFlag = Boolean(flags.raw);
       const files = positionals.flatMap(listFcsFiles);
+      if (files.length === 0) {
+        throw new CliError('No FCS/LMD files found for apply-template', EXIT_USAGE);
+      }
+      const disambiguated = disambiguateSampleFiles(files);
       const outDir = strFlag(flags, 'out');
       if (outDir) fs.mkdirSync(path.resolve(outDir), { recursive: true });
 
       let lastGates: GateNode[] = [];
       let lastSampleName = '';
       let lastSamplePath = '';
-      const batchResults = files.map((fp) => {
+      const batchResults = disambiguated.map(({ fp, safeStem }) => {
         const rawDs = loadDatasetFile(fp);
         const ds = maybeCompensateDataset(rawDs, ws, rawFlag);
         const applied = applyGateTemplate(ds, pack!, { transforms: ws.transforms });
@@ -1082,9 +1695,8 @@ export async function runCli(argv: string[]): Promise<number> {
           transforms: ws.transforms,
         });
         if (outDir) {
-          const base = path.basename(fp, path.extname(fp));
           fs.writeFileSync(
-            path.join(path.resolve(outDir), `${base}.stats.csv`),
+            path.join(path.resolve(outDir), `${safeStem}.stats.csv`),
             exportStatsTable(stats, 'csv', ds.sampleName),
             'utf8',
           );
@@ -1101,6 +1713,7 @@ export async function runCli(argv: string[]): Promise<number> {
 
       if (lastGates.length > 0) {
         ws.gates = lastGates;
+        recordCliProvenance(ws, 'apply_template', `Applied template "${pack.id}" across ${batchResults.length} sample(s)`);
         saveWorkspaceIfRequested(parsed.workspacePath, ws);
       }
       await maybeSync(parsed, 'workspace:update', {
@@ -1139,6 +1752,10 @@ export async function runCli(argv: string[]): Promise<number> {
       }
       const channels = strFlag(flags, 'channels')?.split(',').map((s) => s.trim()).filter(Boolean);
       const files = positionals.flatMap(listFcsFiles);
+      if (files.length === 0) {
+        throw new CliError('No FCS/LMD files found for stats', EXIT_USAGE);
+      }
+      const outPath = strFlag(flags, 'out');
 
       const perSample = files.map((fp) => {
         const rawDs = loadDatasetFile(fp);
@@ -1151,20 +1768,22 @@ export async function runCli(argv: string[]): Promise<number> {
       });
 
       if (format === 'csv' || format === 'tsv') {
-        const text = perSample
-          .map((s) => exportStatsTable(s.stats, format, s.sampleName))
-          .join('\n');
-        emitOutput(parsed, { format, samples: perSample }, text);
+        const text = exportMultiSampleStatsTable(perSample, format);
+        if (outPath) writeCliOutputFile(outPath, text);
+        emitOutput(parsed, { format, outputFile: outPath ?? null, samples: perSample }, outPath ? `Wrote ${format.toUpperCase()} stats to ${outPath}` : text);
         return EXIT_OK;
       }
       if (format === 'prism') {
         const pzfx = exportPrismPzfx([{ groupName: 'Samples', samples: perSample }]);
-        emitOutput(parsed, { format: 'prism', pzfx, samples: perSample }, pzfx);
+        if (outPath) writeCliOutputFile(outPath, pzfx);
+        emitOutput(parsed, { format: 'prism', outputFile: outPath ?? null, pzfx, samples: perSample }, outPath ? `Wrote Prism .pzfx to ${outPath}` : pzfx);
         return EXIT_OK;
       }
       if (format === 'json') {
         const payload = { format: 'json', samples: perSample };
-        emitOutput(parsed, payload, JSON.stringify(payload, null, 2));
+        const serialized = JSON.stringify(payload, null, 2);
+        if (outPath) writeCliOutputFile(outPath, serialized);
+        emitOutput(parsed, payload, serialized);
         return EXIT_OK;
       }
       const table = perSample
@@ -1178,6 +1797,7 @@ export async function runCli(argv: string[]): Promise<number> {
           ].join('\n'),
         )
         .join('\n\n');
+      if (outPath) writeCliOutputFile(outPath, table);
       emitOutput(parsed, { format: 'json', samples: perSample }, table);
       return EXIT_OK;
     }
@@ -1194,13 +1814,11 @@ export async function runCli(argv: string[]): Promise<number> {
       const maxEvents = numFlag(flags, 'max-events', 1000)!;
       const seed = numFlag(flags, 'seed', 42)!;
       const gateId = strFlag(flags, 'gate');
-      let mask: Uint8Array | null = null;
-      if (gateId) {
-        const ev = evaluateGateDag(ds, ws.gates, { transforms: ws.transforms });
-        mask = ev.masks.get(gateId) ?? null;
-      }
+      const mask = resolveGateMaskOrThrow(ds, ws, gateId);
+      const outPath = strFlag(flags, 'out');
 
-      let result: unknown;
+      let result: Record<string, unknown>;
+      let fullExport: Record<string, unknown>;
       if (method === 'pca') {
         const r = runPca(ds, { channels, maxEvents, seed, mask, transforms: ws.transforms });
         result = {
@@ -1208,10 +1826,26 @@ export async function runCli(argv: string[]): Promise<number> {
           channels: r.channels,
           eventCount: r.sampleIndices.length,
           explainedVarianceRatio: r.explainedVarianceRatio,
+          ...(outPath ? { outputFile: outPath } : {}),
+        };
+        fullExport = {
+          ...result,
+          sampleIndices: Array.from(r.sampleIndices),
+          embedding: r.embedding.map((col) => Array.from(col)),
         };
       } else if (method === 'umap') {
         const r = runUmap(ds, { channels, maxEvents, seed, mask, transforms: ws.transforms });
-        result = { method: 'umap', channels: r.channels, eventCount: r.sampleIndices.length };
+        result = {
+          method: 'umap',
+          channels: r.channels,
+          eventCount: r.sampleIndices.length,
+          ...(outPath ? { outputFile: outPath } : {}),
+        };
+        fullExport = {
+          ...result,
+          sampleIndices: Array.from(r.sampleIndices),
+          embedding: r.embedding.map((col) => Array.from(col)),
+        };
       } else if (method === 'flowsom') {
         const r = runFlowSom(ds, {
           channels,
@@ -1227,6 +1861,14 @@ export async function runCli(argv: string[]): Promise<number> {
           eventCount: r.sampleIndices.length,
           clusterCount: r.clusterCount,
           clusterSizes: r.clusterSizes,
+          heatmapMedians: r.heatmapMedians,
+          heatmapZScores: r.heatmapZScores,
+          ...(outPath ? { outputFile: outPath } : {}),
+        };
+        fullExport = {
+          ...result,
+          sampleIndices: Array.from(r.sampleIndices),
+          clusterIds: Array.from(r.clusterIds),
         };
       } else if (method === 'leiden') {
         const r = runLeidenClustering(ds, { channels, maxEvents, seed, mask, transforms: ws.transforms });
@@ -1236,11 +1878,22 @@ export async function runCli(argv: string[]): Promise<number> {
           eventCount: r.sampleIndices.length,
           clusterCount: r.clusterCount,
           clusterSizes: r.clusterSizes,
+          heatmapMedians: r.heatmapMedians,
+          heatmapZScores: r.heatmapZScores,
+          ...(outPath ? { outputFile: outPath } : {}),
+        };
+        fullExport = {
+          ...result,
+          sampleIndices: Array.from(r.sampleIndices),
+          clusterIds: Array.from(r.clusterIds),
         };
       } else {
         throw new CliError(`Unknown dimred method "${method}" (expected pca|umap|flowsom|leiden)`, EXIT_USAGE);
       }
 
+      if (outPath) {
+        writeCliOutputFile(outPath, JSON.stringify(fullExport, null, 2));
+      }
       emitOutput(parsed, result, JSON.stringify(result, null, 2));
       return EXIT_OK;
     }
@@ -1256,11 +1909,7 @@ export async function runCli(argv: string[]): Promise<number> {
       const rawFlag = Boolean(flags.raw);
       const ds = maybeCompensateDataset(loadDatasetFile(positionals[0]), ws, rawFlag);
       const gateId = strFlag(flags, 'gate');
-      let mask: Uint8Array | null = null;
-      if (gateId) {
-        const ev = evaluateGateDag(ds, ws.gates, { transforms: ws.transforms });
-        mask = ev.masks.get(gateId) ?? null;
-      }
+      const mask = resolveGateMaskOrThrow(ds, ws, gateId);
       const res = analyzeCellCycle(ds, {
         dnaChannel: strFlag(flags, 'dna-channel'),
         mask,
@@ -1284,11 +1933,7 @@ export async function runCli(argv: string[]): Promise<number> {
       const rawFlag = Boolean(flags.raw);
       const ds = maybeCompensateDataset(loadDatasetFile(positionals[0]), ws, rawFlag);
       const gateId = strFlag(flags, 'gate');
-      let mask: Uint8Array | null = null;
-      if (gateId) {
-        const ev = evaluateGateDag(ds, ws.gates, { transforms: ws.transforms });
-        mask = ev.masks.get(gateId) ?? null;
-      }
+      const mask = resolveGateMaskOrThrow(ds, ws, gateId);
       const res = analyzeProliferation(ds, {
         dyeChannel: strFlag(flags, 'dye-channel'),
         maxGenerations: numFlag(flags, 'max-generations'),
@@ -1348,11 +1993,7 @@ export async function runCli(argv: string[]): Promise<number> {
       const gateId = strFlag(flags, 'gate');
       const outPath = strFlag(flags, 'out');
 
-      let mask: Uint8Array | null = null;
-      if (gateId) {
-        const ev = evaluateGateDag(ds, ws.gates, { transforms: ws.transforms });
-        mask = ev.masks.get(gateId) ?? null;
-      }
+      const mask = resolveGateMaskOrThrow(ds, ws, gateId);
       const xIdx = resolveChannelIndex(ds, xChannel);
       const xChName = xIdx >= 0 ? ds.channels[xIdx].name : xChannel;
       const xTransform = ws.transforms[xChName] ?? ws.transforms[xChannel];
@@ -1418,8 +2059,11 @@ export async function runCli(argv: string[]): Promise<number> {
           yChannel: yChName,
           xTransform,
           yTransform,
+          plotType,
           theme,
           colormap,
+          size: 512,
+          gates: ws.gates,
           mask,
         });
         if (outPath) writeCliOutputFile(outPath, png);
@@ -1441,8 +2085,11 @@ export async function runCli(argv: string[]): Promise<number> {
           EXIT_USAGE,
         );
       }
-      const ds = loadDatasetFile(positionals[0]);
+      const rawDs = loadDatasetFile(positionals[0]);
       const ws = loadWorkspaceOrNew(parsed.workspacePath);
+      const rawFlag = Boolean(flags.raw);
+      const ds = rawDs;
+      const evalDs = maybeCompensateDataset(rawDs, ws, rawFlag);
       const outPath = strFlag(flags, 'out');
       const maxEvents = numFlag(flags, 'max-events');
 
@@ -1453,13 +2100,13 @@ export async function runCli(argv: string[]): Promise<number> {
         return EXIT_OK;
       }
       if (to === 'csv') {
-        const csv = exportEventsCsv(ds, null, maxEvents);
+        const csv = exportEventsCsv(evalDs, null, maxEvents);
         if (outPath) writeCliOutputFile(outPath, csv);
         emitOutput(parsed, { to, byteLength: csv.length, outputFile: outPath ?? null }, outPath ? `Wrote CSV to ${outPath}` : csv);
         return EXIT_OK;
       }
       if (to === 'anndata') {
-        const bundle = exportPythonHandoff(ds, { maxEvents });
+        const bundle = exportPythonHandoff(evalDs, { maxEvents });
         if (outPath) {
           const dir = path.resolve(outPath);
           fs.mkdirSync(dir, { recursive: true });
@@ -1478,8 +2125,12 @@ export async function runCli(argv: string[]): Promise<number> {
         return EXIT_OK;
       }
       if (to === 'wsp') {
+        const activeComp = ws.compensationMatrices.at(-1);
+        const wspSpillover = activeComp
+          ? { channels: activeComp.channels, matrix: activeComp.spillover, sourceKeyword: 'computed' as const }
+          : ds.spillover;
         const xml = writeWsp({
-          samples: [{ name: ds.sampleName, gates: ws.gates, spillover: ds.spillover, transforms: ws.transforms }],
+          samples: [{ name: ds.sampleName, gates: ws.gates, spillover: wspSpillover, transforms: ws.transforms }],
         });
         if (outPath) writeCliOutputFile(outPath, xml);
         emitOutput(parsed, { to, outputFile: outPath ?? null, byteLength: xml.length }, outPath ? `Wrote .wsp to ${outPath}` : xml);
@@ -1492,8 +2143,10 @@ export async function runCli(argv: string[]): Promise<number> {
         return EXIT_OK;
       }
       if (to === 'acs') {
+        const fcsEntryName = sanitizeAcsFcsName(ds.sampleName);
         const acsBytes = writeAcs({
-          [ds.sampleName]: writeFcs(ds, { version: 'FCS3.1' }),
+          [fcsEntryName]: writeFcs(ds, { version: 'FCS3.1' }),
+          'gating.xml': new TextEncoder().encode(writeGatingMl(ws.gates, ws.transforms)),
           'workspace.flowcyto.json': new TextEncoder().encode(serializeWorkspaceJson(ws)),
         });
         if (outPath) writeCliOutputFile(outPath, acsBytes);
@@ -1550,12 +2203,15 @@ export async function runCli(argv: string[]): Promise<number> {
       const bPath = isGitDriver ? positionals[4] : positionals[1];
 
       const isNullPath = (p: string) => p === '/dev/null' || p.toLowerCase() === 'nul';
+      const isWsExt = (p: string) => {
+        const l = p.toLowerCase();
+        return l.endsWith('.json') || l.endsWith('.flowcyto');
+      };
       const isWs =
-        Boolean(logicalPath && logicalPath.toLowerCase().endsWith('.json')) ||
-        Boolean(renamePath && renamePath.toLowerCase().endsWith('.json')) ||
-        (aPath.toLowerCase().endsWith('.json') &&
-          (bPath.toLowerCase().endsWith('.json') || isNullPath(bPath))) ||
-        (bPath.toLowerCase().endsWith('.json') && isNullPath(aPath));
+        Boolean(logicalPath && isWsExt(logicalPath)) ||
+        Boolean(renamePath && isWsExt(renamePath)) ||
+        (isWsExt(aPath) && (isWsExt(bPath) || isNullPath(bPath))) ||
+        (isWsExt(bPath) && isNullPath(aPath));
       if (isWs) {
         const readWsOrEmpty = (p: string): FlowCytoWorkspace => {
           if (isNullPath(p)) {
@@ -1640,44 +2296,60 @@ export async function runCli(argv: string[]): Promise<number> {
     }
 
     case 'init-agent': {
-      const res = runInitAgent(positionals[0] ?? process.cwd());
+      const dryRun = Boolean(flags['dry-run']);
+      const res = runInitAgent(positionals[0] ?? process.cwd(), { dryRun });
       emitOutput(
         parsed,
-        res,
-        `Generated ${res.skillPath} and ${res.agentsPath}`,
+        { dryRun, ...res },
+        `[${res.skillAction}] ${res.skillPath}${res.skillBackupPath ? ` (backup: ${res.skillBackupPath})` : ''}\n[${res.agentsAction}] ${res.agentsPath}${res.agentsBackupPath ? ` (backup: ${res.agentsBackupPath})` : ''}`,
       );
       return EXIT_OK;
     }
 
     case 'analyze': {
       if (positionals.length === 0) {
-        throw new CliError('Usage: flowcyto analyze <files...> [--template <id>] [--min-good 0.85]', EXIT_USAGE);
+        throw new CliError('Usage: flowcyto analyze <files...> [--template <id>] [--min-good 0.85] [--raw]', EXIT_USAGE);
       }
       const files = positionals.flatMap(listFcsFiles);
       if (files.length === 0) {
         throw new CliError('No FCS/LMD files found for analyze', EXIT_USAGE);
       }
+      const disambiguated = disambiguateSampleFiles(files);
       const datasets = new Map<string, FcsDataset>();
-      for (const fp of files) {
-        datasets.set(path.basename(fp), loadDatasetFile(fp));
+      const filePathByKey = new Map<string, string>();
+      for (const { fp, key } of disambiguated) {
+        datasets.set(key, loadDatasetFile(fp));
+        filePathByKey.set(key, path.resolve(fp));
       }
       const ws = loadWorkspaceOrNew(parsed.workspacePath);
       const minGood = numFlag(flags, 'min-good', 0.85) ?? 0.85;
+      if (minGood < 0 || minGood > 1) {
+        throw new CliError('--min-good must be between 0 and 1', EXIT_USAGE);
+      }
       const templateId = strFlag(flags, 'template');
       const chArg = strFlag(flags, 'channels');
       const channels = chArg ? chArg.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
-      const res = analyzeStudy({
-        datasets,
-        workspace: ws,
+      const rawFlag = Boolean(flags.raw);
+      const { res } = runAnalyzeStudySafe(datasets, ws, {
         templateId,
         minGoodFraction: minGood,
         applyToWorkspace: true,
         channels,
+        rawFlag,
       });
+      recordCliProvenance(
+        ws,
+        'analyze',
+        `Analyzed ${res.samples.length} file(s): ${res.gateCount} gates, QC ${res.qc?.passed ? 'PASS' : 'WARN'}`,
+        { templateId, minGoodFraction: minGood, raw: rawFlag },
+      );
       saveWorkspaceIfRequested(parsed.workspacePath, ws);
       if (parsed.sync) {
+        const primaryDs = datasets.get(res.primarySampleId);
         await maybeSync(parsed, 'workspace:update', {
           tool: 'analyze_study',
+          sampleName: primaryDs?.sampleName ?? res.primarySampleId,
+          samplePath: filePathByKey.get(res.primarySampleId),
           gates: ws.gates,
           workspace: ws,
           gateCount: ws.gates.length,
@@ -1696,9 +2368,9 @@ export async function runCli(argv: string[]): Promise<number> {
     }
 
     case 'compare': {
-      if (positionals.length < 2) {
+      if (positionals.length === 0) {
         throw new CliError(
-          'Usage: flowcyto compare <files...> --workspace <ws.flowcyto.json> [--baseline <name>] [--treatment <name>]',
+          'Usage: flowcyto compare <files-or-dir...> [--workspace <ws.flowcyto.json>] [--baseline <pat>] [--treatment <pat>] [--raw]',
           EXIT_USAGE,
         );
       }
@@ -1707,34 +2379,99 @@ export async function runCli(argv: string[]): Promise<number> {
         throw new CliError('compare requires at least 2 FCS/LMD files', EXIT_USAGE);
       }
       const ws = loadWorkspaceOrNew(parsed.workspacePath);
-      const loaded = files.map((fp) => {
-        let ds = loadDatasetFile(fp);
-        const comp = ws.compensationMatrices.at(-1);
-        if (comp && ds.modality === 'conventional') {
-          ds = applyCompensation(ds, comp);
-        } else if (!comp && ds.spillover && ds.modality === 'conventional') {
-          ds = applyCompensation(ds, buildCompensationMatrix(ds.spillover));
-        }
-        return { id: path.basename(fp), dataset: ds };
+      const rawFlag = Boolean(flags.raw);
+      const disambiguated = disambiguateSampleFiles(files);
+      const loadedAll = disambiguated.map(({ fp, key }) => {
+        const rawDs = loadDatasetFile(fp);
+        const ds = maybeCompensateDataset(rawDs, ws, rawFlag);
+        return {
+          id: key,
+          fp: path.resolve(fp),
+          role: classifySampleRole(rawDs),
+          dataset: ds,
+        };
       });
-      if (ws.gates.length === 0) {
-        ws.gates = proposeGatingStrategy(loaded[0].dataset, { transforms: ws.transforms }).map((p) => p.gate);
+
+      const basePat = strFlag(flags, 'baseline')
+        ?.split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const treatPat = strFlag(flags, 'treatment')
+        ?.split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      if (flags.baseline !== undefined && (!basePat || basePat.length === 0)) {
+        throw new CliError('--baseline pattern must not be empty', EXIT_USAGE);
       }
-      const basePat = strFlag(flags, 'baseline')?.toLowerCase().split(',').map((s) => s.trim()).filter(Boolean);
-      const treatPat = strFlag(flags, 'treatment')?.toLowerCase().split(',').map((s) => s.trim()).filter(Boolean);
-      let baseline = loaded.slice(0, Math.ceil(loaded.length / 2));
-      let treatment = loaded.slice(Math.ceil(loaded.length / 2));
+      if (flags.treatment !== undefined && (!treatPat || treatPat.length === 0)) {
+        throw new CliError('--treatment pattern must not be empty', EXIT_USAGE);
+      }
+
+      const bioSamples = loadedAll.filter((s) => s.role === 'sample');
+      const pool = bioSamples.length >= 2 ? bioSamples : loadedAll;
+      const matchesAny = (item: (typeof loadedAll)[number], pats: readonly string[]): boolean =>
+        pats.some(
+          (p) =>
+            matchSimplePattern(item.id, p) ||
+            matchSimplePattern(item.dataset.sampleName, p) ||
+            matchSimplePattern(item.fp, p),
+        );
+
+      let baseline: Array<{ id: string; dataset: FcsDataset }>;
+      let treatment: Array<{ id: string; dataset: FcsDataset }>;
+
       if (basePat?.length || treatPat?.length) {
+        const searchPool = loadedAll;
         const matchedBase = basePat?.length
-          ? loaded.filter((s) => basePat.some((p) => s.id.toLowerCase().includes(p) || s.dataset.sampleName.toLowerCase().includes(p)))
-          : loaded.filter((s) => !treatPat!.some((p) => s.id.toLowerCase().includes(p) || s.dataset.sampleName.toLowerCase().includes(p)));
+          ? searchPool.filter((s) => matchesAny(s, basePat))
+          : pool.filter((s) => !matchesAny(s, treatPat!));
         const matchedTreat = treatPat?.length
-          ? loaded.filter((s) => treatPat.some((p) => s.id.toLowerCase().includes(p) || s.dataset.sampleName.toLowerCase().includes(p)))
-          : loaded.filter((s) => !matchedBase.includes(s));
-        if (matchedBase.length > 0 && matchedTreat.length > 0) {
-          baseline = matchedBase;
-          treatment = matchedTreat;
+          ? searchPool.filter((s) => matchesAny(s, treatPat))
+          : pool.filter((s) => !matchedBase.includes(s));
+
+        if (basePat?.length && matchedBase.length === 0) {
+          throw new CliError(
+            `--baseline pattern "${flags.baseline}" matched 0 samples (available: ${searchPool.map((s) => s.id).join(', ')})`,
+            EXIT_USAGE,
+          );
         }
+        if (treatPat?.length && matchedTreat.length === 0) {
+          throw new CliError(
+            `--treatment pattern "${flags.treatment}" matched 0 samples (available: ${searchPool.map((s) => s.id).join(', ')})`,
+            EXIT_USAGE,
+          );
+        }
+        if (matchedBase.length === 0 || matchedTreat.length === 0) {
+          throw new CliError(
+            `Cohort split produced an empty arm (baseline=${matchedBase.length}, treatment=${matchedTreat.length}); pass both --baseline and --treatment patterns`,
+            EXIT_USAGE,
+          );
+        }
+        const baseIds = new Set(matchedBase.map((s) => s.id));
+        const overlap = matchedTreat.filter((s) => baseIds.has(s.id)).map((s) => s.id);
+        if (overlap.length > 0) {
+          throw new CliError(
+            `Overlapping --baseline and --treatment patterns matched the same sample(s): ${overlap.join(', ')}`,
+            EXIT_USAGE,
+          );
+        }
+        baseline = matchedBase.map(({ id, dataset }) => ({ id, dataset }));
+        treatment = matchedTreat.map(({ id, dataset }) => ({ id, dataset }));
+      } else {
+        if (pool.length < 2) {
+          throw new CliError(
+            'compare requires at least 2 biological FCS/LMD samples (controls are excluded unless explicitly matched via --baseline/--treatment)',
+            EXIT_USAGE,
+          );
+        }
+        const mid = Math.ceil(pool.length / 2);
+        baseline = pool.slice(0, mid).map(({ id, dataset }) => ({ id, dataset }));
+        treatment = pool.slice(mid).map(({ id, dataset }) => ({ id, dataset }));
+      }
+
+      if (ws.gates.length === 0) {
+        ws.gates = proposeGatingStrategy(baseline[0].dataset, { transforms: ws.transforms }).map((p) => p.gate);
       }
       const chArg = strFlag(flags, 'channels');
       const cmp = compareSamples({
@@ -1758,15 +2495,43 @@ export async function runCli(argv: string[]): Promise<number> {
 
     case 'diagnose': {
       if (positionals.length === 0) {
-        throw new CliError('Usage: flowcyto diagnose <sample.fcs> [--controls <dir>] [--json]', EXIT_USAGE);
+        throw new CliError('Usage: flowcyto diagnose <sample.fcs> [--controls <dir>] [--workspace <ws.flowcyto.json>] [--json]', EXIT_USAGE);
       }
-      const ds = loadDatasetFile(positionals[0]);
+      const rawDs = loadDatasetFile(positionals[0]);
       const ws = loadWorkspaceOrNew(parsed.workspacePath);
-      const diag = diagnosePanel(ds, {
-        comp: ws.compensationMatrices.at(-1),
-        model: ws.unmixingModels.at(-1),
-        transforms: ws.transforms,
-      });
+      const controlsDir = strFlag(flags, 'controls');
+      let controls: Record<string, FcsDataset> | undefined;
+      let unstained: FcsDataset | undefined;
+      let fmoChannels: string[] | undefined;
+      let comp = ws.compensationMatrices.at(-1);
+
+      if (controlsDir) {
+        const loadedCtrls = loadControlsFromDir(controlsDir, rawDs, positionals[0]);
+        if (Object.keys(loadedCtrls.singleStains).length > 0) {
+          controls = loadedCtrls.singleStains;
+        }
+        unstained = loadedCtrls.unstained;
+        if (loadedCtrls.fmoChannels.length > 0) {
+          fmoChannels = loadedCtrls.fmoChannels;
+        }
+        if (!comp && controls && Object.keys(controls).length >= 2) {
+          comp = computeSpilloverFromControls({
+            unstained,
+            singleStains: controls,
+          });
+        }
+      }
+
+      const diag = sanitizeDiagnostics(
+        diagnosePanel(rawDs, {
+          controls,
+          unstained,
+          fmoChannels,
+          comp,
+          model: ws.unmixingModels.at(-1),
+          transforms: ws.transforms,
+        }),
+      );
       emitOutput(
         parsed,
         diag,
@@ -1782,29 +2547,54 @@ export async function runCli(argv: string[]): Promise<number> {
       const action = positionals[0];
       if (!action || (action !== 'export' && action !== 'publish')) {
         throw new CliError(
-          'Usage: flowcyto notion <export|publish> <sample.fcs...> [--workspace <ws.flowcyto.json>] [--format md|json] [--out <file>] [--parent-page <id> | --database <id> | --append-page <id>]',
+          'Usage: flowcyto notion <export|publish> <sample.fcs...> [--workspace <ws.flowcyto.json>] [--format md|json|notion_json] [--out <file>] [--parent-page <id> | --database <id> | --append-page <id>] [--raw]',
           EXIT_USAGE,
         );
+      }
+      if (action === 'export') {
+        const fmtCheck = (strFlag(flags, 'format') ?? 'md').toLowerCase();
+        if (!['md', 'markdown', 'json', 'notion_json'].includes(fmtCheck)) {
+          throw new CliError(
+            `Unsupported notion export format "${fmtCheck}" (expected md|markdown|json|notion_json)`,
+            EXIT_USAGE,
+          );
+        }
       }
       const fileArgs = positionals.slice(1).flatMap(listFcsFiles);
       if (fileArgs.length === 0) {
         throw new CliError('notion command requires at least one FCS/LMD input file', EXIT_USAGE);
       }
+      const disambiguated = disambiguateSampleFiles(fileArgs);
       const datasets = new Map<string, FcsDataset>();
-      for (const fp of fileArgs) datasets.set(path.basename(fp), loadDatasetFile(fp));
+      for (const { fp, key } of disambiguated) {
+        datasets.set(key, loadDatasetFile(fp));
+      }
       const ws = loadWorkspaceOrNew(parsed.workspacePath);
-      const analysis = analyzeStudy({ datasets, workspace: ws, applyToWorkspace: true });
+      const rawFlag = Boolean(flags.raw);
+      const { res: analysis, evalDatasets, effectiveComp } = runAnalyzeStudySafe(datasets, ws, {
+        applyToWorkspace: true,
+        rawFlag,
+      });
       const primaryDs = datasets.get(analysis.primarySampleId)!;
-      const comp = ws.compensationMatrices.at(-1);
-      const evalDs = comp && primaryDs.modality === 'conventional' ? applyCompensation(primaryDs, comp) : primaryDs;
+      const evalDs = evalDatasets.get(analysis.primarySampleId) ?? primaryDs;
+      const model = ws.unmixingModels.at(-1);
       const title = strFlag(flags, 'title') ?? `${ws.name || primaryDs.sampleName} · FlowCyto Report`;
+      const correctionSummary = model
+        ? `${model.method.toUpperCase()} spectral unmixing`
+        : analysis.compensationApplied && effectiveComp
+          ? `Compensated (${effectiveComp.channels.length} channels)`
+          : analysis.compensationApplied
+            ? 'Compensated'
+            : primaryDs.modality === 'cytof'
+              ? 'Arcsinh (cofactor 5)'
+              : 'Raw acquisition';
       const report: NotionReportInput = {
         title,
         sampleName: primaryDs.sampleName,
         modality: analysis.modality,
         instrument: primaryDs.keywords.$CYT,
         eventCount: primaryDs.eventCount,
-        correctionSummary: analysis.compensationApplied ? 'Compensated' : 'Raw acquisition',
+        correctionSummary,
         qc: analysis.qc,
         gates: ws.gates,
         stats: analysis.populationStats,
@@ -1824,14 +2614,14 @@ export async function runCli(argv: string[]): Promise<number> {
           : undefined,
         workspace: ws,
         embedUrl: strFlag(flags, 'embed-url'),
-        cliCommand: `flowcyto analyze "${primaryDs.sampleName}" --workspace study.flowcyto.json --json`,
+        cliCommand: `flowcyto analyze ${shellSingleQuote(primaryDs.sampleName)} --workspace study.flowcyto.json --json`,
         notes: strFlag(flags, 'notes'),
       };
 
       if (action === 'export') {
         const fmt = (strFlag(flags, 'format') ?? 'md').toLowerCase();
         const outPath = strFlag(flags, 'out');
-        if (fmt === 'json') {
+        if (fmt === 'json' || fmt === 'notion_json') {
           const parentPageId = strFlag(flags, 'parent-page');
           const databaseId = strFlag(flags, 'database');
           const jsonObj =
@@ -1867,12 +2657,16 @@ export async function runCli(argv: string[]): Promise<number> {
       const plots: NotionPlotAttachment[] = [];
       if (flags.plots) {
         const seen = new Set<string>();
-        const ev = evaluateGateDag(evalDs, ws.gates, { transforms: ws.transforms });
+        const primaryQc = runTimeSeriesQc(primaryDs);
+        const ev = evaluateGateDag(evalDs, ws.gates, {
+          transforms: ws.transforms,
+          rootMask: primaryQc.mask,
+        });
         for (const g of ws.gates) {
           if (g.type === 'boolean') continue;
           const xCh = g.xChannel;
           const yCh = 'yChannel' in g ? g.yChannel : undefined;
-          const k = `${xCh}|${yCh ?? ''}`;
+          const k = `${xCh}|${yCh ?? ''}|${g.parentId ?? 'root'}`;
           if (seen.has(k)) continue;
           seen.add(k);
           plots.push({
@@ -1883,13 +2677,16 @@ export async function runCli(argv: string[]): Promise<number> {
               yChannel: yCh,
               xTransform: ws.transforms[xCh],
               yTransform: yCh ? ws.transforms[yCh] : undefined,
-              mask: g.parentId ? ev.masks.get(g.parentId) ?? null : null,
+              size: 512,
+              title: g.name,
+              gates: ws.gates,
+              mask: g.parentId ? ev.masks.get(g.parentId) ?? primaryQc.mask : primaryQc.mask,
             }),
           });
           if (plots.length >= 4) break;
         }
       }
-      const pubRes = await publishReportToNotion(report, {
+      const pubRes = await publishReportToNotionSmart(report, {
         token,
         parentPageId: strFlag(flags, 'parent-page'),
         databaseId: strFlag(flags, 'database'),
@@ -1906,24 +2703,182 @@ export async function runCli(argv: string[]): Promise<number> {
 
     case 'schema': {
       const targetTool = positionals[0];
-      const allSchemas = Object.fromEntries(
-        CYTO_TOOL_NAMES.map((name: CytoToolName) => [
-          name,
-          {
-            description: CYTO_TOOLS[name].description,
-            inputKeys: Object.keys((CYTO_TOOLS[name].inputSchema as { shape?: Record<string, unknown> }).shape ?? {}),
-          },
-        ]),
-      );
-      if (targetTool) {
-        if (!Object.prototype.hasOwnProperty.call(allSchemas, targetTool)) {
-          throw new CliError(`Unknown tool "${targetTool}". Available: ${CYTO_TOOL_NAMES.join(', ')}`, EXIT_USAGE);
+      const describeZod = (z: any): Record<string, unknown> => {
+        if (!z || typeof z !== 'object' || !z._def) return { type: 'any' };
+        const def = z._def;
+        const typeName: string = def.typeName ?? '';
+        if (typeName === 'ZodOptional' || typeName === 'ZodDefault') {
+          return describeZod(def.innerType);
         }
-        const entry = { name: targetTool, ...allSchemas[targetTool] };
+        if (typeName === 'ZodNullable') {
+          const inner = describeZod(def.innerType);
+          return { ...inner, nullable: true };
+        }
+        if (typeName === 'ZodString') return { type: 'string' };
+        if (typeName === 'ZodNumber') return { type: 'number' };
+        if (typeName === 'ZodBoolean') return { type: 'boolean' };
+        if (typeName === 'ZodEnum') return { type: 'string', enum: def.values };
+        if (typeName === 'ZodLiteral') return { const: def.value };
+        if (typeName === 'ZodArray') return { type: 'array', items: describeZod(def.type) };
+        if (typeName === 'ZodRecord') return { type: 'object', additionalProperties: describeZod(def.valueType) };
+        if (typeName === 'ZodUnion' || typeName === 'ZodDiscriminatedUnion') {
+          const opts = Array.isArray(def.options) ? def.options : Array.from(def.options?.values?.() ?? []);
+          return { oneOf: opts.map(describeZod) };
+        }
+        if (typeName === 'ZodObject') {
+          const shape = typeof def.shape === 'function' ? def.shape() : def.shape ?? {};
+          const properties: Record<string, unknown> = {};
+          const required: string[] = [];
+          for (const [k, v] of Object.entries<any>(shape)) {
+            properties[k] = describeZod(v);
+            const t = v?._def?.typeName;
+            if (t !== 'ZodOptional' && t !== 'ZodDefault') required.push(k);
+          }
+          return {
+            type: 'object',
+            properties,
+            ...(required.length > 0 ? { required } : {}),
+          };
+        }
+        return { type: 'object' };
+      };
+
+      const workspaceToolSchemas: Record<string, { description: string; inputKeys: string[]; inputSchema: Record<string, unknown> }> = {
+        list_files: {
+          description: 'List cytometry files (.fcs, .lmd, .acs, .wsp, .flowcyto, .flowcyto.json) inside the workspace root.',
+          inputKeys: ['dir', 'recursive'],
+          inputSchema: {
+            type: 'object',
+            properties: {
+              dir: { type: 'string' },
+              recursive: { type: 'boolean' },
+            },
+          },
+        },
+        load_folder: {
+          description: 'Load .fcs and .lmd files from a workspace directory into the active MCP session.',
+          inputKeys: ['dir', 'recursive'],
+          inputSchema: {
+            type: 'object',
+            properties: {
+              dir: { type: 'string' },
+              recursive: { type: 'boolean' },
+            },
+          },
+        },
+        load_workspace: {
+          description: 'Load a .flowcyto.json or .flowcyto workspace file into the active MCP session.',
+          inputKeys: ['filePath'],
+          inputSchema: {
+            type: 'object',
+            properties: { filePath: { type: 'string' } },
+            required: ['filePath'],
+          },
+        },
+        save_workspace: {
+          description: 'Atomically save the active MCP workspace to a .flowcyto.json or .flowcyto file.',
+          inputKeys: ['filePath'],
+          inputSchema: {
+            type: 'object',
+            properties: { filePath: { type: 'string' } },
+            required: ['filePath'],
+          },
+        },
+        notion_publish: {
+          description: 'Publish or append a Notion ELN cytometry report with optional 512x512 PNG plots using $NOTION_TOKEN.',
+          inputKeys: ['sampleId', 'title', 'parentPageId', 'databaseId', 'appendToPageId', 'baselineIds', 'treatmentIds', 'includePlots', 'includeDiagnostics', 'includeComparison', 'embedUrl', 'notes', 'tokenEnvVar'],
+          inputSchema: {
+            type: 'object',
+            properties: {
+              sampleId: { type: 'string' },
+              title: { type: 'string' },
+              parentPageId: { type: 'string' },
+              databaseId: { type: 'string' },
+              appendToPageId: { type: 'string' },
+              baselineIds: { type: 'array', items: { type: 'string' } },
+              treatmentIds: { type: 'array', items: { type: 'string' } },
+              includePlots: { type: 'boolean' },
+              includeDiagnostics: { type: 'boolean' },
+              includeComparison: { type: 'boolean' },
+              embedUrl: { type: 'string' },
+              notes: { type: 'string' },
+              tokenEnvVar: { type: 'string', enum: ['NOTION_TOKEN', 'FLOWCYTO_NOTION_TOKEN'] },
+            },
+          },
+        },
+      };
+
+      const coreToolEntries = Object.fromEntries(
+        CYTO_TOOL_NAMES.map((name: CytoToolName) => {
+          const inputSchema = describeZod(CYTO_TOOLS[name].inputSchema);
+          const inputKeys = Object.keys((inputSchema.properties as Record<string, unknown>) ?? {});
+          return [
+            name,
+            {
+              description: CYTO_TOOLS[name].description,
+              inputKeys,
+              inputSchema,
+            },
+          ];
+        }),
+      );
+      const allSchemas: Record<string, { description: string; inputKeys: string[]; inputSchema: Record<string, unknown> }> = {
+        ...coreToolEntries,
+        ...workspaceToolSchemas,
+      };
+      const cliAliases: Record<string, string> = {
+        analyze: 'analyze_study',
+        compare: 'compare_samples',
+        diagnose: 'diagnose_panel',
+        'apply-template': 'apply_template',
+        'cell-cycle': 'cell_cycle',
+        'bead-assay': 'bead_assay',
+      };
+      if (targetTool) {
+        const resolvedName = allSchemas[targetTool]
+          ? targetTool
+          : cliAliases[targetTool] ?? targetTool.replace(/-/g, '_');
+        if (!Object.prototype.hasOwnProperty.call(allSchemas, resolvedName)) {
+          throw new CliError(
+            `Unknown tool "${targetTool}". Available: ${Object.keys(allSchemas).join(', ')}`,
+            EXIT_USAGE,
+          );
+        }
+        const entry = { name: resolvedName, ...allSchemas[resolvedName] };
         emitOutput(parsed, entry, JSON.stringify(entry, null, 2));
         return EXIT_OK;
       }
-      const payload = { version: '0.1.4', coreTools: allSchemas, cliCommands: ['inspect', 'qc', 'compensate', 'unmix', 'gate', 'analyze', 'compare', 'diagnose', 'notion', 'schema', 'apply-template', 'stats', 'dimred', 'cell-cycle', 'proliferation', 'bead-assay', 'plot', 'convert', 'migrate', 'diff', 'mcp', 'git-init', 'init-agent', 'install-agent'] };
+      const payload = {
+        version: CLI_VERSION,
+        coreTools: coreToolEntries,
+        workspaceTools: workspaceToolSchemas,
+        cliCommands: [
+          'inspect',
+          'qc',
+          'compensate',
+          'unmix',
+          'gate',
+          'analyze',
+          'compare',
+          'diagnose',
+          'notion',
+          'schema',
+          'apply-template',
+          'stats',
+          'dimred',
+          'cell-cycle',
+          'proliferation',
+          'bead-assay',
+          'plot',
+          'convert',
+          'migrate',
+          'diff',
+          'mcp',
+          'git-init',
+          'init-agent',
+          'install-agent',
+        ],
+      };
       emitOutput(parsed, payload, JSON.stringify(payload, null, 2));
       return EXIT_OK;
     }
@@ -1937,7 +2892,7 @@ export async function runCli(argv: string[]): Promise<number> {
               .split(',')
               .map((t) => t.trim())
               .map((t) => {
-                if (!ALL_AGENT_TARGETS.includes(t as AgentTarget)) {
+                if (!t || !ALL_AGENT_TARGETS.includes(t as AgentTarget)) {
                   throw new CliError(
                     `Unknown --target "${t}". Valid: ${ALL_AGENT_TARGETS.join(', ')}, all`,
                     EXIT_USAGE,
@@ -1949,6 +2904,8 @@ export async function runCli(argv: string[]): Promise<number> {
         targets,
         dryRun: Boolean(flags['dry-run']),
         configDir: strFlag(flags, 'config-dir'),
+        workspaceRoot: strFlag(flags, 'workspace-root'),
+        mcpBin: strFlag(flags, 'mcp-bin'),
       });
       emitOutput(
         parsed,
@@ -1956,7 +2913,7 @@ export async function runCli(argv: string[]): Promise<number> {
         results
           .map(
             (r) =>
-              `[${r.action}] ${r.target}: ${r.configPath}${r.backupPath ? ` (backup: ${r.backupPath})` : ''}`,
+              `[${r.action}] ${r.target}: ${r.configPath}${r.backupPath ? ` (backup: ${r.backupPath})` : ''}${r.warning ? `\n  warning: ${r.warning}` : ''}`,
           )
           .join('\n'),
       );

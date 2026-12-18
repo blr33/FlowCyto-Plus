@@ -2,6 +2,7 @@ import { useRef, useState, useEffect, type MouseEvent, type PointerEvent } from 
 import {
   forwardTransformValue,
   inverseTransformValue,
+  type FcsDataset,
   type TransformSpec,
   type GateNode,
 } from '@flowcyto/cyto-core';
@@ -49,34 +50,79 @@ function handles(g: Shape): Pt[] {
       ];
   }
 }
+type Bounds = { minX: number; maxX: number; minY: number; maxY: number };
+
+function safeInverse(v: number, spec: TransformSpec): number {
+  try {
+    return inverseTransformValue(v, spec);
+  } catch {
+    return NaN;
+  }
+}
+
 export function move(g: Shape, i: number, [x, y]: Pt): Shape {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return g;
+  const minSpan = 1e-4;
   switch (g.type) {
     case 'polygon':
       return { ...g, vertices: g.vertices.map((p, j) => (j === i ? [x, y] : p)) };
     case 'range':
-      return i ? { ...g, max: Math.max(x, g.min) } : { ...g, min: Math.min(g.max, x) };
+      return i
+        ? { ...g, max: Math.max(x, g.min + minSpan) }
+        : { ...g, min: Math.min(g.max - minSpan, x) };
     case 'quadrant':
       return { ...g, cx: x, cy: y };
-    case 'ellipse':
+    case 'ellipse': {
       if (i === 3) return { ...g, angleRad: Math.atan2(g.cy - y, g.cx - x) };
-      return i === 2
-        ? { ...g, cx: x, cy: y }
-        : { ...g, [i ? 'ry' : 'rx']: Math.max(0.001, Math.hypot(x - g.cx, y - g.cy)) };
+      if (i === 2) return { ...g, cx: x, cy: y };
+      const dx = x - g.cx,
+        dy = y - g.cy;
+      const cos = Math.cos(g.angleRad),
+        sin = Math.sin(g.angleRad);
+      if (i === 0) return { ...g, rx: Math.max(0.001, Math.abs(dx * cos + dy * sin)) };
+      return { ...g, ry: Math.max(0.001, Math.abs(-dx * sin + dy * cos)) };
+    }
     case 'rectangle': {
       const [u, v] = handles(g)[(i + 2) % 4];
-      return { ...g, xMin: Math.min(u, x), xMax: Math.max(u, x), yMin: Math.min(v, y), yMax: Math.max(v, y) };
+      const xMin = Math.min(u, x),
+        xMax = Math.max(u, x),
+        yMin = Math.min(v, y),
+        yMax = Math.max(v, y);
+      return {
+        ...g,
+        xMin,
+        xMax: Math.max(xMax, xMin + minSpan),
+        yMin,
+        yMax: Math.max(yMax, yMin + minSpan),
+      };
     }
   }
 }
-export function translateGate(g: Shape, fromSaved: Pt, toSaved: Pt): Shape {
+export function translateGate(g: Shape, fromSaved: Pt, toSaved: Pt, bounds?: Bounds): Shape {
+  if (
+    !Number.isFinite(fromSaved[0]) ||
+    !Number.isFinite(fromSaved[1]) ||
+    !Number.isFinite(toSaved[0]) ||
+    !Number.isFinite(toSaved[1])
+  ) {
+    return g;
+  }
   let dx = toSaved[0] - fromSaved[0];
   let dy = toSaved[1] - fromSaved[1];
   const clamp = g.coordinateSpace !== 'raw';
+  const bMinX = bounds && Number.isFinite(bounds.minX) ? bounds.minX : 0;
+  const bMaxX = bounds && Number.isFinite(bounds.maxX) ? bounds.maxX : 1;
+  const bMinY = bounds && Number.isFinite(bounds.minY) ? bounds.minY : 0;
+  const bMaxY = bounds && Number.isFinite(bounds.maxY) ? bounds.maxY : 1;
   switch (g.type) {
     case 'rectangle':
       if (clamp) {
-        dx = clampRange(dx, -g.xMin, 1 - g.xMax);
-        dy = clampRange(dy, -g.yMin, 1 - g.yMax);
+        const loX = Math.min(bMinX, g.xMin),
+          hiX = Math.max(bMaxX, g.xMax);
+        const loY = Math.min(bMinY, g.yMin),
+          hiY = Math.max(bMaxY, g.yMax);
+        dx = clampRange(dx, loX - g.xMin, hiX - g.xMax);
+        dy = clampRange(dy, loY - g.yMin, hiY - g.yMax);
       }
       return { ...g, xMin: g.xMin + dx, xMax: g.xMax + dx, yMin: g.yMin + dy, yMax: g.yMax + dy };
     case 'polygon': {
@@ -91,23 +137,41 @@ export function translateGate(g: Shape, fromSaved: Pt, toSaved: Pt): Shape {
           if (vy < minY) minY = vy;
           if (vy > maxY) maxY = vy;
         }
-        dx = clampRange(dx, -minX, 1 - maxX);
-        dy = clampRange(dy, -minY, 1 - maxY);
+        const loX = Math.min(bMinX, minX),
+          hiX = Math.max(bMaxX, maxX);
+        const loY = Math.min(bMinY, minY),
+          hiY = Math.max(bMaxY, maxY);
+        dx = clampRange(dx, loX - minX, hiX - maxX);
+        dy = clampRange(dy, loY - minY, hiY - maxY);
       }
       return { ...g, vertices: g.vertices.map(([vx, vy]) => [vx + dx, vy + dy]) };
     }
     case 'ellipse':
       if (clamp) {
-        dx = clampRange(dx, -g.cx, 1 - g.cx);
-        dy = clampRange(dy, -g.cy, 1 - g.cy);
+        const loX = Math.min(bMinX, g.cx),
+          hiX = Math.max(bMaxX, g.cx);
+        const loY = Math.min(bMinY, g.cy),
+          hiY = Math.max(bMaxY, g.cy);
+        dx = clampRange(dx, loX - g.cx, hiX - g.cx);
+        dy = clampRange(dy, loY - g.cy, hiY - g.cy);
       }
       return { ...g, cx: g.cx + dx, cy: g.cy + dy };
     case 'range':
-      if (clamp) dx = clampRange(dx, -g.min, 1 - g.max);
+      if (clamp) {
+        const gMin = Math.min(g.min, g.max),
+          gMax = Math.max(g.min, g.max);
+        const loX = Math.min(bMinX, gMin),
+          hiX = Math.max(bMaxX, gMax);
+        dx = clampRange(dx, loX - gMin, hiX - gMax);
+      }
       return { ...g, min: g.min + dx, max: g.max + dx };
     case 'quadrant': {
-      const cx = clamp ? clampRange(g.cx + dx, 0, 1) : g.cx + dx;
-      const cy = clamp ? clampRange(g.cy + dy, 0, 1) : g.cy + dy;
+      const loX = Math.min(bMinX, g.cx),
+        hiX = Math.max(bMaxX, g.cx);
+      const loY = Math.min(bMinY, g.cy),
+        hiY = Math.max(bMaxY, g.cy);
+      const cx = clamp ? clampRange(g.cx + dx, loX, hiX) : g.cx + dx;
+      const cy = clamp ? clampRange(g.cy + dy, loY, hiY) : g.cy + dy;
       return { ...g, cx, cy };
     }
   }
@@ -184,7 +248,7 @@ function geometry(g: Shape) {
     case 'quadrant':
       return <path fill="none" d={'M0 ' + (1 - g.cy) * 1000 + 'H1000M' + g.cx * 1000 + ' 0V1000'} />;
     case 'range':
-      return <rect x={g.min * 1000} width={(g.max - g.min) * 1000} height={1000} />;
+      return <rect x={Math.min(g.min, g.max) * 1000} width={Math.abs(g.max - g.min) * 1000} height={1000} />;
   }
 }
 // Gate membership always uses the saved coordinates. When viewing a different
@@ -194,11 +258,15 @@ function projection(g: Shape | undefined, saved: View, current: View) {
   const changed = raw || JSON.stringify([saved.tx, saved.ty]) !== JSON.stringify([current.tx, current.ty]);
   function project(v: number, source: TransformSpec, target: TransformSpec, reverse: boolean) {
     if (!changed) return v;
-    if (reverse) {
-      const x = inverseTransformValue(v, target);
-      return raw ? x : forwardTransformValue(x, source);
+    try {
+      if (reverse) {
+        const x = inverseTransformValue(v, target);
+        return raw ? x : forwardTransformValue(x, source);
+      }
+      return forwardTransformValue(raw ? v : inverseTransformValue(v, source), target);
+    } catch {
+      return v;
     }
-    return forwardTransformValue(raw ? v : inverseTransformValue(v, source), target);
   }
   function map([x, y]: Pt, reverse = false): Pt {
     return [
@@ -272,12 +340,25 @@ function handleCursor(g: Shape, i: number): string {
     case 'range':
       return 'ew-resize';
     case 'ellipse':
-      return i === 3 ? 'crosshair' : i === 2 ? 'move' : 'ew-resize';
+      return i === 3 ? 'crosshair' : i === 2 ? 'move' : i === 1 ? 'ns-resize' : 'ew-resize';
     case 'quadrant':
       return 'move';
     case 'polygon':
       return 'grab';
   }
+}
+function viewBoundsInSaved(map: (p: Pt, reverse?: boolean) => Pt): Bounds {
+  const [loX, loY] = map([0, 0], true);
+  const [hiX, hiY] = map([1, 1], true);
+  if (Number.isFinite(loX) && Number.isFinite(hiX) && Number.isFinite(loY) && Number.isFinite(hiY)) {
+    return {
+      minX: Math.min(loX, hiX),
+      maxX: Math.max(loX, hiX),
+      minY: Math.min(loY, hiY),
+      maxY: Math.max(loY, hiY),
+    };
+  }
+  return { minX: 0, maxX: 1, minY: 0, maxY: 1 };
 }
 export function nudge(g: Shape, saved: View, current: View, key: string, step: number) {
   const { map } = projection(g, saved, current);
@@ -293,6 +374,7 @@ export function nudge(g: Shape, saved: View, current: View, key: string, step: n
       ],
       true,
     ),
+    viewBoundsInSaved(map),
   );
 }
 let activeGateDrags = 0;
@@ -304,6 +386,7 @@ export function GateOverlay({
   siblings = [],
   parentId,
   studio: s,
+  data,
   saved,
   current,
 }: {
@@ -311,10 +394,13 @@ export function GateOverlay({
   siblings?: Shape[];
   parentId?: string | null;
   studio?: Studio;
+  data?: FcsDataset;
   saved: View;
   current: View;
 }) {
-  const { map, outline, changed } = projection(gate, saved, current);
+  const { map, outline } = projection(gate, saved, current);
+  const ds = s?.data ?? data;
+  const hist = current.type === 'histogram' || current.type === 'ridge';
   const tool = s?.tool ?? 'select';
   const [points, setPoints] = useState<Pt[]>([]),
     [preview, setPreview] = useState<Shape>(),
@@ -324,9 +410,14 @@ export function GateOverlay({
     [hoverPt, setHoverPt] = useState<Pt | null>(null);
   const pointsRef = useRef(points);
   pointsRef.current = points;
+  const lastPolyAddRef = useRef<{ time: number; clientX: number; clientY: number } | null>(null);
   const drag = useRef<{
     from: Pt;
     fromSaved: Pt;
+    startClientX: number;
+    startClientY: number;
+    pointerType: string;
+    dragStarted: boolean;
     index: number;
     moveBody: boolean;
     before: GateNode[];
@@ -353,7 +444,7 @@ export function GateOverlay({
     } catch {
       /* Element may already be detached. */
     }
-    if (revert && d.gate && studioRef.current) {
+    if (revert && d.gate && d.liveGate && studioRef.current) {
       lastDragGatesRef.current = studioRef.current.edit(d.gate, false, d.before);
     } else {
       lastDragGatesRef.current = null;
@@ -379,7 +470,14 @@ export function GateOverlay({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && drag.current) {
         e.preventDefault();
+        e.stopPropagation();
         cancelDrag(true);
+        return;
+      }
+      if (e.key === 'Escape' && studioRef.current?.tool === 'polygon' && pointsRef.current.length > 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        setPoints([]);
         return;
       }
       if (e.key === 'Backspace' && studioRef.current?.tool === 'polygon' && pointsRef.current.length > 0) {
@@ -388,9 +486,12 @@ export function GateOverlay({
         setPoints((prev) => prev.slice(0, -1));
       }
     };
+    const onBlur = () => cancelDrag(true);
     window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('blur', onBlur);
     return () => {
       window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('blur', onBlur);
       const d = drag.current;
       if (!d) return;
       const liveState = getState();
@@ -474,7 +575,7 @@ export function GateOverlay({
     return undefined;
   }
   function down(e: PointerEvent<HTMLDivElement>) {
-    if (!s) return;
+    if (!s || drag.current) return;
     const handle = Number((e.target as HTMLElement).dataset.index ?? -1);
     if (tool === 'select' && gate?.type === 'polygon' && (e.altKey || e.button === 2) && handle >= 0) {
       if (gate.vertices.length > 3)
@@ -488,10 +589,13 @@ export function GateOverlay({
         s.add(shape(points[0], points[1]));
         setPoints([]);
         setHoverPt(null);
+        lastPolyAddRef.current = null;
         return;
       }
-      if (!points.length || Math.hypot(points.at(-1)![0] - from[0], points.at(-1)![1] - from[1]) > 0.005)
+      if (!points.length || Math.hypot(points.at(-1)![0] - from[0], points.at(-1)![1] - from[1]) > 0.005) {
         setPoints([...points, from]);
+        lastPolyAddRef.current = { time: Date.now(), clientX: e.clientX, clientY: e.clientY };
+      }
       return;
     }
     if (tool === 'select' && gate?.type === 'polygon' && e.shiftKey && handle < 0) {
@@ -512,26 +616,34 @@ export function GateOverlay({
       if (sib) s.select(sib.id, s.gates, current);
       return;
     }
-    if (moveBody) setDraggingBody(true);
     lastDragGatesRef.current = null;
-    if (!drag.current) activeGateDrags++;
+    activeGateDrags++;
     drag.current = {
       from,
       fromSaved: map(from, true),
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      pointerType: e.pointerType || 'mouse',
+      dragStarted: tool !== 'select',
       index,
       moveBody,
       before: s.gates,
       originStudy: s.study,
       originIndex: s.index,
-      gate,
+      gate: tool === 'select' ? gate : undefined,
       pointerId: e.pointerId,
       el: e.currentTarget,
     };
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      /* Synthetic or non-capturable pointer event */
+    }
   }
   function update(e: PointerEvent<HTMLDivElement>, end = false) {
     const d = drag.current;
     if (!s) return;
+    if (d && e.pointerId !== d.pointerId) return;
     const p = position(e);
     setHoverPt(p);
     if (!d) {
@@ -546,12 +658,19 @@ export function GateOverlay({
       }
       return;
     }
-    if (d.gate && p[0] === d.from[0] && p[1] === d.from[1] && d.before === s.gates) {
-      if (end) cancelDrag(false);
-      return;
+    const isExistingEdit = d.moveBody || d.index >= 0;
+    if (isExistingEdit && !d.dragStarted) {
+      const threshold = d.pointerType === 'touch' ? 6 : 4;
+      const dist = Math.hypot(e.clientX - d.startClientX, e.clientY - d.startClientY);
+      if (dist < threshold) {
+        if (end) cancelDrag(false);
+        return;
+      }
+      d.dragStarted = true;
+      if (d.moveBody) setDraggingBody(true);
     }
     if (d.moveBody && d.gate) {
-      const nextShape = translateGate(d.gate, d.fromSaved, map(p, true));
+      const nextShape = translateGate(d.gate, d.fromSaved, map(p, true), viewBoundsInSaved(map));
       d.liveGate = nextShape;
       lastDragGatesRef.current = s.edit(nextShape, end, d.before);
     } else if (d.index >= 0 && d.gate) {
@@ -591,7 +710,7 @@ export function GateOverlay({
         .sort((a, b) => s.gates.findIndex((x) => x.id === a.g.id) - s.gates.findIndex((x) => x.id === b.g.id))
     : [];
 
-  const isDragActive = !!drag.current?.gate && !!hoverPt;
+  const isDragActive = !!drag.current?.gate && !!drag.current.dragStarted && !!hoverPt;
   const dragGate = drag.current?.liveGate ?? gate;
 
   return (
@@ -627,8 +746,11 @@ export function GateOverlay({
           setHoverSiblingId(null);
         }
       }}
-      onPointerCancel={() => {
-        cancelDrag(true);
+      onPointerCancel={(e) => {
+        if (!drag.current || e.pointerId === drag.current.pointerId || e.pointerId === 0) cancelDrag(true);
+      }}
+      onLostPointerCapture={(e) => {
+        if (drag.current && e.pointerId === drag.current.pointerId) cancelDrag(true);
       }}
       onDoubleClick={(e) => {
         if (s && tool === 'select') {
@@ -655,9 +777,22 @@ export function GateOverlay({
           if (sib) s.drillGate(sib.id);
         }
         if (tool === 'polygon' && points.length >= 3) {
-          s?.add(shape(points[0], points[1]));
+          let finalPoints = points;
+          const lastAdd = lastPolyAddRef.current;
+          if (
+            finalPoints.length >= 4 &&
+            lastAdd &&
+            Date.now() - lastAdd.time < 350 &&
+            Math.hypot(e.clientX - lastAdd.clientX, e.clientY - lastAdd.clientY) < 8
+          ) {
+            finalPoints = finalPoints.slice(0, -1);
+          }
+          const poly = shape(finalPoints[0], finalPoints[1]);
+          if (poly.type === 'polygon') poly.vertices = finalPoints;
+          s?.add(poly);
           setPoints([]);
           setHoverPt(null);
+          lastPolyAddRef.current = null;
         }
       }}
     >
@@ -665,16 +800,16 @@ export function GateOverlay({
         viewBox="0 0 1000 1000"
         preserveAspectRatio="none"
         className="absolute inset-0 w-full h-full"
-        style={changed || siblings.length ? { clipPath: 'inset(-2px)' } : undefined}
+        style={{ clipPath: 'inset(-2px)' }}
       >
         {hoverPt && s && !drag.current && (
           <g className="crosshair">
             <line x1={hoverPt[0] * 1000} x2={hoverPt[0] * 1000} y1={0} y2={1000} />
-            <line x1={0} x2={1000} y1={(1 - hoverPt[1]) * 1000} y2={(1 - hoverPt[1]) * 1000} />
+            {!hist && <line x1={0} x2={1000} y1={(1 - hoverPt[1]) * 1000} y2={(1 - hoverPt[1]) * 1000} />}
           </g>
         )}
         {siblings.map((sib) => {
-          const sibProj = projection(sib, s ? viewFor(s.data, sib) : saved, current);
+          const sibProj = projection(sib, ds ? viewFor(ds, sib) : saved, current);
           return (
             <g
               key={sib.id}
@@ -738,22 +873,24 @@ export function GateOverlay({
         tool === 'select' &&
         handles(gate)
           .map((p) => map(p))
-          .map(([x, y], i) => (
-            <span
-              className={gate.type === 'ellipse' && i === 3 ? 'handle rotateHandle' : 'handle'}
-              title={
-                gate.type === 'ellipse' && i === 3
-                  ? 'Rotate ellipse'
-                  : gate.type === 'polygon'
-                    ? 'Alt-click to remove · Shift-click edge to insert'
-                    : undefined
-              }
-              data-testid="gate-handle"
-              key={i}
-              data-index={i}
-              style={{ left: x * 100 + '%', bottom: y * 100 + '%', cursor: handleCursor(gate, i) }}
-            />
-          ))}
+          .map(([x, y], i) =>
+            Number.isFinite(x) && Number.isFinite(y) && x >= -0.02 && x <= 1.02 && y >= -0.02 && y <= 1.02 ? (
+              <span
+                className={gate.type === 'ellipse' && i === 3 ? 'handle rotateHandle' : 'handle'}
+                title={
+                  gate.type === 'ellipse' && i === 3
+                    ? 'Rotate ellipse'
+                    : gate.type === 'polygon'
+                      ? 'Alt-click to remove · Shift-click edge to insert'
+                      : undefined
+                }
+                data-testid="gate-handle"
+                key={i}
+                data-index={i}
+                style={{ left: x * 100 + '%', bottom: y * 100 + '%', cursor: handleCursor(gate, i) }}
+              />
+            ) : null,
+          )}
       {points.map(([x, y], i) => (
         <span
           className={'handle' + (i === 0 && snapPolyClose ? ' snapClose' : '')}
@@ -773,15 +910,18 @@ export function GateOverlay({
           <code>
             {pct(s.count(dragGate.id), s.count(parentId))} · {num(s.count(dragGate.id))}
             {dragGate.type === 'ellipse' && drag.current?.index === 3
-              ? ' · ' + Math.round((-180 * dragGate.angleRad) / Math.PI) + '°'
+              ? ' · ' + Math.round((180 * dragGate.angleRad) / Math.PI) + '°'
               : ''}
           </code>
         </div>
       )}
       {!drag.current && hoverPt && s && (
-        <code className="cursorCoords">
-          {fmtCoord(inverseTransformValue(hoverPt[0], current.tx))} ×{' '}
-          {fmtCoord(inverseTransformValue(hoverPt[1], current.ty))}
+        <code className={'cursorCoords' + (gate?.type === 'quadrant' ? ' quad-active' : '')}>
+          {hist
+            ? fmtCoord(safeInverse(hoverPt[0], current.tx))
+            : fmtCoord(safeInverse(hoverPt[0], current.tx)) +
+              ' × ' +
+              fmtCoord(safeInverse(hoverPt[1], current.ty))}
         </code>
       )}
     </div>

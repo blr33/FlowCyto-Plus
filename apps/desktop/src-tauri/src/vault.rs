@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
@@ -11,6 +11,11 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 pub const MAX_FCS_PAR: usize = 4096;
 pub const MAX_FCS_TEXT_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_FCS_STREAM_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_WORKSPACE_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_VAULT_READ_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_VAULT_WALK_DEPTH: usize = 16;
+pub const MAX_VAULT_WALK_ENTRIES: usize = 10_000;
 
 fn validate_workspace_extension(path: &Path) -> Result<(), VaultError> {
     let file_name = path
@@ -18,14 +23,16 @@ fn validate_workspace_extension(path: &Path) -> Result<(), VaultError> {
         .and_then(|s| s.to_str())
         .ok_or_else(|| {
             VaultError::InvalidPath(format!(
-                "workspace file must end with .flowcyto.json: {}",
+                "workspace file must end with .flowcyto.json or .flowcyto: {}",
                 path.display()
             ))
         })?;
     let lower = file_name.to_ascii_lowercase();
-    if !lower.ends_with(".flowcyto.json") || lower == ".flowcyto.json" {
+    let is_valid = (lower.ends_with(".flowcyto.json") && lower != ".flowcyto.json")
+        || (lower.ends_with(".flowcyto") && lower != ".flowcyto");
+    if !is_valid {
         return Err(VaultError::InvalidPath(format!(
-            "workspace file must end with .flowcyto.json: {}",
+            "workspace file must end with .flowcyto.json or .flowcyto: {}",
             path.display()
         )));
     }
@@ -65,6 +72,7 @@ pub struct FcsStreamHeader {
     pub channel_count: usize,
     pub channel_names: Vec<String>,
     pub channel_stains: Vec<Option<String>>,
+    pub channel_ranges: Vec<f64>,
     pub little_endian: bool,
     pub data_start: u64,
     pub data_end: u64,
@@ -80,6 +88,168 @@ pub struct FcsStreamReader {
 }
 
 impl FcsStreamReader {
+    /// Opens an `.fcs` file at `path` for streaming chunked float32 reads, validating regular-file
+    /// metadata, header/TEXT/STEXT bounds, `$MODE=L`, `$DATATYPE=F`, `$PnB=32`, `$BYTEORD`, and
+    /// strict non-zero `$BEGINDATA` resolution.
+    pub(crate) fn open_file(path: &Path) -> Result<Self, VaultError> {
+        let file = File::open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(VaultError::InvalidPath(format!(
+                "FCS path is not a regular file: {}",
+                path.display()
+            )));
+        }
+        let file_len = meta.len();
+        if file_len < 58 {
+            return Err(VaultError::FcsFormat(
+                "file is shorter than 58-byte FCS header".to_string(),
+            ));
+        }
+
+        let mut reader = BufReader::new(file);
+        let mut header_bytes = [0u8; 58];
+        reader.read_exact(&mut header_bytes)?;
+
+        let version = std::str::from_utf8(&header_bytes[0..6])
+            .map_err(|_| VaultError::FcsFormat("non-UTF8 FCS version header".to_string()))?
+            .trim()
+            .to_string();
+        if !is_supported_fcs_version(&version) {
+            return Err(VaultError::FcsFormat(format!(
+                "unexpected FCS version magic: {version}"
+            )));
+        }
+
+        let text_start = parse_header_offset_u64(&header_bytes[10..18])?;
+        let text_end = parse_header_offset_u64(&header_bytes[18..26])?;
+        let header_data_start = parse_header_offset_u64(&header_bytes[26..34])?;
+        let header_data_end = parse_header_offset_u64(&header_bytes[34..42])?;
+
+        if text_start < 58 || text_end < text_start || text_end >= file_len {
+            return Err(VaultError::FcsFormat(
+                "invalid TEXT segment bounds".to_string(),
+            ));
+        }
+
+        let text_len_u64 = (text_end - text_start)
+            .checked_add(1)
+            .ok_or_else(|| VaultError::FcsFormat("TEXT segment length overflow".to_string()))?;
+        if text_len_u64 > MAX_FCS_TEXT_BYTES {
+            return Err(VaultError::FcsFormat(format!(
+                "TEXT segment exceeds maximum allowed size of {MAX_FCS_TEXT_BYTES} bytes"
+            )));
+        }
+        let text_len = usize::try_from(text_len_u64)
+            .map_err(|_| VaultError::FcsFormat("TEXT segment length overflow".to_string()))?;
+        let mut text_buf = vec![0u8; text_len];
+        reader.seek(SeekFrom::Start(text_start))?;
+        reader.read_exact(&mut text_buf)?;
+
+        let mut keywords = parse_fcs_text_keywords(&text_buf)?;
+
+        // Parse and merge Supplemental TEXT ($BEGINSTEXT / $ENDSTEXT) if present.
+        let stext_bounds = resolve_stext_bounds(&keywords, file_len)?;
+        if let Some((st_start, st_end)) = stext_bounds {
+            let st_len_u64 = (st_end - st_start)
+                .checked_add(1)
+                .ok_or_else(|| VaultError::FcsFormat("STEXT segment length overflow".to_string()))?;
+            let st_len = usize::try_from(st_len_u64)
+                .map_err(|_| VaultError::FcsFormat("STEXT segment length overflow".to_string()))?;
+            let mut st_buf = vec![0u8; st_len];
+            reader.seek(SeekFrom::Start(st_start))?;
+            reader.read_exact(&mut st_buf)?;
+            let supp = parse_fcs_text_keywords(&st_buf)?;
+            for (k, v) in supp {
+                keywords.insert(k, v);
+            }
+        }
+
+        let datatype = keywords
+            .get("$DATATYPE")
+            .map(|s| s.trim().to_ascii_uppercase())
+            .unwrap_or_default();
+        if datatype != "F" {
+            return Err(VaultError::FcsFormat(format!(
+                "streaming reader supports float32 ($DATATYPE=F), got '{datatype}'"
+            )));
+        }
+
+        let mode = keywords
+            .get("$MODE")
+            .map(|s| s.trim().to_ascii_uppercase())
+            .unwrap_or_else(|| "L".to_string());
+        if mode != "L" {
+            return Err(VaultError::FcsFormat(format!(
+                "unsupported $MODE '{mode}', expected listmode 'L'"
+            )));
+        }
+
+        let par: usize = keywords
+            .get("$PAR")
+            .ok_or_else(|| VaultError::FcsFormat("missing $PAR keyword".to_string()))?
+            .trim()
+            .parse()
+            .map_err(|_| VaultError::FcsFormat("invalid $PAR".to_string()))?;
+        if par == 0 || par > MAX_FCS_PAR {
+            return Err(VaultError::FcsFormat(format!(
+                "$PAR must be in 1..={MAX_FCS_PAR}, got {par}"
+            )));
+        }
+
+        let tot: usize = keywords
+            .get("$TOT")
+            .ok_or_else(|| VaultError::FcsFormat("missing $TOT keyword".to_string()))?
+            .trim()
+            .parse()
+            .map_err(|_| VaultError::FcsFormat("invalid $TOT".to_string()))?;
+
+        let little_endian = parse_fcs_byte_order(&keywords)?;
+        let channels_meta = validate_fcs_float32_channels(&keywords, par)?;
+
+        let (data_start, data_end, _expected_bytes) = resolve_fcs_data_bounds(
+            header_data_start,
+            header_data_end,
+            text_start,
+            text_end,
+            stext_bounds,
+            &keywords,
+            tot,
+            par,
+            file_len,
+        )?;
+
+        let mut channel_names = Vec::with_capacity(par);
+        let mut channel_stains = Vec::with_capacity(par);
+        let mut channel_ranges = Vec::with_capacity(par);
+        for (name, stain, range) in channels_meta {
+            channel_names.push(name);
+            channel_stains.push(stain);
+            channel_ranges.push(range);
+        }
+
+        if tot > 0 {
+            reader.seek(SeekFrom::Start(data_start))?;
+        }
+
+        Ok(FcsStreamReader {
+            reader,
+            header: FcsStreamHeader {
+                version,
+                event_count: tot,
+                channel_count: par,
+                channel_names,
+                channel_stains,
+                channel_ranges,
+                little_endian,
+                data_start,
+                data_end,
+                keywords,
+            },
+            events_read: 0,
+        })
+    }
+
     pub fn header(&self) -> &FcsStreamHeader {
         &self.header
     }
@@ -92,7 +262,8 @@ impl FcsStreamReader {
         self.header.event_count.saturating_sub(self.events_read)
     }
 
-    /// Reads up to `max_events` events into columnar `Vec<Vec<f32>>` (`channel_count` columns).
+    /// Reads up to `max_events` events into columnar `Vec<Vec<f32>>` (`channel_count` columns),
+    /// bounded to at most `MAX_FCS_STREAM_CHUNK_BYTES` (16 MiB) of raw event data per chunk.
     /// Returns `Ok(None)` when EOF is reached.
     pub fn read_chunk_columnar(
         &mut self,
@@ -109,11 +280,17 @@ impl FcsStreamReader {
             return Ok(None);
         }
 
-        let to_read = remaining.min(max_events);
         let par = self.header.channel_count;
+        let stride = par
+            .checked_mul(4)
+            .ok_or_else(|| VaultError::FcsFormat("stride byte size overflow".to_string()))?;
+        if stride == 0 {
+            return Err(VaultError::FcsFormat("invalid zero channel count".to_string()));
+        }
+        let max_events_by_bytes = (MAX_FCS_STREAM_CHUNK_BYTES / stride).max(1);
+        let to_read = remaining.min(max_events).min(max_events_by_bytes);
         let byte_count = to_read
-            .checked_mul(par)
-            .and_then(|n| n.checked_mul(4))
+            .checked_mul(stride)
             .ok_or_else(|| VaultError::FcsFormat("chunk byte size overflow".to_string()))?;
 
         let mut buf = vec![0u8; byte_count];
@@ -299,38 +476,45 @@ impl WorkspaceVault {
             .ok_or_else(|| VaultError::InvalidPath("invalid target file name".to_string()))?;
 
         let pid = std::process::id();
-        let tmp_path = loop {
+        let (tmp_path, mut file) = loop {
             let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
             let candidate = canon_parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
-            if !candidate.exists() {
-                break candidate;
+            match fs::symlink_metadata(&candidate) {
+                Ok(_) => continue,
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(VaultError::Io(e)),
+            }
+            match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+                Ok(f) => break (candidate, f),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(VaultError::Io(e)),
             }
         };
 
         let write_result = (|| -> Result<(), VaultError> {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
             file.write_all(bytes)?;
+            file.flush()?;
             file.sync_all()?;
             Ok(())
         })();
+        drop(file);
 
         if let Err(err) = write_result {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
         }
 
-        if let Err(err) = fs::rename(&tmp_path, &target) {
+        let final_target = canon_parent.join(file_name);
+        if let Err(err) = fs::rename(&tmp_path, &final_target) {
             let _ = fs::remove_file(&tmp_path);
             return Err(VaultError::Io(err));
         }
 
-        Ok(target)
+        Ok(final_target)
     }
 
-    /// Reads and parses a `.flowcyto.json` workspace file inside the vault.
+    /// Reads and parses a `.flowcyto.json` or `.flowcyto` workspace file inside the vault
+    /// (bounded to `MAX_WORKSPACE_BYTES` and verified to be a regular file).
     pub fn read_workspace(
         &self,
         rel_path: impl AsRef<Path>,
@@ -343,12 +527,14 @@ impl WorkspaceVault {
                 rel_path.as_ref().display().to_string(),
             ));
         }
-        let raw = fs::read_to_string(&target)?;
+        let bytes = read_bounded_regular_file(&target, MAX_WORKSPACE_BYTES)?;
+        let raw = String::from_utf8(bytes)
+            .map_err(|_| VaultError::InvalidPath("workspace file is not valid UTF-8".to_string()))?;
         let parsed: serde_json::Value = serde_json::from_str(&raw)?;
         Ok(parsed)
     }
 
-    /// Serializes and atomically writes a `.flowcyto.json` workspace file inside the vault.
+    /// Serializes and atomically writes a `.flowcyto.json` or `.flowcyto` workspace file inside the vault.
     pub fn write_workspace(
         &self,
         rel_path: impl AsRef<Path>,
@@ -362,7 +548,7 @@ impl WorkspaceVault {
         self.write_bytes_atomic(rel_path, serialized.as_bytes())
     }
 
-    /// Reads raw bytes from a contained file in the vault.
+    /// Reads raw bytes from a contained regular file in the vault (bounded to `MAX_VAULT_READ_BYTES`).
     pub fn read_bytes(&self, rel_path: impl AsRef<Path>) -> Result<Vec<u8>, VaultError> {
         let target = self.resolve_contained(rel_path.as_ref())?;
         if !target.exists() {
@@ -370,14 +556,14 @@ impl WorkspaceVault {
                 rel_path.as_ref().display().to_string(),
             ));
         }
-        Ok(fs::read(target)?)
+        read_bounded_regular_file(&target, MAX_VAULT_READ_BYTES)
     }
 
     /// Recursively lists cytometry files (`.fcs`, `.lmd`, `.acs`) contained inside the vault.
     pub fn list_fcs_files(&self) -> Result<Vec<VaultFileEntry>, VaultError> {
         let mut entries = Vec::new();
         let mut visited_dirs = HashSet::new();
-        self.walk_cytometry_files(&self.root, &mut visited_dirs, &mut entries)?;
+        self.walk_cytometry_files(&self.root, 0, &mut visited_dirs, &mut entries)?;
         entries.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
         Ok(entries)
     }
@@ -385,9 +571,14 @@ impl WorkspaceVault {
     fn walk_cytometry_files(
         &self,
         dir: &Path,
+        depth: usize,
         visited_dirs: &mut HashSet<PathBuf>,
         out: &mut Vec<VaultFileEntry>,
     ) -> Result<(), VaultError> {
+        if depth > MAX_VAULT_WALK_DEPTH || out.len() >= MAX_VAULT_WALK_ENTRIES {
+            return Ok(());
+        }
+
         let canon_dir = match fs::canonicalize(dir) {
             Ok(p) if p.starts_with(&self.root) => p,
             _ => return Ok(()),
@@ -396,8 +587,21 @@ impl WorkspaceVault {
             return Ok(());
         }
 
-        for entry_res in fs::read_dir(dir)? {
-            let entry = entry_res?;
+        let read_dir = match fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => return Ok(()),
+            Err(_) if depth > 0 => return Ok(()),
+            Err(e) => return Err(VaultError::Io(e)),
+        };
+
+        for entry_res in read_dir {
+            if out.len() >= MAX_VAULT_WALK_ENTRIES {
+                break;
+            }
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
             let file_name = entry.file_name();
             let name_str = file_name.to_string_lossy();
             if name_str.starts_with('.') {
@@ -416,7 +620,7 @@ impl WorkspaceVault {
             };
 
             if meta.is_dir() {
-                self.walk_cytometry_files(&canon, visited_dirs, out)?;
+                self.walk_cytometry_files(&canon, depth + 1, visited_dirs, out)?;
             } else if meta.is_file() {
                 let ext = path
                     .extension()
@@ -456,197 +660,364 @@ impl WorkspaceVault {
                 rel_path.as_ref().display().to_string(),
             ));
         }
-
-        let file = File::open(&target)?;
-        let file_len = file.metadata()?.len();
-        if file_len < 58 {
-            return Err(VaultError::FcsFormat(
-                "file is shorter than 58-byte FCS header".to_string(),
-            ));
-        }
-
-        let mut reader = BufReader::new(file);
-        let mut header_bytes = [0u8; 58];
-        reader.read_exact(&mut header_bytes)?;
-
-        let version = std::str::from_utf8(&header_bytes[0..6])
-            .map_err(|_| VaultError::FcsFormat("non-UTF8 FCS version header".to_string()))?
-            .trim()
-            .to_string();
-        if !version.starts_with("FCS") {
-            return Err(VaultError::FcsFormat(format!(
-                "unexpected magic header: {version}"
-            )));
-        }
-
-        let parse_offset = |slice: &[u8]| -> Result<u64, VaultError> {
-            let s = std::str::from_utf8(slice)
-                .map_err(|_| VaultError::FcsFormat("invalid ASCII offset in header".to_string()))?
-                .trim();
-            if s.is_empty() {
-                return Ok(0);
-            }
-            s.parse::<u64>()
-                .map_err(|_| VaultError::FcsFormat(format!("invalid numeric offset: {s}")))
-        };
-
-        let text_start = parse_offset(&header_bytes[10..18])?;
-        let text_end = parse_offset(&header_bytes[18..26])?;
-        let header_data_start = parse_offset(&header_bytes[26..34])?;
-        let header_data_end = parse_offset(&header_bytes[34..42])?;
-
-        if text_end < text_start || text_end >= file_len {
-            return Err(VaultError::FcsFormat(
-                "invalid TEXT segment bounds".to_string(),
-            ));
-        }
-
-        let text_len_u64 = (text_end - text_start)
-            .checked_add(1)
-            .ok_or_else(|| VaultError::FcsFormat("TEXT segment length overflow".to_string()))?;
-        if text_len_u64 > MAX_FCS_TEXT_BYTES {
-            return Err(VaultError::FcsFormat(format!(
-                "TEXT segment exceeds maximum allowed size of {MAX_FCS_TEXT_BYTES} bytes"
-            )));
-        }
-        let text_len = usize::try_from(text_len_u64)
-            .map_err(|_| VaultError::FcsFormat("TEXT segment length overflow".to_string()))?;
-        let mut text_buf = vec![0u8; text_len];
-        reader.seek(SeekFrom::Start(text_start))?;
-        reader.read_exact(&mut text_buf)?;
-
-        let keywords = parse_fcs_text_keywords(&text_buf)?;
-
-        let datatype = keywords
-            .get("$DATATYPE")
-            .map(|s| s.trim().to_ascii_uppercase())
-            .unwrap_or_default();
-        if datatype != "F" {
-            return Err(VaultError::FcsFormat(format!(
-                "streaming reader supports float32 ($DATATYPE=F), got '{datatype}'"
-            )));
-        }
-
-        let par: usize = keywords
-            .get("$PAR")
-            .ok_or_else(|| VaultError::FcsFormat("missing $PAR keyword".to_string()))?
-            .trim()
-            .parse()
-            .map_err(|_| VaultError::FcsFormat("invalid $PAR".to_string()))?;
-        if par == 0 || par > MAX_FCS_PAR {
-            return Err(VaultError::FcsFormat(format!(
-                "$PAR must be in 1..={MAX_FCS_PAR}, got {par}"
-            )));
-        }
-
-        let tot: usize = keywords
-            .get("$TOT")
-            .ok_or_else(|| VaultError::FcsFormat("missing $TOT keyword".to_string()))?
-            .trim()
-            .parse()
-            .map_err(|_| VaultError::FcsFormat("invalid $TOT".to_string()))?;
-
-        let byteord = keywords
-            .get("$BYTEORD")
-            .map(|s| s.trim())
-            .unwrap_or("1,2,3,4");
-        let little_endian = match byteord {
-            "1,2,3,4" => true,
-            "4,3,2,1" => false,
-            other => {
-                return Err(VaultError::FcsFormat(format!(
-                    "unsupported $BYTEORD: {other}"
-                )));
-            }
-        };
-
-        let data_start = if header_data_start > 0 {
-            header_data_start
-        } else {
-            keywords
-                .get("$BEGINDATA")
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .unwrap_or(0)
-        };
-        let data_end = if header_data_end > 0 {
-            header_data_end
-        } else {
-            keywords
-                .get("$ENDDATA")
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .unwrap_or(0)
-        };
-
-        let expected_bytes = (tot as u64)
-            .checked_mul(par as u64)
-            .and_then(|n| n.checked_mul(4))
-            .ok_or_else(|| VaultError::FcsFormat("DATA size overflow".to_string()))?;
-
-        let data_end_exclusive = data_start
-            .checked_add(expected_bytes)
-            .ok_or_else(|| VaultError::FcsFormat("DATA offset overflow".to_string()))?;
-
-        if data_end_exclusive > file_len {
-            return Err(VaultError::FcsFormat(
-                "FCS DATA segment truncated before $TOT events".to_string(),
-            ));
-        }
-
-        let mut channel_names = Vec::with_capacity(par);
-        let mut channel_stains = Vec::with_capacity(par);
-        for i in 1..=par {
-            let name = keywords
-                .get(&format!("$P{i}N"))
-                .cloned()
-                .unwrap_or_else(|| format!("P{i}"));
-            let stain = keywords.get(&format!("$P{i}S")).cloned();
-            channel_names.push(name);
-            channel_stains.push(stain);
-        }
-
-        reader.seek(SeekFrom::Start(data_start))?;
-
-        Ok(FcsStreamReader {
-            reader,
-            header: FcsStreamHeader {
-                version,
-                event_count: tot,
-                channel_count: par,
-                channel_names,
-                channel_stains,
-                little_endian,
-                data_start,
-                data_end,
-                keywords,
-            },
-            events_read: 0,
-        })
+        FcsStreamReader::open_file(&target)
     }
 }
 
-/// Parses an FCS TEXT segment respecting arbitrary single-byte delimiters and doubled-delimiter escaping.
+pub(crate) fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, VaultError> {
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(VaultError::InvalidPath(format!(
+            "path is not a regular file: {}",
+            path.display()
+        )));
+    }
+    if meta.len() > max_bytes {
+        return Err(VaultError::InvalidPath(format!(
+            "file exceeds maximum allowed size of {max_bytes} bytes (got {} bytes)",
+            meta.len()
+        )));
+    }
+    let cap = usize::try_from(meta.len().min(max_bytes)).unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap);
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    limited.read_to_end(&mut buf)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(VaultError::InvalidPath(format!(
+            "file exceeds maximum allowed size of {max_bytes} bytes"
+        )));
+    }
+    Ok(buf)
+}
+
+pub(crate) fn is_supported_fcs_version(version: &str) -> bool {
+    matches!(version, "FCS2.0" | "FCS3.0" | "FCS3.1" | "FCS3.2")
+}
+
+pub(crate) fn parse_header_offset_u64(slice: &[u8]) -> Result<u64, VaultError> {
+    let s = std::str::from_utf8(slice)
+        .map_err(|_| VaultError::FcsFormat("invalid ASCII offset in header".to_string()))?
+        .trim();
+    if s.is_empty() {
+        return Ok(0);
+    }
+    s.parse::<u64>()
+        .map_err(|_| VaultError::FcsFormat(format!("invalid numeric offset: {s}")))
+}
+
+pub(crate) fn resolve_stext_bounds(
+    keywords: &BTreeMap<String, String>,
+    file_len: u64,
+) -> Result<Option<(u64, u64)>, VaultError> {
+    let begin_stext = keywords
+        .get("$BEGINSTEXT")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let end_stext = keywords
+        .get("$ENDSTEXT")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+
+    if begin_stext == 0 && end_stext == 0 {
+        return Ok(None);
+    }
+    if begin_stext < 58 || end_stext < begin_stext || end_stext >= file_len {
+        return Err(VaultError::FcsFormat(format!(
+            "invalid STEXT segment bounds [{begin_stext}, {end_stext}] for file length {file_len}"
+        )));
+    }
+    let stext_len = (end_stext - begin_stext)
+        .checked_add(1)
+        .ok_or_else(|| VaultError::FcsFormat("STEXT segment length overflow".to_string()))?;
+    if stext_len > MAX_FCS_TEXT_BYTES {
+        return Err(VaultError::FcsFormat(format!(
+            "STEXT segment exceeds maximum allowed size of {MAX_FCS_TEXT_BYTES} bytes"
+        )));
+    }
+    Ok(Some((begin_stext, end_stext)))
+}
+
+pub(crate) fn parse_fcs_byte_order(keywords: &BTreeMap<String, String>) -> Result<bool, VaultError> {
+    let raw = keywords
+        .get("$BYTEORD")
+        .map(|s| s.as_str())
+        .unwrap_or("1,2,3,4");
+    let compact: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    match compact.as_str() {
+        "1,2,3,4" => Ok(true),
+        "4,3,2,1" => Ok(false),
+        other => Err(VaultError::FcsFormat(format!(
+            "unsupported $BYTEORD: '{other}'"
+        ))),
+    }
+}
+
+pub(crate) fn validate_fcs_float32_channels(
+    keywords: &BTreeMap<String, String>,
+    par: usize,
+) -> Result<Vec<(String, Option<String>, f64)>, VaultError> {
+    let mut channels = Vec::with_capacity(par);
+    for i in 1..=par {
+        if let Some(bits_raw) = keywords.get(&format!("$P{i}B")) {
+            let bits: usize = bits_raw.trim().parse().map_err(|_| {
+                VaultError::FcsFormat(format!("invalid $P{i}B='{}' for $DATATYPE=F", bits_raw.trim()))
+            })?;
+            if bits != 32 {
+                return Err(VaultError::FcsFormat(format!(
+                    "unsupported $P{i}B='{bits}' for $DATATYPE=F (expected 32)"
+                )));
+            }
+        }
+        let name = keywords
+            .get(&format!("$P{i}N"))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("P{i}"));
+        let stain = keywords
+            .get(&format!("$P{i}S"))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let range = keywords
+            .get(&format!("$P{i}R"))
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|r| r.is_finite() && *r > 0.0)
+            .unwrap_or(262_144.0);
+        channels.push((name, stain, range));
+    }
+    Ok(channels)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_fcs_data_bounds(
+    header_data_start: u64,
+    header_data_end: u64,
+    text_start: u64,
+    text_end: u64,
+    stext_bounds: Option<(u64, u64)>,
+    keywords: &BTreeMap<String, String>,
+    tot: usize,
+    par: usize,
+    file_len: u64,
+) -> Result<(u64, u64, u64), VaultError> {
+    let kw_data_start = keywords
+        .get("$BEGINDATA")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let kw_data_end = keywords
+        .get("$ENDDATA")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+
+    // FCS 3.1 §3.2.15: when header offsets are 0 or 99999999 sentinel (or $ENDDATA exceeds header),
+    // resolve DATA bounds from $BEGINDATA / $ENDDATA keywords.
+    let prefer_kw = header_data_start == 0
+        || header_data_end == 0
+        || header_data_start == 99_999_999
+        || header_data_end == 99_999_999
+        || (kw_data_end > 0 && kw_data_end > header_data_end);
+
+    let data_start = if prefer_kw && kw_data_start > 0 {
+        kw_data_start
+    } else if header_data_start > 0 && header_data_start != 99_999_999 {
+        header_data_start
+    } else {
+        kw_data_start
+    };
+    let data_end = if prefer_kw && kw_data_end > 0 {
+        kw_data_end
+    } else if header_data_end > 0 && header_data_end != 99_999_999 {
+        header_data_end
+    } else {
+        kw_data_end
+    };
+
+    let expected_bytes = (tot as u64)
+        .checked_mul(par as u64)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| VaultError::FcsFormat("DATA size overflow".to_string()))?;
+
+    if tot == 0 {
+        if data_start > 0 && data_start < 58 {
+            return Err(VaultError::FcsFormat(format!(
+                "invalid FCS DATA start offset {data_start}: overlaps 58-byte FCS header"
+            )));
+        }
+        return Ok((data_start, data_end, 0));
+    }
+
+    if data_start == 0 {
+        return Err(VaultError::FcsFormat(
+            "invalid FCS DATA start offset 0: $BEGINDATA must be > 0 when $TOT > 0".to_string(),
+        ));
+    }
+    if data_start < 58 {
+        return Err(VaultError::FcsFormat(format!(
+            "invalid FCS DATA start offset {data_start}: overlaps 58-byte FCS header"
+        )));
+    }
+
+    let data_end_exclusive = data_start
+        .checked_add(expected_bytes)
+        .ok_or_else(|| VaultError::FcsFormat("DATA offset overflow".to_string()))?;
+
+    let text_end_excl = text_end
+        .checked_add(1)
+        .ok_or_else(|| VaultError::FcsFormat("TEXT end offset overflow".to_string()))?;
+    if data_start < text_end_excl && data_end_exclusive > text_start {
+        return Err(VaultError::FcsFormat(format!(
+            "FCS DATA segment [{data_start}, {data_end_exclusive}) overlaps primary TEXT segment [{text_start}, {text_end_excl})"
+        )));
+    }
+    if let Some((st_start, st_end)) = stext_bounds {
+        let st_end_excl = st_end
+            .checked_add(1)
+            .ok_or_else(|| VaultError::FcsFormat("STEXT end offset overflow".to_string()))?;
+        if data_start < st_end_excl && data_end_exclusive > st_start {
+            return Err(VaultError::FcsFormat(format!(
+                "FCS DATA segment [{data_start}, {data_end_exclusive}) overlaps STEXT segment [{st_start}, {st_end_excl})"
+            )));
+        }
+    }
+
+    if data_end_exclusive > file_len {
+        return Err(VaultError::FcsFormat(format!(
+            "FCS DATA segment truncated: need {data_end_exclusive} bytes, file has {file_len}"
+        )));
+    }
+
+    if data_end > 0 {
+        if data_end < data_start {
+            return Err(VaultError::FcsFormat(format!(
+                "invalid FCS DATA offsets [{data_start}, {data_end}]"
+            )));
+        }
+        let declared_end_excl = data_end
+            .checked_add(1)
+            .ok_or_else(|| VaultError::FcsFormat("DATA end offset overflow".to_string()))?;
+        let effective_end_excl = if declared_end_excl == file_len.saturating_add(1)
+            && file_len.saturating_sub(data_start) >= expected_bytes
+        {
+            // Tolerate off-by-1 exclusive $ENDDATA == file_len emitted by some cytometers.
+            file_len
+        } else if declared_end_excl > file_len {
+            return Err(VaultError::FcsFormat(format!(
+                "FCS DATA segment truncated: declared end {declared_end_excl} exceeds file length {file_len}"
+            )));
+        } else {
+            declared_end_excl
+        };
+        if effective_end_excl.saturating_sub(data_start) < expected_bytes {
+            return Err(VaultError::FcsFormat(format!(
+                "FCS DATA segment truncated: declared byte span {} < required {expected_bytes}",
+                effective_end_excl.saturating_sub(data_start)
+            )));
+        }
+    }
+
+    Ok((data_start, data_end, expected_bytes))
+}
+
+/// Decodes FCS TEXT bytes as strict UTF-8 first, falling back to Windows-1252 / Latin-1
+/// so real-world cytometer keywords (`µL`, `°C`, `±`, accented names) are preserved.
+fn decode_fcs_text_bytes(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    const CP1252_80_9F: [char; 32] = [
+        '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+        '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}', '\u{017D}', '\u{008F}',
+        '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+        '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
+    ];
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if (0x80..=0x9F).contains(&b) {
+            out.push(CP1252_80_9F[(b - 0x80) as usize]);
+        } else {
+            out.push(b as char);
+        }
+    }
+    out
+}
+
+/// Parses an FCS TEXT segment respecting arbitrary single-byte ASCII delimiters (1..=127),
+/// doubled-delimiter escaping, empty keyword values (`/$P1S//$P2N/`), leading-delimiter values
+/// (`/$FIL///data//a.fcs/`), and Windows-1252/Latin-1 fallback decoding.
 pub(crate) fn parse_fcs_text_keywords(text: &[u8]) -> Result<BTreeMap<String, String>, VaultError> {
-    if text.is_empty() {
-        return Err(VaultError::FcsFormat("empty TEXT segment".to_string()));
+    if text.len() < 2 {
+        return Err(VaultError::FcsFormat("empty or truncated TEXT segment".to_string()));
     }
     let delimiter = text[0];
+    if delimiter == 0 || delimiter > 127 {
+        return Err(VaultError::FcsFormat(format!(
+            "invalid FCS TEXT delimiter byte {delimiter}: must be ASCII 1..=127"
+        )));
+    }
     let mut tokens = Vec::new();
-    let mut current = Vec::new();
+    let mut current: Vec<u8> = Vec::new();
+    let mut expecting_key = true;
     let mut i = 1usize;
 
     while i < text.len() {
         if text[i] == delimiter {
             if i + 1 < text.len() && text[i + 1] == delimiter {
-                current.push(delimiter);
-                i += 2;
+                if expecting_key {
+                    let trimmed_start = current
+                        .iter()
+                        .position(|b| !b.is_ascii_whitespace())
+                        .unwrap_or(current.len());
+                    let is_std_key = current.get(trimmed_start) == Some(&b'$');
+                    let next_is_delim = i + 2 < text.len() && text[i + 2] == delimiter;
+                    let next_is_std_key = i + 2 < text.len() && text[i + 2] == b'$';
+                    let at_end = i + 2 == text.len();
+                    if is_std_key || next_is_delim || next_is_std_key || at_end {
+                        // Terminate key here; the following delimiter(s) belong to the value
+                        // (either an empty value `//` or a leading escaped delimiter `///`).
+                        tokens.push(decode_fcs_text_bytes(&current));
+                        current.clear();
+                        expecting_key = false;
+                        i += 1;
+                    } else {
+                        current.push(delimiter);
+                        i += 2;
+                    }
+                } else {
+                    current.push(delimiter);
+                    i += 2;
+                }
             } else {
-                tokens.push(String::from_utf8_lossy(&current).into_owned());
+                tokens.push(decode_fcs_text_bytes(&current));
                 current.clear();
+                expecting_key = !expecting_key;
                 i += 1;
             }
         } else {
             current.push(text[i]);
             i += 1;
+        }
+    }
+
+    if !current.is_empty() {
+        let tail = decode_fcs_text_bytes(&current);
+        let cleaned = tail.trim_end_matches('\0').trim();
+        if !cleaned.is_empty() {
+            tokens.push(cleaned.to_string());
+        }
+    }
+
+    if tokens.len() % 2 != 0 {
+        let last_cleaned = tokens
+            .last()
+            .map(|s| s.replace('\0', ""))
+            .unwrap_or_default();
+        if !last_cleaned.trim().is_empty() {
+            return Err(VaultError::FcsFormat(format!(
+                "invalid FCS TEXT segment: unpaired keyword '{}'",
+                last_cleaned.trim()
+            )));
         }
     }
 
@@ -901,5 +1272,87 @@ mod tests {
             vault.open_fcs_stream("overflow_start.fcs"),
             Err(VaultError::FcsFormat(_))
         ));
+    }
+
+    #[test]
+    fn fcs_stream_rejects_zero_data_start_and_handles_99999999_sentinel_and_text_quirks() {
+        let dir = tempdir().unwrap();
+        let vault = WorkspaceVault::open(dir.path()).unwrap();
+
+        let make_raw_fcs = |text: &str, hdr_start: usize, hdr_end: usize| -> Vec<u8> {
+            let text_start = 64usize;
+            let text_bytes = text.as_bytes();
+            let text_end = text_start + text_bytes.len() - 1;
+            let header = format!(
+                "FCS3.1    {:>8}{:>8}{:>8}{:>8}{:>8}{:>8}",
+                text_start, text_end, hdr_start, hdr_end, 0, 0
+            );
+            let mut buf = vec![b' '; (text_end + 1).max(256)];
+            buf[..header.len()].copy_from_slice(header.as_bytes());
+            buf[text_start..=text_end].copy_from_slice(text_bytes);
+            buf
+        };
+
+        // P0: header_data_start == 0 and missing/$BEGINDATA == 0 MUST fail instead of parsing header as f32.
+        let missing_bd = make_raw_fcs("/$DATATYPE/F/$MODE/L/$PAR/2/$TOT/2/$BYTEORD/1,2,3,4/", 0, 0);
+        vault.write_bytes_atomic("missing_bd.fcs", &missing_bd).unwrap();
+        assert!(matches!(
+            vault.open_fcs_stream("missing_bd.fcs"),
+            Err(VaultError::FcsFormat(_))
+        ));
+
+        let zero_bd = make_raw_fcs(
+            "/$DATATYPE/F/$MODE/L/$PAR/2/$TOT/2/$BEGINDATA/0/$ENDDATA/0/$BYTEORD/1,2,3,4/",
+            0,
+            0,
+        );
+        vault.write_bytes_atomic("zero_bd.fcs", &zero_bd).unwrap();
+        assert!(matches!(
+            vault.open_fcs_stream("zero_bd.fcs"),
+            Err(VaultError::FcsFormat(_))
+        ));
+
+        // $MODE=C histogram files must be rejected.
+        let hist_mode = make_raw_fcs(
+            "/$DATATYPE/F/$MODE/C/$PAR/2/$TOT/1/$BEGINDATA/200/$ENDDATA/207/",
+            200,
+            207,
+        );
+        vault.write_bytes_atomic("hist.fcs", &hist_mode).unwrap();
+        assert!(matches!(
+            vault.open_fcs_stream("hist.fcs"),
+            Err(VaultError::FcsFormat(_))
+        ));
+
+        // 99999999 header sentinel must resolve $BEGINDATA / $ENDDATA from TEXT.
+        let cols = vec![vec![10.0_f32, 20.0], vec![30.0_f32, 40.0]];
+        let mut sentinel_bytes = encode_test_fcs31(&["FSC-A", "SSC-A"], &cols, true);
+        sentinel_bytes[26..42].copy_from_slice(b"9999999999999999");
+        vault
+            .write_bytes_atomic("sentinel.fcs", &sentinel_bytes)
+            .unwrap();
+        let mut stream = vault.open_fcs_stream("sentinel.fcs").unwrap();
+        let chunk = stream.read_chunk_columnar(usize::MAX).unwrap().unwrap();
+        assert_eq!(chunk, cols);
+
+        // TEXT parser: empty values, leading escaped delimiter, and Latin-1/Windows-1252 bytes.
+        let mut text = b"/$P1N/FSC-A/$P1S//$P2N/SSC-A/$FIL///data//donor1.fcs/$VOL/50 ".to_vec();
+        text.push(0xB5); // 'µ' in Latin-1 / Windows-1252
+        text.extend_from_slice(b"L/");
+        let kw = parse_fcs_text_keywords(&text).unwrap();
+        assert_eq!(kw.get("$P1N").unwrap(), "FSC-A");
+        assert_eq!(kw.get("$P1S").unwrap(), "");
+        assert_eq!(kw.get("$P2N").unwrap(), "SSC-A");
+        assert_eq!(kw.get("$FIL").unwrap(), "/data/donor1.fcs");
+        assert_eq!(kw.get("$VOL").unwrap(), "50 \u{00B5}L");
+
+        // .flowcyto workspace extension is also accepted while bare ".flowcyto" is rejected.
+        let ws = serde_json::json!({"schemaVersion": 1});
+        assert!(matches!(
+            vault.write_workspace(".flowcyto", &ws),
+            Err(VaultError::InvalidPath(_))
+        ));
+        vault.write_workspace("study.flowcyto", &ws).unwrap();
+        assert_eq!(vault.read_workspace("study.flowcyto").unwrap(), ws);
     }
 }

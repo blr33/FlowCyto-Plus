@@ -64,21 +64,56 @@ export function writeLmd(
   }
   if (datasets.length === 1 && options.includeFcs20Header) {
     const ds = datasets[0];
+    const n = ds.eventCount;
+    const compatChannels = ds.channels.map((ch) => {
+      const srcRange = Number.isFinite(ch.range) && ch.range > 0 ? ch.range : 65536;
+      const targetRange = Math.min(65536, Math.max(2, Math.round(srcRange)));
+      return {
+        ...ch,
+        bits: 16,
+        range: targetRange,
+        gain: 1,
+        amplification: [0, 0] as [number, number],
+      };
+    });
+    const compatColumns = ds.columns.map((col, idx) => {
+      const ch = ds.channels[idx];
+      const srcRange = Number.isFinite(ch.range) && ch.range > 0 ? ch.range : 65536;
+      const targetRange = compatChannels[idx].range;
+      const maxVal = targetRange - 1;
+      const scale = srcRange > targetRange ? maxVal / srcRange : 1;
+      const out = new Float32Array(n);
+      for (let e = 0; e < n; e++) {
+        const v = col[e];
+        if (!Number.isFinite(v) || v <= 0) {
+          out[e] = 0;
+        } else {
+          const scaled = v * scale;
+          out[e] = scaled >= maxVal ? maxVal : Math.round(scaled);
+        }
+      }
+      return out;
+    });
     const fcs20Compat: FcsDataset = {
       ...ds,
       version: 'FCS2.0',
       dataType: 'I',
-      channels: ds.channels.map((ch) => ({ ...ch, bits: 16 })),
+      channels: compatChannels,
+      columns: compatColumns,
       keywords: { ...ds.keywords, $SYS: 'FlowCyto LMD FCS2.0 Compat' },
     };
     const fcs30Main: FcsDataset = {
       ...ds,
       version: 'FCS3.0',
       dataType: 'F',
+      channels: ds.channels.map((ch) => ({
+        ...ch,
+        amplification: [0, 0] as [number, number],
+      })),
     };
     return writeMultiDatasetFcs([fcs20Compat, fcs30Main], {
       byteOrder: options.byteOrder ?? 'LE',
-      delimiter: options.delimiter ?? '/',
+      delimiter: options.delimiter,
     });
   }
   return writeMultiDatasetFcs(datasets, options);

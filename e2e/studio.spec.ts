@@ -489,7 +489,7 @@ for (const [width, height] of [
     test('Aurora empty stats, linked quadrant drag and manual partition', async ({ page }) => {
       const id = (key: string) => page.getByTestId(key);
       await choose(page, 'spectral');
-      await id('gate-ai_auto_pe_bv421_q2').click();
+      await page.locator('.population').filter({ hasText: '(Q2)' }).first().click();
       await expect(id('gate-count')).toHaveText('0');
       await expect(page.locator('.metrics code').nth(3)).toHaveText('—');
       await id('tab-stats').click();
@@ -503,7 +503,7 @@ for (const [width, height] of [
       const before = await page.locator('.quad').allTextContents();
       await canvas.getByTestId('gate-handle').hover();
       await page.mouse.down();
-      await page.mouse.move(area.x + area.width * 0.5, area.y + area.height * 0.5, { steps: 6 });
+      await page.mouse.move(area.x + area.width * 0.2, area.y + area.height * 0.25, { steps: 6 });
       await page.mouse.up();
       await expect.poll(() => page.locator('.quad').allTextContents()).not.toEqual(before);
       await checkPartition(page);
@@ -702,8 +702,9 @@ test('native file startup and Finder events, vault round trip and installer prev
   await id('import-migrate').click();
   await page.getByRole('button', { name: 'Save to Vault' }).click();
   await expect(id('migration-modal')).toContainText('Saved workspace');
-  page.once('dialog', (dialog) => dialog.accept());
-  await page.getByRole('button', { name: 'Install AI Agents' }).click();
+  await page.getByRole('button', { name: 'Preview Config Paths' }).click();
+  await expect(id('agent-install-preview')).toBeVisible();
+  await page.getByRole('button', { name: 'Confirm Install' }).click();
   await expect(id('migration-modal')).toContainText('Installed for codex');
   await page.keyboard.press('Escape');
   await id('exclude-qc').uncheck();

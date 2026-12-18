@@ -1,13 +1,14 @@
 {
   "name": "@flowcyto/desktop",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "private": true,
   "description": "FlowCyto thin Tauri v2 native desktop shell with Rust vault, WS bridge, agent installer, and Rayon acceleration",
   "license": "MIT",
   "type": "module",
   "scripts": {
     "tauri": "tauri",
-    "dev": "tauri dev",
+    "bundle-resources": "node ../../scripts/bundle-desktop-resources.mjs",
+    "dev": "npm run bundle-resources && tauri dev",
     "build": "tauri build",
     "check": "cargo check --manifest-path src-tauri/Cargo.toml",
     "test": "cargo test --manifest-path src-tauri/Cargo.toml"

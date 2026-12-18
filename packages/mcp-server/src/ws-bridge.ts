@@ -149,6 +149,9 @@ interface WsClient {
 }
 
 const MAX_FRAGMENT_FRAMES = 256;
+const MAX_WRITE_BUFFER_BYTES = 4 * 1024 * 1024;
+const MAX_CLIENT_RX_BYTES = 4 * 1024 * 1024;
+const VALID_WS_OPCODES = new Set([0x0, 0x1, 0x2, 0x8, 0x9, 0xA]);
 
 /** Encode a single unmasked server-to-client RFC 6455 WebSocket frame. */
 function encodeServerFrame(opcode: number, payload: Buffer): Buffer {
@@ -220,6 +223,7 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
   private server: http.Server | null = null;
   private clients = new Set<WsClient>();
   private actualPort = 0;
+  private keepaliveTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(options: CanvasWsBridgeOptions = {}) {
     const endpoint = resolveWsBridgeEndpoint({
@@ -249,7 +253,7 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
       if (
         hasDuplicateOriginHeader(req.rawHeaders) ||
         !isAllowedOrigin(req.headers.origin) ||
-        !isAllowedHost(req.headers.host)
+        !isAllowedHost(req.headers.host, this.actualPort || undefined)
       ) {
         res.writeHead(403, { 'Content-Type': 'text/plain' });
         res.end('Forbidden Origin or Host');
@@ -280,7 +284,7 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
       if (
         hasDuplicateOriginHeader(req.rawHeaders) ||
         !isAllowedOrigin(origin) ||
-        !isAllowedHost(host)
+        !isAllowedHost(host, this.actualPort || undefined)
       ) {
         socket.write(
           'HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nForbidden Origin or Host',
@@ -299,8 +303,11 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
 
       const key = req.headers['sec-websocket-key'];
       const upgrade = (req.headers.upgrade ?? '').toLowerCase();
-      if (!key || upgrade !== 'websocket') {
-        socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\nBad WebSocket Upgrade');
+      const wsVersion = req.headers['sec-websocket-version'];
+      if (!key || upgrade !== 'websocket' || (wsVersion !== undefined && wsVersion !== '13')) {
+        socket.write(
+          'HTTP/1.1 400 Bad Request\r\nSec-WebSocket-Version: 13\r\nConnection: close\r\n\r\nBad WebSocket Upgrade',
+        );
         socket.destroy();
         return;
       }
@@ -376,6 +383,20 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
       });
     });
 
+    // Periodically send RFC 6455 Ping frames so idle Studio connections stay alive across 5-minute timeouts
+    this.keepaliveTimer = setInterval(() => {
+      const pingFrame = encodeServerFrame(0x9, Buffer.from('hb'));
+      for (const c of [...this.clients]) {
+        if (c.closed || c.socket.destroyed) continue;
+        if (c.socket.writableLength > MAX_WRITE_BUFFER_BYTES) {
+          this.closeClient(c, 1008, 'Write buffer limit exceeded');
+          continue;
+        }
+        c.socket.write(pingFrame);
+      }
+    }, 30_000);
+    this.keepaliveTimer.unref();
+
     return this.actualPort;
   }
 
@@ -404,13 +425,30 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
       const b0 = headerProbe[0];
       const b1 = headerProbe[1];
       const fin = (b0 & 0x80) !== 0;
+      const rsv = b0 & 0x70;
       const opcode = b0 & 0x0f;
       const masked = (b1 & 0x80) !== 0;
+      if (rsv !== 0) {
+        this.closeClient(client, 1002, 'Non-zero RSV bits without negotiated extension');
+        return;
+      }
+      if (!VALID_WS_OPCODES.has(opcode)) {
+        this.closeClient(client, 1002, `Unsupported WebSocket opcode 0x${opcode.toString(16)}`);
+        return;
+      }
+      if (opcode >= 0x8 && !fin) {
+        this.closeClient(client, 1002, 'Control frames must not be fragmented');
+        return;
+      }
       if (!masked) {
         this.closeClient(client, 1002, 'Client frames must be masked');
         return;
       }
       let payloadLen = b1 & 0x7f;
+      if (opcode >= 0x8 && payloadLen > 125) {
+        this.closeClient(client, 1002, 'Control frame payload must be <= 125 bytes');
+        return;
+      }
       let offset = 2;
 
       if (payloadLen === 126) {
@@ -558,6 +596,10 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
 
   private sendToClient(client: WsClient, msg: WsBridgeMessage): void {
     if (client.closed || client.socket.destroyed) return;
+    if (client.socket.writableLength > MAX_WRITE_BUFFER_BYTES) {
+      this.closeClient(client, 1008, 'Write buffer limit exceeded');
+      return;
+    }
     const frame = encodeServerFrame(0x1, Buffer.from(JSON.stringify(msg), 'utf8'));
     client.socket.write(frame);
   }
@@ -581,9 +623,13 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
     };
     const frame = encodeServerFrame(0x1, Buffer.from(JSON.stringify(enriched), 'utf8'));
     let count = 0;
-    for (const c of this.clients) {
+    for (const c of [...this.clients]) {
       if (excludeClientId && c.id === excludeClientId) continue;
       if (c.closed || c.socket.destroyed) continue;
+      if (c.socket.writableLength > MAX_WRITE_BUFFER_BYTES) {
+        this.closeClient(c, 1008, 'Write buffer limit exceeded');
+        continue;
+      }
       c.socket.write(frame);
       count++;
     }
@@ -591,6 +637,10 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
   }
 
   async stop(): Promise<void> {
+    if (this.keepaliveTimer) {
+      clearInterval(this.keepaliveTimer);
+      this.keepaliveTimer = null;
+    }
     for (const c of [...this.clients]) {
       this.closeClient(c, 1001, 'Server shutting down');
     }
@@ -626,6 +676,9 @@ export async function pushWsBridgeEvent(
     let settled = false;
     let upgraded = false;
     let rxBuf = Buffer.alloc(0);
+    let fragOpcode: number | null = null;
+    let fragChunks: Buffer[] = [];
+    let fragBytes = 0;
 
     const done = (result: {
       ok: boolean;
@@ -662,6 +715,10 @@ export async function pushWsBridgeEvent(
 
     socket.on('data', (chunk: Buffer) => {
       rxBuf = Buffer.concat([rxBuf, chunk]);
+      if (rxBuf.length > MAX_CLIENT_RX_BYTES) {
+        done({ ok: false, error: 'WebSocket bridge response exceeded maximum buffer limit' });
+        return;
+      }
       if (!upgraded) {
         const headerEnd = rxBuf.indexOf('\r\n\r\n');
         if (headerEnd < 0) return;
@@ -679,7 +736,22 @@ export async function pushWsBridgeEvent(
         socket.write(encodeClientFrame(0x1, payload));
       }
 
+      const handleTextPayload = (textPayload: Buffer): boolean => {
+        let parsedMsg: WsBridgeMessage | undefined;
+        try {
+          parsedMsg = JSON.parse(textPayload.toString('utf8')) as WsBridgeMessage;
+        } catch {
+          return false;
+        }
+        if (parsedMsg && parsedMsg.type === 'ack') {
+          done({ ok: true, statusCode: 101, ack: parsedMsg });
+          return true;
+        }
+        return false;
+      };
+
       while (upgraded && rxBuf.length >= 2) {
+        const fin = (rxBuf[0] & 0x80) !== 0;
         const opcode = rxBuf[0] & 0x0f;
         const masked = (rxBuf[1] & 0x80) !== 0;
         let len = rxBuf[1] & 0x7f;
@@ -693,7 +765,7 @@ export async function pushWsBridgeEvent(
           len = Number(rxBuf.readBigUInt64BE(2));
           off = 10;
         }
-        if (!Number.isSafeInteger(len) || len < 0) {
+        if (!Number.isSafeInteger(len) || len < 0 || len > MAX_CLIENT_RX_BYTES) {
           done({ ok: false, error: 'Invalid WebSocket frame length' });
           return;
         }
@@ -722,16 +794,30 @@ export async function pushWsBridgeEvent(
         if (opcode === 0xA) {
           continue;
         }
-        if (opcode === 0x1) {
-          let parsedMsg: WsBridgeMessage | undefined;
-          try {
-            parsedMsg = JSON.parse(body.toString('utf8')) as WsBridgeMessage;
-          } catch {
-            continue;
+        if (opcode === 0x1 || opcode === 0x2) {
+          if (fin) {
+            if (opcode === 0x1 && handleTextPayload(body)) return;
+          } else {
+            fragOpcode = opcode;
+            fragChunks = [body];
+            fragBytes = body.length;
           }
-          if (parsedMsg && parsedMsg.type === 'ack') {
-            done({ ok: true, statusCode: 101, ack: parsedMsg });
+          continue;
+        }
+        if (opcode === 0x0 && fragOpcode !== null) {
+          if (fragBytes + body.length > MAX_CLIENT_RX_BYTES) {
+            done({ ok: false, error: 'Fragmented WebSocket response exceeded limit' });
             return;
+          }
+          fragChunks.push(body);
+          fragBytes += body.length;
+          if (fin) {
+            const full = Buffer.concat(fragChunks, fragBytes);
+            const orig = fragOpcode;
+            fragOpcode = null;
+            fragChunks = [];
+            fragBytes = 0;
+            if (orig === 0x1 && handleTextPayload(full)) return;
           }
         }
       }
@@ -750,6 +836,7 @@ export class WsBridgeClientRelay implements WsBridgeBroadcaster {
   private readonly timeoutMs: number;
   private readonly pending = new Set<Promise<void>>();
   private queue: Promise<void> = Promise.resolve();
+  lastError: string | null = null;
 
   constructor(options: { host?: string; port?: number; wsUrl?: string; timeoutMs?: number } = {}) {
     const endpoint = resolveWsBridgeEndpoint(options);
@@ -770,8 +857,16 @@ export class WsBridgeClientRelay implements WsBridgeBroadcaster {
         port: this.port,
         timeoutMs: this.timeoutMs,
       })
-        .then(() => undefined)
-        .catch(() => undefined),
+        .then((res) => {
+          if (!res.ok) {
+            this.lastError = res.error ?? `status ${res.statusCode ?? 'unknown'}`;
+          } else {
+            this.lastError = null;
+          }
+        })
+        .catch((err) => {
+          this.lastError = err instanceof Error ? err.message : String(err);
+        }),
     );
     this.queue = p;
     this.pending.add(p);

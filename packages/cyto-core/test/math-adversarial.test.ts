@@ -1130,6 +1130,79 @@ describe('Math & Scientific Engine Adversarial Regressions', () => {
       const rgbZero = sampleColormap('viridis', 0);
       expect(rgbNan).toEqual(rgbZero);
     });
+
+    it('P0/P1 regressions: smoothGrid2D zero-padding, extractContourLevels bin-center alignment & saddle decider, short mask guard, and pairwise finite auto-range', () => {
+      // 1. P0 #3: smoothGrid2D zero-padding must NOT inflate corner/edge spikes over interior spikes
+      const w = 64;
+      const h = 64;
+      const cornerGrid = new Uint32Array(w * h);
+      const interiorGrid = new Uint32Array(w * h);
+      cornerGrid[0] = 100; // corner (0, 0)
+      interiorGrid[32 * w + 32] = 100; // interior (32, 32)
+      const smCorner = smoothGrid2D(cornerGrid, w, h, 2.4);
+      const smInterior = smoothGrid2D(interiorGrid, w, h, 2.4);
+      // Corner peak density must match interior peak density (no 12x edge-replication inflation!)
+      expect(smCorner[0]).toBeCloseTo(smInterior[32 * w + 32], 4);
+      let cornerMass = 0;
+      for (let i = 0; i < smCorner.length; i++) cornerMass += smCorner[i];
+      expect(cornerMass).toBeLessThanOrEqual(100 + 1e-3);
+
+      // 2. P1 #8: extractContourLevels half-bin center alignment, q>=1 filter, and saddle decider
+      const g16 = new Float32Array(16 * 16);
+      g16[1 * 16 + 1] = 10; // peak at bin (1, 1) -> true bin2D center is (1.5/16, 1.5/16) = (0.09375, 0.09375)
+      const c16 = extractContourLevels(g16, 16, 16, [0.5, 1.0, 1.25]);
+      // q >= 1.0 must be filtered out
+      expect(c16).toHaveLength(1);
+      expect(c16[0].segments.length).toBeGreaterThan(0);
+      let sumX = 0;
+      let sumY = 0;
+      for (const [x1, y1, x2, y2] of c16[0].segments) {
+        sumX += 0.5 * (x1 + x2);
+        sumY += 0.5 * (y1 + y2);
+      }
+      const cx = sumX / c16[0].segments.length;
+      const cy = sumY / c16[0].segments.length;
+      expect(cx).toBeCloseTo(1.5 / 16, 4);
+      expect(cy).toBeCloseTo(1.5 / 16, 4);
+
+      // Saddle Case 5: v00=10, v11=10, v10=0, v01=0, saddle=5.0 < level (q=0.8 -> level=10*0.8^2.2=6.12)
+      // Must separate diagonal high corners (segments around (0,0) and (1,1)), NOT bridge them!
+      const saddleGrid = new Float32Array([10, 0, 0, 10]); // row 0: [v00=10, v10=0], row 1: [v01=0, v11=10]
+      const saddleContours = extractContourLevels(saddleGrid, 2, 2, [0.8]);
+      expect(saddleContours).toHaveLength(1);
+      expect(saddleContours[0].segments).toHaveLength(2);
+      // Separated segments are (p3, p0) around bottom-left (x<0.5, y<0.5) and (p1, p2) around top-right (x>0.5, y>0.5)
+      for (const [x1, y1, x2, y2] of saddleContours[0].segments) {
+        const mx = 0.5 * (x1 + x2);
+        const my = 0.5 * (y1 + y2);
+        // Either both < 0.5 (isolating v00) or both > 0.5 (isolating v11); bridging segments have midpoints in off-diagonal quadrants!
+        expect((mx < 0.5 && my < 0.5) || (mx > 0.5 && my > 0.5)).toBe(true);
+      }
+
+      // 3. P1 #7: Short or empty mask must NEVER leak unmasked trailing events
+      const xs = new Float32Array([1, 2, 3, 4, 5]);
+      const ys = new Float32Array([1, 2, 3, 4, 5]);
+      expect(bin2D(xs, ys, new Uint8Array(0), { bins: 8 }).totalPlotted).toBe(0);
+      expect(bin2D(xs, ys, new Uint8Array([1, 0]), { bins: 8 }).totalPlotted).toBe(1);
+      expect(bin1D(xs, new Uint8Array(0), { bins: 8 }).counts.reduce((a, b) => a + b, 0)).toBe(0);
+      expect(bin1D(xs, new Uint8Array([1, 0]), { bins: 8 }).counts.reduce((a, b) => a + b, 0)).toBe(1);
+
+      // 4. P1 #9: Pairwise finite auto-range ignores (x = 1e9, y = NaN)
+      const xPair = new Float32Array([10, 20, 30, 1e9]);
+      const yPair = new Float32Array([5, 10, 15, Number.NaN]);
+      const pairBinned = bin2D(xPair, yPair, null, { bins: 16 });
+      expect(pairBinned.totalPlotted).toBe(3);
+      expect(pairBinned.xRange[1]).toBe(30);
+      expect(pairBinned.xRange[0]).toBe(10);
+
+      // 5. P2 #14: NaN/Infinity bins & short/NaN smoothGrid2D inputs remain finite and self-consistent
+      const nanBins2d = bin2D(xs, ys, null, { bins: Number.NaN });
+      expect(nanBins2d.width).toBe(256);
+      expect(nanBins2d.counts.reduce((a, b) => a + b, 0)).toBe(nanBins2d.totalPlotted);
+      const shortSmooth = smoothGrid2D(new Float32Array([1, Number.NaN]), 4, 4, 1.2);
+      expect(shortSmooth.length).toBe(16);
+      expect(Array.from(shortSmooth).every(Number.isFinite)).toBe(true);
+    });
   });
 
   describe('assays.ts (H-19, M-17, L-5)', () => {

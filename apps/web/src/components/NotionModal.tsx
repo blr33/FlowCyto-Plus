@@ -1,8 +1,23 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { buildNotionEmbedUrl } from '@flowcyto/cyto-core';
 import { useStudio } from '../store/workspaceStore';
 import { run, useResult } from '../store/compute';
 import { Icon, Modal, save } from './UI';
+
+function extractNotionId(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const uuid = trimmed.match(/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/);
+  if (uuid) return uuid[0].toLowerCase();
+  // Match trailing or path-embedded 32-hex Notion ID (ignoring query ?v=... view IDs)
+  const withoutQuery = trimmed.split(/[?#]/)[0];
+  const hex32 = withoutQuery.match(/([0-9a-fA-F]{32})$/) ?? trimmed.match(/\b([0-9a-fA-F]{32})\b/);
+  return hex32 ? hex32[1].toLowerCase() : undefined;
+}
+
+function shellSingleQuote(value: string): string {
+  return "'" + value.replaceAll("'", "'\\''") + "'";
+}
 
 export function NotionModal({ close }: { close: () => void }) {
   const s = useStudio();
@@ -12,37 +27,67 @@ export function NotionModal({ close }: { close: () => void }) {
   const [includeDiagnostics, setIncludeDiagnostics] = useState(true);
   const [includeComparison, setIncludeComparison] = useState(true);
   const [notes, setNotes] = useState('');
+  const [debouncedTitle, setDebouncedTitle] = useState(title);
+  const [debouncedNotes, setDebouncedNotes] = useState(notes);
 
-  const isWebOrigin =
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      setDebouncedTitle(title);
+      setDebouncedNotes(notes);
+    }, 300);
+    return () => clearTimeout(t);
+  }, [title, notes]);
+
+  const isLocal = s.study.fixture === 'local';
+  const hasCustomDemoEdits =
+    !isLocal && (s.dirty || s.gates.some((g) => /^(gate_|boolean_|Cluster_)/.test(g.id)));
+
+  const isPublicWebOrigin =
     typeof window !== 'undefined' &&
     /^https?:\/\//i.test(window.location.origin) &&
-    !/tauri\.localhost$/i.test(window.location.hostname);
-  const origin = isWebOrigin
+    !/^(localhost|127\.0\.0\.1|\[::1\]|tauri\.localhost)$/i.test(window.location.hostname);
+  const origin = isPublicWebOrigin
     ? window.location.origin + window.location.pathname
     : 'https://jameshyojaelee.github.io/FlowCyto/';
 
-  const embedUrl = buildNotionEmbedUrl(origin, {
-    fixture: s.study.fixture !== 'local' ? s.study.fixture : undefined,
-    sample: s.index,
-    gate: s.gateId !== 'root' ? s.gateId : undefined,
-    x: s.view.x,
-    y: s.view.y,
-    theme: s.light ? 'light' : 'dark',
-  });
+  const embedUrl = isLocal
+    ? undefined
+    : buildNotionEmbedUrl(origin, {
+        fixture: s.study.fixture,
+        sample: s.index,
+        gate: s.gateId !== 'root' ? s.gateId : undefined,
+        x: s.view.x,
+        y: s.view.y,
+        theme: s.light ? 'light' : 'dark',
+      });
 
-  const cleanTarget = /^[0-9a-fA-F-]{32,36}$/.test(targetId.trim()) ? targetId.trim() : undefined;
+  const cleanTarget = extractNotionId(targetId);
+  const invalidTarget = targetId.trim().length > 0 && !cleanTarget;
   const report = useResult(
     () =>
       run('notionReport', s.study, s.index, {
-        title,
+        title: debouncedTitle,
         embedUrl,
         parentPageId: targetType === 'parentPageId' ? cleanTarget : undefined,
         databaseId: targetType === 'databaseId' ? cleanTarget : undefined,
+        appendToPageId: targetType === 'appendToPageId' ? cleanTarget : undefined,
         includeDiagnostics,
         includeComparison,
-        notes: notes.trim() || undefined,
+        exclude: s.exclude,
+        notes: debouncedNotes.trim() || undefined,
       }),
-    [s.study, s.index, title, embedUrl, targetType, cleanTarget, includeDiagnostics, includeComparison, notes],
+    [
+      s.study,
+      s.index,
+      s.exclude,
+      debouncedTitle,
+      embedUrl,
+      targetType,
+      cleanTarget,
+      includeDiagnostics,
+      includeComparison,
+      debouncedNotes,
+    ],
   );
 
   const cliFlag =
@@ -51,14 +96,14 @@ export function NotionModal({ close }: { close: () => void }) {
       : targetType === 'appendToPageId'
         ? '--append-page'
         : '--parent-page';
-  const cliCmd = `NOTION_TOKEN="secret_..." flowcyto notion publish *.fcs ${cliFlag} ${cleanTarget ?? '<notion-id>'} --title ${JSON.stringify(title)} --plots`;
+  const cliCmd = `flowcyto notion publish *.fcs ${cliFlag} ${shellSingleQuote(cleanTarget ?? '<notion-id>')} --title ${shellSingleQuote(title)} --plots`;
 
   async function copyText(text: string, label: string) {
     try {
       await navigator.clipboard?.writeText(text);
       s.notify(label);
     } catch {
-      s.notify('Prepared ' + label + ' (clipboard unavailable in this context)');
+      s.notify('Clipboard unavailable in this browser context', 'warn');
     }
   }
 
@@ -66,8 +111,24 @@ export function NotionModal({ close }: { close: () => void }) {
     <Modal id="notion-modal" title="Notion ELN Report & Embed" close={close}>
       <p>
         Export clean Notion Markdown, REST API JSON blocks, or a live interactive <code>?embed=notion</code>{' '}
-        block for your Electronic Lab Notebook.
+        block for your Electronic Lab Notebook.{' '}
+        <span className="smallText">
+          ({s.exclude ? 'QC-filtered events' : 'All events'})
+        </span>
       </p>
+      {isLocal && (
+        <div className="warnBanner" role="note" data-testid="notion-local-warning">
+          <strong>Local files stay on your computer:</strong> live <code>?embed=notion</code> URLs only render
+          built-in demo datasets. Use <strong>Copy for Notion</strong>, <strong>Download .notion.json</strong>,
+          or the CLI publish command below with <code>--plots</code> to attach static figures of your data.
+        </div>
+      )}
+      {hasCustomDemoEdits && (
+        <div className="infoBanner" role="note">
+          Live <code>?embed=notion</code> links render the built-in demo baseline. To preserve custom or edited
+          gates in Notion, copy the Markdown or download <code>.notion.json</code>.
+        </div>
+      )}
       <div className="notionGrid">
         <label>
           Report title
@@ -86,11 +147,11 @@ export function NotionModal({ close }: { close: () => void }) {
           </select>
         </label>
         <label>
-          Notion Page / DB ID
+          Notion Page / DB ID or URL
           <input
             value={targetId}
             onChange={(e) => setTargetId(e.target.value)}
-            placeholder="32-char page or database ID (optional for Markdown)"
+            placeholder="Paste Notion URL or 32-char ID (optional)"
             aria-label="Notion ID"
           />
         </label>
@@ -104,6 +165,11 @@ export function NotionModal({ close }: { close: () => void }) {
           />
         </label>
       </div>
+      {invalidTarget && (
+        <p className="warn smallText" role="alert">
+          Could not find a 32-character Notion page/database ID in that input. Paste a Notion page URL or 32-hex ID.
+        </p>
+      )}
       <div className="row wrap">
         <label>
           <input
@@ -147,27 +213,43 @@ export function NotionModal({ close }: { close: () => void }) {
           type="button"
           data-testid="notion-download-json"
           disabled={!report.value}
-          onClick={() =>
-            report.value &&
-            save(
-              'flowcyto-notion-blocks.json',
-              JSON.stringify(report.value.pagePayload ?? { title: report.value.title, blocks: report.value.blocks }, null, 2),
-              'application/json',
-            )
-          }
+          onClick={() => {
+            if (!report.value) return;
+            const jsonPayload = report.value.pagePayload
+              ? report.value.remainingChunks?.length
+                ? { ...report.value.pagePayload, remainingChunks: report.value.remainingChunks }
+                : report.value.pagePayload
+              : { title: report.value.title, blocks: report.value.blocks };
+            save('flowcyto-notion-blocks.json', JSON.stringify(jsonPayload, null, 2), 'application/json');
+          }}
         >
           Download .notion.json
         </button>
         <button
           type="button"
           data-testid="notion-copy-embed"
-          onClick={() => void copyText(embedUrl, 'Copied Notion embed URL')}
+          disabled={isLocal || !embedUrl}
+          title={
+            isLocal
+              ? 'Disabled for local FCS files — live embeds only support built-in demo datasets'
+              : 'Copy interactive ?embed=notion URL (demo dataset)'
+          }
+          onClick={() => embedUrl && void copyText(embedUrl, 'Copied Notion embed URL')}
         >
-          Copy Embed URL
+          {isLocal ? 'Embed URL (Demo Only)' : 'Copy Embed URL'}
         </button>
       </div>
       <div className="notionCliBox">
-        <span className="smallText">Direct CLI / Agent Publish Command</span>
+        <div className="row spread">
+          <span className="smallText">Direct CLI / Agent Publish Command (uses exported NOTION_TOKEN)</span>
+          <button
+            type="button"
+            className="flat"
+            onClick={() => void copyText(cliCmd, 'Copied CLI publish command')}
+          >
+            Copy command
+          </button>
+        </div>
         <code>{cliCmd}</code>
       </div>
     </Modal>

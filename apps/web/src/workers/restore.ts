@@ -103,10 +103,10 @@ export function restoreStudio(
     );
     if (!sample) throw Error('Include original event files for ' + ref.name + ' with the workspace.');
     remaining.delete(sample);
-    const next = attach(sample, saved.derived[Number(ref.id)]);
-    next.gates = (ref.id === String(index) ? ws.gates : saved.sampleGates[ref.id]).map((g) =>
-      c.GateNodeSchema.parse(g),
-    );
+    const next = attach(sample, saved.derived?.[Number(ref.id)] ?? []);
+    if (ref.role) next.role = ref.role;
+    const rawGates = ref.id === String(index) ? ws.gates : (saved.sampleGates?.[ref.id] ?? []);
+    next.gates = rawGates.map((g) => c.GateNodeSchema.parse(g));
     c.evaluateGateDag(next.data, next.gates);
     return next;
   });
@@ -126,7 +126,7 @@ export function restoreStudio(
     workspace: ws,
     samples,
     layout,
-    views: Object.fromEntries(Object.entries(views).map(([k, v]) => [k, parseView(v)])),
+    views: Object.fromEntries(Object.entries(views ?? {}).map(([k, v]) => [k, parseView(v)])),
     restored: { index, gateId, exclude: !!exclude, disabledComp },
   };
 }

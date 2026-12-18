@@ -8,10 +8,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use toml_edit::{Array, DocumentMut, Item, Table};
 
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
 static INSTALL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const MD_START_MARKER: &str = "<!-- flowcyto:start -->";
 const MD_END_MARKER: &str = "<!-- flowcyto:end -->";
+const BUNDLED_MCP_FILENAME: &str = "flowcyto-mcp.cjs";
+const BUNDLED_CLI_FILENAME: &str = "flowcyto-cli.cjs";
 
 #[derive(Debug, Error)]
 pub enum InstallerError {
@@ -74,6 +79,18 @@ pub struct InstallReport {
     pub backup_path: Option<String>,
     pub created: bool,
     pub dry_run: bool,
+    pub command: String,
+    pub args: Vec<String>,
+}
+
+/// Resolved command & arguments written into AI agent MCP configuration files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpLauncherConfig {
+    pub command: String,
+    pub args: Vec<String>,
+    pub mcp_script: Option<PathBuf>,
+    pub cli_script: Option<PathBuf>,
+    pub workspace_root: Option<PathBuf>,
 }
 
 impl AgentTarget {
@@ -227,15 +244,295 @@ fn xdg_config_home(home: &Path) -> PathBuf {
 }
 
 fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+    }
+}
+
+fn clean_path_string(path: &Path) -> String {
+    let raw = path.display().to_string();
+    crate::strip_windows_verbatim_prefix(&raw)
+}
+
+fn find_in_path(executable: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(executable);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if !executable.contains('.') {
+                for ext in [".exe", ".cmd", ".bat"] {
+                    let with_ext = dir.join(format!("{executable}{ext}"));
+                    if with_ext.is_file() {
+                        return Some(with_ext);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolves an absolute `node` binary path (searching `PATH` plus common macOS/Linux/Windows
+/// Node version manager and system install paths because GUI apps inherit minimal `launchd` PATH),
+/// falling back to `"node"`.
+pub fn find_node_binary() -> String {
+    #[cfg(target_os = "windows")]
+    let exe_name = "node.exe";
+    #[cfg(not(target_os = "windows"))]
+    let exe_name = "node";
+
+    if let Some(found) = find_in_path(exe_name) {
+        return clean_path_string(&found);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut candidates = vec![
+            PathBuf::from("/opt/homebrew/bin/node"),
+            PathBuf::from("/usr/local/bin/node"),
+            PathBuf::from("/usr/bin/node"),
+        ];
+        if let Some(home) = home_dir() {
+            candidates.push(home.join(".volta").join("bin").join("node"));
+            candidates.push(home.join(".fnm").join("current").join("bin").join("node"));
+            candidates.push(home.join(".asdf").join("shims").join("node"));
+            let nvm_dir = home.join(".nvm").join("versions").join("node");
+            if let Ok(rd) = fs::read_dir(&nvm_dir) {
+                let mut versions: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path().join("bin").join("node"))
+                    .filter(|p| p.is_file())
+                    .collect();
+                versions.sort();
+                versions.reverse();
+                candidates.extend(versions);
+            }
+        }
+        for c in candidates {
+            if c.is_file() {
+                return clean_path_string(&c);
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut candidates = vec![PathBuf::from(r"C:\Program Files\nodejs\node.exe")];
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            candidates.push(local_app_data.join("Programs").join("nodejs").join("node.exe"));
+        }
+        for c in candidates {
+            if c.is_file() {
+                return clean_path_string(&c);
+            }
+        }
+    }
+
+    "node".to_string()
+}
+
+fn find_npx_binary() -> String {
+    #[cfg(target_os = "windows")]
+    let exe_name = "npx.cmd";
+    #[cfg(not(target_os = "windows"))]
+    let exe_name = "npx";
+
+    if let Some(found) = find_in_path(exe_name) {
+        return clean_path_string(&found);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        for c in [
+            PathBuf::from("/opt/homebrew/bin/npx"),
+            PathBuf::from("/usr/local/bin/npx"),
+            PathBuf::from("/usr/bin/npx"),
+        ] {
+            if c.is_file() {
+                return clean_path_string(&c);
+            }
+        }
+    }
+
+    "npx".to_string()
+}
+
+fn collect_bundle_resource_roots(
+    resource_dir: Option<&Path>,
+    exe_path: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(res_dir) = resource_dir {
+        roots.push(res_dir.to_path_buf());
+    }
+    if let Some(exe_dir) = exe_path.and_then(Path::parent) {
+        roots.push(exe_dir.to_path_buf());
+        roots.push(exe_dir.join("resources"));
+        #[cfg(target_os = "macos")]
+        if let Some(contents_dir) = exe_dir.parent() {
+            roots.push(contents_dir.join("Resources"));
+        }
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+        if let Some(prefix_dir) = exe_dir.parent() {
+            roots.push(prefix_dir.join("lib").join("FlowCyto"));
+            roots.push(prefix_dir.join("lib").join("flowcyto-desktop"));
+        }
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        if let Ok(appdir) = std::env::var("APPDIR") {
+            let trimmed = appdir.trim();
+            if !trimmed.is_empty() {
+                roots.push(PathBuf::from(trimmed).join("usr/lib/FlowCyto"));
+                roots.push(PathBuf::from(trimmed).join("usr/lib/flowcyto-desktop"));
+            }
+        }
+        roots.push(PathBuf::from("/usr/lib/FlowCyto"));
+        roots.push(PathBuf::from("/usr/lib/flowcyto-desktop"));
+    }
+    roots
+}
+
+#[cfg(debug_assertions)]
+fn collect_dev_workspace_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    roots.push(manifest_dir.clone());
+    if let Some(repo_root) = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+    {
+        roots.push(repo_root.to_path_buf());
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let mut cur = Some(cwd);
+        for _ in 0..5 {
+            if let Some(dir) = cur {
+                roots.push(dir.clone());
+                cur = dir.parent().map(Path::to_path_buf);
+            } else {
+                break;
+            }
+        }
+    }
+    roots
+}
+
+#[cfg(not(debug_assertions))]
+fn collect_dev_workspace_roots() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+fn find_script_in_roots(roots: &[PathBuf], rel_paths: &[&str]) -> Option<PathBuf> {
+    for root in roots {
+        for rel in rel_paths {
+            let candidate = root.join(rel);
+            if candidate.is_file() {
+                return Some(candidate.canonicalize().unwrap_or(candidate));
+            }
+        }
+    }
+    None
+}
+
+fn resolve_bundled_script(
+    resource_dir: Option<&Path>,
+    bundled_filename: &str,
+    dev_dist_rel: &str,
+) -> Option<PathBuf> {
+    let exe_path = std::env::current_exe().ok();
+    let bundle_roots = collect_bundle_resource_roots(resource_dir, exe_path.as_deref());
+    let bundle_rel_nested = format!("resources/{bundled_filename}");
+    let bundle_rels = [bundle_rel_nested.as_str(), bundled_filename];
+    if let Some(found) = find_script_in_roots(&bundle_roots, &bundle_rels) {
+        return Some(found);
+    }
+
+    let dev_roots = collect_dev_workspace_roots();
+    let dev_rel_app = format!("apps/desktop/src-tauri/resources/{bundled_filename}");
+    let dev_rels = [
+        dev_rel_app.as_str(),
+        bundle_rel_nested.as_str(),
+        bundled_filename,
+        dev_dist_rel,
+    ];
+    find_script_in_roots(&dev_roots, &dev_rels)
+}
+
+/// Resolves the MCP launcher configuration from Tauri's bundled `resources/flowcyto-mcp.cjs`
+/// (with dev and scoped `@flowcyto/mcp-server` fallbacks — NEVER bare `"flowcyto-mcp"` with
+/// empty `args: []`).
+pub fn resolve_mcp_launcher(
+    resource_dir: Option<&Path>,
+    workspace_root: Option<&Path>,
+) -> McpLauncherConfig {
+    let mcp_script = resolve_bundled_script(
+        resource_dir,
+        BUNDLED_MCP_FILENAME,
+        "packages/mcp-server/dist/index.js",
+    );
+    let cli_script = resolve_bundled_script(
+        resource_dir,
+        BUNDLED_CLI_FILENAME,
+        "packages/cli/dist/index.js",
+    );
+    let effective_root = workspace_root
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(home_dir);
+
+    let (command, mut args) = if let Some(ref script_path) = mcp_script {
+        (find_node_binary(), vec![clean_path_string(script_path)])
+    } else if let Some(installed_bin) = find_in_path("flowcyto-mcp") {
+        (clean_path_string(&installed_bin), Vec::new())
+    } else {
+        (
+            find_npx_binary(),
+            vec!["-y".to_string(), "@flowcyto/mcp-server".to_string()],
+        )
+    };
+
+    if let Some(ref root) = effective_root {
+        args.push("--workspace-root".to_string());
+        args.push(clean_path_string(root));
+    }
+
+    McpLauncherConfig {
+        command,
+        args,
+        mcp_script,
+        cli_script,
+        workspace_root: effective_root,
+    }
 }
 
 /// Non-destructively merges `servers.flowcyto` into VS Code's `mcp.json`, preserving all other entries.
 pub fn merge_vscode_mcp_config(
     existing: Option<&str>,
     path_label: &str,
+) -> Result<String, InstallerError> {
+    let launcher = resolve_mcp_launcher(None, None);
+    merge_vscode_mcp_config_with_launcher(existing, path_label, &launcher)
+}
+
+pub fn merge_vscode_mcp_config_with_launcher(
+    existing: Option<&str>,
+    path_label: &str,
+    launcher: &McpLauncherConfig,
 ) -> Result<String, InstallerError> {
     let mut root_obj: Map<String, Value> = match existing {
         Some(raw) if !raw.trim().is_empty() => {
@@ -267,8 +564,8 @@ pub fn merge_vscode_mcp_config(
         "flowcyto".to_string(),
         json!({
             "type": "stdio",
-            "command": "flowcyto-mcp",
-            "args": [],
+            "command": launcher.command,
+            "args": launcher.args,
             "env": {
                 "FLOWCYTO_WS_PORT": "47831",
                 "FLOWCYTO_WS_URL": "ws://127.0.0.1:47831"
@@ -291,6 +588,15 @@ pub fn merge_vscode_mcp_config(
 pub fn merge_json_mcp_config(
     existing: Option<&str>,
     path_label: &str,
+) -> Result<String, InstallerError> {
+    let launcher = resolve_mcp_launcher(None, None);
+    merge_json_mcp_config_with_launcher(existing, path_label, &launcher)
+}
+
+pub fn merge_json_mcp_config_with_launcher(
+    existing: Option<&str>,
+    path_label: &str,
+    launcher: &McpLauncherConfig,
 ) -> Result<String, InstallerError> {
     let mut root_obj: Map<String, Value> = match existing {
         Some(raw) if !raw.trim().is_empty() => {
@@ -321,8 +627,8 @@ pub fn merge_json_mcp_config(
     servers_map.insert(
         "flowcyto".to_string(),
         json!({
-            "command": "flowcyto-mcp",
-            "args": [],
+            "command": launcher.command,
+            "args": launcher.args,
             "env": {
                 "FLOWCYTO_WS_PORT": "47831",
                 "FLOWCYTO_WS_URL": "ws://127.0.0.1:47831"
@@ -345,6 +651,15 @@ pub fn merge_json_mcp_config(
 pub fn merge_toml_codex_config(
     existing: Option<&str>,
     path_label: &str,
+) -> Result<String, InstallerError> {
+    let launcher = resolve_mcp_launcher(None, None);
+    merge_toml_codex_config_with_launcher(existing, path_label, &launcher)
+}
+
+pub fn merge_toml_codex_config_with_launcher(
+    existing: Option<&str>,
+    path_label: &str,
+    launcher: &McpLauncherConfig,
 ) -> Result<String, InstallerError> {
     let mut doc: DocumentMut = match existing {
         Some(raw) if !raw.trim().is_empty() => {
@@ -369,8 +684,11 @@ pub fn merge_toml_codex_config(
         .ok_or_else(|| InstallerError::TomlNotTable(path_label.to_string()))?;
 
     let mut flowcyto = Table::new();
-    flowcyto["command"] = toml_edit::value("flowcyto-mcp");
-    let args = Array::new();
+    flowcyto["command"] = toml_edit::value(launcher.command.as_str());
+    let mut args = Array::new();
+    for arg in &launcher.args {
+        args.push(arg.as_str());
+    }
     flowcyto["args"] = toml_edit::value(args);
 
     let mut env_tbl = Table::new();
@@ -391,13 +709,46 @@ pub fn merge_toml_codex_config(
 /// (used for ChatGPT connector instructions and agent docs). Re-running replaces only the
 /// `<!-- flowcyto:start --> ... <!-- flowcyto:end -->` region while keeping all user text intact.
 pub fn merge_markdown_config(existing: Option<&str>) -> String {
+    let launcher = resolve_mcp_launcher(None, None);
+    merge_markdown_config_with_launcher(existing, &launcher)
+}
+
+pub fn merge_markdown_config_with_launcher(
+    existing: Option<&str>,
+    launcher: &McpLauncherConfig,
+) -> String {
+    let mcp_http_cmd = if let Some(ref script) = launcher.mcp_script {
+        let script_str = clean_path_string(script);
+        let root_flag = launcher
+            .workspace_root
+            .as_ref()
+            .map(|r| format!(" --workspace-root \"{}\"", clean_path_string(r)))
+            .unwrap_or_default();
+        format!(
+            "\"{}\" \"{}\" --http --port 47832{root_flag}",
+            launcher.command, script_str
+        )
+    } else {
+        "npx -y @flowcyto/cli mcp --http --port 47832".to_string()
+    };
+
+    let cli_inspect_cmd = if let Some(ref cli) = launcher.cli_script {
+        format!(
+            "\"{}\" \"{}\" inspect <file.fcs> --json",
+            find_node_binary(),
+            clean_path_string(cli)
+        )
+    } else {
+        "npx -y @flowcyto/cli inspect <file.fcs> --json".to_string()
+    };
+
     let section = format!(
         "{MD_START_MARKER}\n\
 ## FlowCyto Local MCP & CLI Connector\n\n\
 - **Streamable HTTP MCP Endpoint**: `http://127.0.0.1:47832/mcp`\n\
-- **Start MCP HTTP Server**: `npx flowcyto mcp --http --port 47832`\n\
+- **Start MCP HTTP Server**: `{mcp_http_cmd}`\n\
 - **Live Canvas Bridge**: `ws://127.0.0.1:47831` (localhost-only, strict Origin validation)\n\
-- **CLI Quickstart**: `npx flowcyto inspect <file.fcs> --json`\n\
+- **CLI Quickstart**: `{cli_inspect_cmd}`\n\
 {MD_END_MARKER}"
     );
 
@@ -475,7 +826,8 @@ pub fn install_target(
     target: AgentTarget,
     dry_run: bool,
 ) -> Result<InstallReport, InstallerError> {
-    install_target_inner(target, None, dry_run)
+    let launcher = resolve_mcp_launcher(None, None);
+    install_target_inner(target, None, &launcher, dry_run)
 }
 
 /// Installs/merges FlowCyto configuration for one or more explicit agent targets at their standard
@@ -484,7 +836,19 @@ pub fn install_targets(
     targets: &[AgentTarget],
     dry_run: bool,
 ) -> Result<Vec<InstallReport>, InstallerError> {
-    install_targets_inner(targets, None, dry_run)
+    install_targets_with_context(targets, None, None, dry_run)
+}
+
+/// Installs/merges FlowCyto configuration using an explicit Tauri `resource_dir` and pinned
+/// `workspace_root` (vault directory) so packaged apps write absolute bundled MCP paths.
+pub fn install_targets_with_context(
+    targets: &[AgentTarget],
+    resource_dir: Option<&Path>,
+    workspace_root: Option<&Path>,
+    dry_run: bool,
+) -> Result<Vec<InstallReport>, InstallerError> {
+    let launcher = resolve_mcp_launcher(resource_dir, workspace_root);
+    install_targets_inner(targets, None, &launcher, dry_run)
 }
 
 #[cfg(test)]
@@ -493,7 +857,8 @@ pub(crate) fn install_target_in_dir(
     base_dir: &Path,
     dry_run: bool,
 ) -> Result<InstallReport, InstallerError> {
-    install_target_inner(target, Some(base_dir), dry_run)
+    let launcher = resolve_mcp_launcher(None, None);
+    install_target_inner(target, Some(base_dir), &launcher, dry_run)
 }
 
 #[cfg(test)]
@@ -502,16 +867,30 @@ pub(crate) fn install_targets_in_dir(
     base_dir: &Path,
     dry_run: bool,
 ) -> Result<Vec<InstallReport>, InstallerError> {
-    install_targets_inner(targets, Some(base_dir), dry_run)
+    let launcher = resolve_mcp_launcher(None, None);
+    install_targets_inner(targets, Some(base_dir), &launcher, dry_run)
+}
+
+#[cfg(test)]
+pub(crate) fn install_targets_in_dir_with_context(
+    targets: &[AgentTarget],
+    base_dir: &Path,
+    resource_dir: Option<&Path>,
+    workspace_root: Option<&Path>,
+    dry_run: bool,
+) -> Result<Vec<InstallReport>, InstallerError> {
+    let launcher = resolve_mcp_launcher(resource_dir, workspace_root);
+    install_targets_inner(targets, Some(base_dir), &launcher, dry_run)
 }
 
 fn install_target_inner(
     target: AgentTarget,
     base_dir: Option<&Path>,
+    launcher: &McpLauncherConfig,
     dry_run: bool,
 ) -> Result<InstallReport, InstallerError> {
     let (root_dir, path) = target.resolve_root_and_path(base_dir)?;
-    let path_label = path.display().to_string();
+    let path_label = clean_path_string(&path);
 
     ensure_no_symlink_subdirs(&root_dir, &path)?;
     let existed = check_target_not_symlink(&path)?;
@@ -524,11 +903,17 @@ fn install_target_inner(
     let format = target.format();
     let merged = match (target, format) {
         (AgentTarget::Vscode, _) => {
-            merge_vscode_mcp_config(existing_content.as_deref(), &path_label)?
+            merge_vscode_mcp_config_with_launcher(existing_content.as_deref(), &path_label, launcher)?
         }
-        (_, ConfigFormat::Json) => merge_json_mcp_config(existing_content.as_deref(), &path_label)?,
-        (_, ConfigFormat::Toml) => merge_toml_codex_config(existing_content.as_deref(), &path_label)?,
-        (_, ConfigFormat::Markdown) => merge_markdown_config(existing_content.as_deref()),
+        (_, ConfigFormat::Json) => {
+            merge_json_mcp_config_with_launcher(existing_content.as_deref(), &path_label, launcher)?
+        }
+        (_, ConfigFormat::Toml) => {
+            merge_toml_codex_config_with_launcher(existing_content.as_deref(), &path_label, launcher)?
+        }
+        (_, ConfigFormat::Markdown) => {
+            merge_markdown_config_with_launcher(existing_content.as_deref(), launcher)
+        }
     };
 
     let mut backup_path_out: Option<String> = None;
@@ -541,7 +926,7 @@ fn install_target_inner(
 
         if existed {
             let backup_path = create_timestamped_backup(&path)?;
-            backup_path_out = Some(backup_path.display().to_string());
+            backup_path_out = Some(clean_path_string(&backup_path));
         }
 
         write_atomic(&path, merged.as_bytes())?;
@@ -554,12 +939,15 @@ fn install_target_inner(
         backup_path: backup_path_out,
         created: !existed,
         dry_run,
+        command: launcher.command.clone(),
+        args: launcher.args.clone(),
     })
 }
 
 fn install_targets_inner(
     targets: &[AgentTarget],
     base_dir: Option<&Path>,
+    launcher: &McpLauncherConfig,
     dry_run: bool,
 ) -> Result<Vec<InstallReport>, InstallerError> {
     if targets.is_empty() {
@@ -568,9 +956,24 @@ fn install_targets_inner(
 
     let mut reports = Vec::with_capacity(targets.len());
     for &target in targets {
-        reports.push(install_target_inner(target, base_dir, dry_run)?);
+        reports.push(install_target_inner(target, base_dir, launcher, dry_run)?);
     }
     Ok(reports)
+}
+
+fn open_private_new_file(path: &Path) -> Result<File, std::io::Error> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+    }
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
 }
 
 fn create_timestamped_backup(original: &Path) -> Result<PathBuf, InstallerError> {
@@ -614,8 +1017,9 @@ fn create_timestamped_backup(original: &Path) -> Result<PathBuf, InstallerError>
             Err(e) => return Err(InstallerError::Io(e)),
         }
 
-        // create_new(true) uses O_CREAT | O_EXCL, atomically refusing to follow any symlink.
-        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+        // create_new(true) uses O_CREAT | O_EXCL with 0o600 permissions on Unix,
+        // atomically refusing to follow any symlink and keeping user API keys private.
+        match open_private_new_file(&candidate) {
             Ok(f) => break (candidate, f),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                 attempt = attempt
@@ -662,7 +1066,7 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), InstallerError> {
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(InstallerError::Io(e)),
         }
-        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+        match open_private_new_file(&candidate) {
             Ok(f) => break (candidate, f),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(InstallerError::Io(e)),
@@ -755,8 +1159,11 @@ mod tests {
         let merged: Value = serde_json::from_str(&fs::read_to_string(&target_path).unwrap()).unwrap();
         assert_eq!(merged["theme"], "dark");
         assert_eq!(merged["mcpServers"]["filesystem"]["command"], "npx");
-        assert_eq!(merged["mcpServers"]["flowcyto"]["command"], "flowcyto-mcp");
-        assert_eq!(merged["mcpServers"]["flowcyto"]["args"], json!([]));
+        let cmd = merged["mcpServers"]["flowcyto"]["command"].as_str().unwrap();
+        let args = merged["mcpServers"]["flowcyto"]["args"].as_array().unwrap();
+        assert_ne!(cmd, "flowcyto-mcp", "must never write bare flowcyto-mcp command");
+        assert!(!args.is_empty(), "MCP launcher args must not be empty");
+        assert_eq!(cmd, report.command);
         assert_eq!(
             merged["mcpServers"]["flowcyto"]["env"]["FLOWCYTO_WS_PORT"],
             "47831"
@@ -765,6 +1172,14 @@ mod tests {
             merged["mcpServers"]["flowcyto"]["env"]["FLOWCYTO_WS_URL"],
             "ws://127.0.0.1:47831"
         );
+
+        #[cfg(unix)]
+        {
+            let cfg_mode = fs::metadata(&target_path).unwrap().permissions().mode() & 0o777;
+            let bak_mode = fs::metadata(&bak_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(cfg_mode, 0o600, "merged config must be 0o600 on Unix");
+            assert_eq!(bak_mode, 0o600, "backup config must be 0o600 on Unix");
+        }
     }
 
     #[test]
@@ -792,7 +1207,8 @@ args = ["-y", "@modelcontextprotocol/server-github"]
         assert!(updated.contains("model = \"gpt-5\""));
         assert!(updated.contains("[mcp_servers.github]"));
         assert!(updated.contains("[mcp_servers.flowcyto]"));
-        assert!(updated.contains("command = \"flowcyto-mcp\""));
+        assert!(!updated.contains("command = \"flowcyto-mcp\""));
+        assert!(updated.contains(&format!("command = \"{}\"", report.command)));
         assert!(updated.contains("FLOWCYTO_WS_PORT = \"47831\""));
         assert!(updated.contains("FLOWCYTO_WS_URL = \"ws://127.0.0.1:47831\""));
     }
@@ -865,7 +1281,67 @@ args = ["-y", "@modelcontextprotocol/server-github"]
         let vscode_raw = fs::read_to_string(AgentTarget::Vscode.resolve_path_in_dir(dir.path())).unwrap();
         let vscode_val: Value = serde_json::from_str(&vscode_raw).unwrap();
         assert_eq!(vscode_val["servers"]["flowcyto"]["type"], "stdio");
-        assert_eq!(vscode_val["servers"]["flowcyto"]["command"], "flowcyto-mcp");
+        assert_ne!(vscode_val["servers"]["flowcyto"]["command"], "flowcyto-mcp");
+        assert!(!vscode_val["servers"]["flowcyto"]["args"].as_array().unwrap().is_empty());
+
+        // Markdown must never emit unscoped `npx flowcyto`!
+        let md_raw = fs::read_to_string(AgentTarget::Chatgpt.resolve_path_in_dir(dir.path())).unwrap();
+        assert!(
+            !md_raw.contains("npx flowcyto "),
+            "Markdown instructions must never reference unscoped 'npx flowcyto'"
+        );
+    }
+
+    #[test]
+    fn resolves_bundled_resource_dir_mcp_script_and_vault_workspace_root() {
+        let res_dir = tempdir().unwrap();
+        let vault_dir = tempdir().unwrap();
+        let cfg_dir = tempdir().unwrap();
+
+        let nested_res = res_dir.path().join("resources");
+        fs::create_dir_all(&nested_res).unwrap();
+        let mcp_bundle = nested_res.join(BUNDLED_MCP_FILENAME);
+        let cli_bundle = nested_res.join(BUNDLED_CLI_FILENAME);
+        fs::write(&mcp_bundle, "// bundled mcp").unwrap();
+        fs::write(&cli_bundle, "// bundled cli").unwrap();
+
+        let reports = install_targets_in_dir_with_context(
+            &[AgentTarget::ClaudeDesktop, AgentTarget::Codex, AgentTarget::Chatgpt],
+            cfg_dir.path(),
+            Some(res_dir.path()),
+            Some(vault_dir.path()),
+            false,
+        )
+        .unwrap();
+
+        let expected_mcp = clean_path_string(&mcp_bundle.canonicalize().unwrap());
+        let expected_vault = clean_path_string(vault_dir.path());
+
+        let claude_path = AgentTarget::ClaudeDesktop.resolve_path_in_dir(cfg_dir.path());
+        let claude_val: Value =
+            serde_json::from_str(&fs::read_to_string(&claude_path).unwrap()).unwrap();
+        let cmd = claude_val["mcpServers"]["flowcyto"]["command"].as_str().unwrap();
+        assert!(
+            cmd == "node" || cmd.ends_with("node") || cmd.ends_with("node.exe"),
+            "expected resolved node executable, got {cmd}"
+        );
+        assert_eq!(
+            claude_val["mcpServers"]["flowcyto"]["args"],
+            json!([expected_mcp, "--workspace-root", expected_vault])
+        );
+        assert_eq!(reports[0].args[0], expected_mcp);
+        assert_eq!(reports[0].args[1], "--workspace-root");
+        assert_eq!(reports[0].args[2], expected_vault);
+
+        let codex_raw =
+            fs::read_to_string(AgentTarget::Codex.resolve_path_in_dir(cfg_dir.path())).unwrap();
+        assert!(codex_raw.contains(&expected_mcp));
+        assert!(codex_raw.contains("--workspace-root"));
+
+        let md_raw =
+            fs::read_to_string(AgentTarget::Chatgpt.resolve_path_in_dir(cfg_dir.path())).unwrap();
+        assert!(md_raw.contains(&expected_mcp));
+        assert!(!md_raw.contains("npx flowcyto "));
     }
 
     #[test]

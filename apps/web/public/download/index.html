@@ -16,8 +16,8 @@
         --ink: #0f172a;
         --text: #334155;
         --mute: #64748b;
-        --accent: #0284c7;
-        --accent-2: #0d9488;
+        --accent: #0369a1;
+        --accent-2: #0f766e;
         --pill-bg: rgba(2, 132, 199, 0.09);
         --pill-line: rgba(2, 132, 199, 0.22);
         --pill-ink: #0369a1;
@@ -175,6 +175,60 @@
       }
       .os-tab:hover {
         color: var(--ink);
+      }
+      .os-tab:focus-visible,
+      .primary-btn:focus-visible,
+      .alt-chip:focus-visible,
+      .web-btn:focus-visible,
+      .nav-link:focus-visible,
+      .troubleshoot summary:focus-visible {
+        outline: 2px solid var(--ink);
+        outline-offset: 2px;
+      }
+      .mobile-banner {
+        display: none;
+        width: 100%;
+        background: var(--pill-bg);
+        border: 1px solid var(--pill-line);
+        color: var(--ink);
+        border-radius: 12px;
+        padding: 12px 15px;
+        margin-bottom: 18px;
+        font-size: 13px;
+        text-align: center;
+        line-height: 1.45;
+      }
+      .mobile-banner.visible {
+        display: block;
+      }
+      .troubleshoot {
+        margin: -10px 0 20px;
+        background: var(--subtle);
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        padding: 10px 14px;
+        font-size: 12.5px;
+        color: var(--mute);
+      }
+      .troubleshoot summary {
+        cursor: pointer;
+        font-weight: 600;
+        color: var(--text);
+        user-select: none;
+      }
+      .troubleshoot p {
+        margin-top: 8px;
+        line-height: 1.5;
+      }
+      .troubleshoot code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11.5px;
+        background: var(--surface);
+        border: 1px solid var(--line);
+        padding: 2px 6px;
+        border-radius: 5px;
+        color: var(--ink);
+        word-break: break-all;
       }
       .os-tab.active {
         background: var(--surface);
@@ -384,7 +438,9 @@
           </div>
         </div>
 
-        <div class="cta-box">
+        <div class="mobile-banner" id="mobile-banner" role="note"></div>
+
+        <div class="cta-box" id="cta-panel" role="tabpanel">
           <a class="primary-btn" id="primary-btn" href="https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-macOS.dmg">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M12 3v12m-5-5 5 5 5-5" />
@@ -396,13 +452,14 @@
             <strong>FlowCyto-macOS.dmg</strong> · Works on all Macs (Apple Silicon M1–M4 &amp; Intel)
           </p>
           <div class="alt-links" id="alt-links"></div>
-          <div class="secondary-row">
-            <a class="web-btn" href="../">Or open FlowCyto in your browser (No install needed) →</a>
+          <div class="secondary-row" id="secondary-row">
+            <a class="web-btn" id="web-btn" href="../">Or open FlowCyto in your browser (No install needed) →</a>
           </div>
         </div>
 
-        <div class="steps-title" id="steps-heading">How to open on Mac (takes 10 seconds)</div>
+        <div class="steps-title" id="steps-heading">How to open on Mac (3 quick steps)</div>
         <div class="steps" id="steps-grid"></div>
+        <div id="troubleshoot-slot"></div>
 
         <div class="privacy">
           <span aria-hidden="true">🔒</span>
@@ -436,24 +493,29 @@
             steps: [
               { title: '1. Open the download', body: 'Double-click <code>FlowCyto-macOS.dmg</code> in your Downloads folder.' },
               { title: '2. Move to Applications', body: 'Drag the <strong>FlowCyto</strong> icon onto the <strong>Applications</strong> folder shortcut.' },
-              { title: '3. First launch only', body: '<strong>Right-click → Open</strong> FlowCyto (since this open-source app is unsigned). On macOS Sequoia, allow once under <em>System Settings → Privacy &amp; Security</em>.' },
+              { title: '3. Allow once (macOS 15 Sequoia+)', body: 'Open <strong>FlowCyto</strong> from Applications. When macOS warns it cannot verify the app, click <strong>Done</strong> (not Move to Trash), then open <em>System Settings → Privacy &amp; Security</em>, scroll down, and click <strong>Open Anyway</strong>.' },
             ],
+            troubleshoot: {
+              summary: 'macOS says "FlowCyto is damaged and can’t be opened"?',
+              body: 'Because this open-source app is not Apple-notarized, macOS adds a quarantine flag to downloads. Open Terminal and run <code>xattr -cr /Applications/FlowCyto.app</code>, then launch FlowCyto normally.',
+            },
           },
           windows: {
             detectedLabel: 'Windows detected (64-bit)',
             buttonLabel: 'Download FlowCyto for Windows',
             file: 'FlowCyto-Windows-Setup.exe',
             matcher: (n) => n === 'FlowCyto-Windows-Setup.exe' || n.endsWith('_x64-setup.exe'),
-            meta: 'Standard Windows 10 / 11 installer (.exe)',
+            meta: 'Standard Windows 10 / 11 installer (.exe) · No admin rights required',
             alts: [
               { label: 'MSI Installer (IT / Enterprise)', file: 'FlowCyto-Windows.msi', matcher: (n) => n === 'FlowCyto-Windows.msi' || n.endsWith('.msi') },
             ],
             stepsTitle: 'How to install on Windows (3 quick steps)',
             steps: [
-              { title: '1. Run the installer', body: 'Double-click <code>FlowCyto-Windows-Setup.exe</code> in your Downloads folder.' },
-              { title: '2. Allow first-run check', body: 'If Windows SmartScreen appears, click <strong>More info</strong> and then <strong>Run anyway</strong>.' },
+              { title: '1. Keep & run the installer', body: 'If Edge/Chrome asks to confirm the download, choose <strong>Keep</strong>, then double-click <code>FlowCyto-Windows-Setup.exe</code> (installs per-user with no admin prompt).' },
+              { title: '2. Allow SmartScreen once', body: 'If Windows SmartScreen appears, click <strong>More info</strong> and then <strong>Run anyway</strong>.' },
               { title: '3. Open from Start Menu', body: 'Launch <strong>FlowCyto</strong> and drop any <code>.fcs</code> or <code>.wsp</code> files right into the window.' },
             ],
+            troubleshoot: null,
           },
           linux: {
             detectedLabel: 'Linux detected (x64 & ARM64)',
@@ -470,25 +532,41 @@
             stepsTitle: 'How to run on Linux',
             steps: [
               { title: 'Ubuntu / Debian', body: 'Install with <code>sudo apt install ./FlowCyto-Linux-x64.deb</code> or double-click in Software Center.' },
-              { title: 'Any Distro (AppImage)', body: 'Run <code>chmod +x FlowCyto-Linux-x64.AppImage &amp;&amp; ./FlowCyto-Linux-x64.AppImage</code>.' },
+              { title: 'Any Distro (AppImage)', body: 'Run <code>chmod +x FlowCyto-Linux-x64.AppImage &amp;&amp; ./FlowCyto-Linux-x64.AppImage</code>. On Ubuntu 22.04/24.04 without FUSE 2, add <code>--appimage-extract-and-run</code> or install <code>libfuse2</code>.' },
               { title: 'Wayland & NVIDIA ready', body: 'Built-in DMA-BUF safety guards work automatically across X11 and Wayland.' },
             ],
+            troubleshoot: null,
           },
         };
 
-        function detectOS() {
+        function readHashOS() {
           const hash = window.location.hash.replace('#', '').toLowerCase();
           if (hash === 'mac' || hash === 'macos') return 'mac';
           if (hash === 'win' || hash === 'windows') return 'windows';
           if (hash === 'linux') return 'linux';
-          const platform = ((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || '').toLowerCase();
-          const ua = (navigator.userAgent || '').toLowerCase();
-          if (platform.includes('win') || ua.includes('windows')) return 'windows';
-          if ((platform.includes('linux') || ua.includes('linux')) && !ua.includes('android')) return 'linux';
-          return 'mac';
+          return null;
         }
 
-        let activeOS = detectOS();
+        function detectClientOS() {
+          const platform = ((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || '').toLowerCase();
+          const ua = (navigator.userAgent || '').toLowerCase();
+          const isMobileUA =
+            (navigator.userAgentData && navigator.userAgentData.mobile) ||
+            /iphone|ipad|ipod|android|mobile|tablet/i.test(ua) ||
+            (navigator.maxTouchPoints > 1 && /mac/i.test(platform));
+          if (isMobileUA) return 'mobile';
+          if (ua.includes('cros')) return 'chromeos';
+          if (platform.includes('win') || ua.includes('windows')) return 'windows';
+          if (platform.includes('linux') || ua.includes('linux')) return 'linux';
+          if (platform.includes('mac') || ua.includes('macintosh') || ua.includes('mac os x')) return 'mac';
+          return 'unknown';
+        }
+
+        const detectedClientOS = detectClientOS();
+        const isDesktopDetected =
+          detectedClientOS === 'mac' || detectedClientOS === 'windows' || detectedClientOS === 'linux';
+        let activeOS = readHashOS() || (isDesktopDetected ? detectedClientOS : 'mac');
+        let userSelectedTab = !!readHashOS();
         let releaseData = null;
 
         function fmtMb(bytes) {
@@ -503,39 +581,80 @@
           return { url: LATEST_DL + fallbackFile, name: fallbackFile, size: null };
         }
 
+        function detectedBadgeLabel() {
+          const base =
+            detectedClientOS === 'mobile'
+              ? 'Mobile / Tablet detected'
+              : detectedClientOS === 'chromeos'
+                ? 'Chromebook detected'
+                : detectedClientOS === 'unknown'
+                  ? 'Choose your desktop OS below'
+                  : CONFIGS[detectedClientOS].detectedLabel;
+          return base + (releaseData ? ' · ' + releaseData.tag_name : '');
+        }
+
         function render() {
           const cfg = CONFIGS[activeOS];
-          const detectedOS = detectOS();
-          document.getElementById('detected-text').textContent =
-            CONFIGS[detectedOS].detectedLabel + (releaseData ? ' · ' + releaseData.tag_name : '');
+          document.getElementById('detected-text').textContent = detectedBadgeLabel();
 
+          const mobileBanner = document.getElementById('mobile-banner');
+          const showWebFirst = !isDesktopDetected && !userSelectedTab;
+          if (!isDesktopDetected) {
+            mobileBanner.classList.add('visible');
+            mobileBanner.innerHTML =
+              detectedClientOS === 'chromeos'
+                ? '<strong>FlowCyto Desktop</strong> installers are built for Mac, Windows, and Linux. On Chromebook, launch <strong>Web Studio</strong> right in your browser (or pick Linux below if Crostini is enabled).'
+                : '<strong>FlowCyto Desktop</strong> installers are for Mac, Windows, and Linux workstations. Try <strong>Web Studio</strong> right now on this device, or switch tabs below to grab a desktop installer.';
+          } else {
+            mobileBanner.classList.remove('visible');
+          }
+
+          const tabOrder = ['mac', 'windows', 'linux'];
           document.querySelectorAll('.os-tab').forEach((btn) => {
             const isActive = btn.dataset.os === activeOS;
             btn.classList.toggle('active', isActive);
             btn.setAttribute('aria-selected', String(isActive));
+            btn.setAttribute('aria-controls', 'cta-panel');
+            btn.tabIndex = isActive ? 0 : -1;
           });
 
           const primary = resolveAsset(cfg.matcher, cfg.file);
-          document.getElementById('primary-btn').href = primary.url;
-          document.getElementById('primary-label').textContent = cfg.buttonLabel;
-          document.getElementById('primary-meta').innerHTML =
-            '<strong>' +
-            primary.name +
-            '</strong>' +
-            (primary.size ? ' (' + fmtMb(primary.size) + ')' : '') +
-            ' · ' +
-            cfg.meta;
+          const primaryBtn = document.getElementById('primary-btn');
+          const primaryLabel = document.getElementById('primary-label');
+          const primaryMeta = document.getElementById('primary-meta');
+          const secondaryRow = document.getElementById('secondary-row');
+
+          if (showWebFirst) {
+            primaryBtn.href = '../';
+            primaryLabel.textContent = 'Launch FlowCyto Web Studio';
+            primaryMeta.innerHTML =
+              'Runs directly in your browser · No install needed · Desktop installers available under the tabs above';
+            secondaryRow.style.display = 'none';
+          } else {
+            primaryBtn.href = primary.url;
+            primaryLabel.textContent = cfg.buttonLabel;
+            primaryMeta.innerHTML =
+              '<strong>' +
+              primary.name +
+              '</strong>' +
+              (primary.size ? ' (' + fmtMb(primary.size) + ')' : '') +
+              ' · ' +
+              cfg.meta;
+            secondaryRow.style.display = 'flex';
+          }
 
           const altContainer = document.getElementById('alt-links');
           altContainer.innerHTML = '';
-          cfg.alts.forEach((alt) => {
-            const item = resolveAsset(alt.matcher, alt.file);
-            const a = document.createElement('a');
-            a.className = 'alt-chip';
-            a.href = item.url;
-            a.textContent = alt.label + (item.size ? ' · ' + fmtMb(item.size) : '');
-            altContainer.appendChild(a);
-          });
+          if (!showWebFirst) {
+            cfg.alts.forEach((alt) => {
+              const item = resolveAsset(alt.matcher, alt.file);
+              const a = document.createElement('a');
+              a.className = 'alt-chip';
+              a.href = item.url;
+              a.textContent = alt.label + (item.size ? ' · ' + fmtMb(item.size) : '');
+              altContainer.appendChild(a);
+            });
+          }
 
           document.getElementById('steps-heading').textContent = cfg.stepsTitle;
           const stepsGrid = document.getElementById('steps-grid');
@@ -549,19 +668,43 @@
               '<p>' + st.body + '</p>';
             stepsGrid.appendChild(card);
           });
+
+          const troubleSlot = document.getElementById('troubleshoot-slot');
+          troubleSlot.innerHTML = cfg.troubleshoot
+            ? '<details class="troubleshoot"><summary>' +
+              cfg.troubleshoot.summary +
+              '</summary><p>' +
+              cfg.troubleshoot.body +
+              '</p></details>'
+            : '';
+
+          return tabOrder;
         }
 
-        document.querySelectorAll('.os-tab').forEach((btn) => {
+        const tabs = Array.from(document.querySelectorAll('.os-tab'));
+        tabs.forEach((btn, idx) => {
           btn.addEventListener('click', () => {
             activeOS = btn.dataset.os;
+            userSelectedTab = true;
             history.replaceState(null, '', '#' + activeOS);
             render();
+          });
+          btn.addEventListener('keydown', (e) => {
+            if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+            e.preventDefault();
+            const next = tabs[(idx + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length];
+            next.focus();
+            next.click();
           });
         });
 
         window.addEventListener('hashchange', () => {
-          activeOS = detectOS();
-          render();
+          const fromHash = readHashOS();
+          if (fromHash) {
+            activeOS = fromHash;
+            userSelectedTab = true;
+            render();
+          }
         });
 
         render();

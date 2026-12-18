@@ -5,6 +5,10 @@ import path from 'node:path';
 import readline from 'node:readline';
 import {
   analyzeStudy,
+  applyCompensation,
+  buildCompensationMatrix,
+  checkFmoBoundary,
+  classifySampleRole,
   compareSamples,
   computePopulationStats,
   createEmptyWorkspace,
@@ -21,12 +25,19 @@ import {
   runTimeSeriesQc,
   serializeWorkspaceJson,
   TOOL_SCHEMAS,
+  validateNotionId,
   type ColormapName,
+  type CompensationMatrix,
   type CytoToolContext,
   type CytoToolName,
   type FcsDataset,
+  type FmoValidationResult,
+  type GateNode,
   type NotionPlotAttachment,
+  type NotionPublishOptions,
+  type NotionPublishResult,
   type NotionReportInput,
+  type PanelDiagnosticsResult,
 } from '@flowcyto/cyto-core';
 import {
   BUILTIN_FLUOROPHORES,
@@ -71,6 +82,10 @@ export interface McpServerOptions {
   wsBridge?: WsBridgeBroadcaster;
   preloadStarterFixture?: boolean;
   notionFetch?: typeof fetch;
+  /** Maximum number of FCS/LMD datasets held simultaneously in memory (LRU eviction, default 32). */
+  maxCachedDatasets?: number;
+  /** Internal: share immutable preloaded starter datasets across isolated HTTP sessions. */
+  preloadedStarterDatasets?: ReadonlyMap<string, FcsDataset>;
 }
 
 export type WorkspaceMcpToolName =
@@ -97,18 +112,18 @@ export const ALL_MCP_TOOL_NAMES: readonly AllMcpToolName[] = [
 
 const WORKSPACE_TOOL_DESCRIPTIONS: Record<WorkspaceMcpToolName, string> = {
   list_files:
-    'List cytometry files (.fcs, .lmd, .acs, .wsp, .flowcyto.json) inside the workspace root safely.',
+    'List cytometry files (.fcs, .lmd, .acs, .wsp, .flowcyto, .flowcyto.json) inside the workspace root safely.',
   load_folder:
-    'Load all .fcs and .lmd files from a workspace directory into the active MCP session and emit sample:load events.',
+    'Load .fcs and .lmd files from a workspace directory into the active MCP session (LRU-capped) and emit sample:load events.',
   load_workspace:
-    'Load a .flowcyto.json workspace file from inside the workspace root into the active MCP session.',
+    'Load a .flowcyto.json, .flowcyto, or .json workspace file from inside the workspace root into the active MCP session.',
   save_workspace:
     'Atomically persist the active MCP session workspace to a .flowcyto.json or .flowcyto file inside the workspace root.',
   notion_publish:
-    'Publish or append a rich Notion ELN cytometry report (callout, stats tables, optional PNG figures) using NOTION_TOKEN or FLOWCYTO_NOTION_TOKEN env vars.',
+    'Publish or append a rich Notion ELN cytometry report (callout, stats tables, optional 512x512 PNG figures) using NOTION_TOKEN or FLOWCYTO_NOTION_TOKEN env vars.',
 };
 
-const WORKSPACE_TOOL_SCHEMAS: Record<WorkspaceMcpToolName, Record<string, unknown>> = {
+export const WORKSPACE_TOOL_SCHEMAS: Record<WorkspaceMcpToolName, Record<string, unknown>> = {
   list_files: {
     type: 'object',
     properties: {
@@ -126,7 +141,7 @@ const WORKSPACE_TOOL_SCHEMAS: Record<WorkspaceMcpToolName, Record<string, unknow
   load_workspace: {
     type: 'object',
     properties: {
-      filePath: { type: 'string', description: 'Workspace-contained path to a .flowcyto.json file' },
+      filePath: { type: 'string', description: 'Workspace-contained path to a .flowcyto.json, .flowcyto, or .json file' },
     },
     required: ['filePath'],
   },
@@ -143,12 +158,14 @@ const WORKSPACE_TOOL_SCHEMAS: Record<WorkspaceMcpToolName, Record<string, unknow
       sampleId: { type: 'string', description: 'Loaded sample ID (defaults to active sample)' },
       title: { type: 'string', description: 'Notion report page/section title' },
       parentPageId: { type: 'string', description: 'Target Notion Parent Page UUID (mutually exclusive with databaseId/appendToPageId)' },
-      databaseId: { type: 'string', description: 'Target Notion Database UUID (creates typed ELN row + report body)' },
+      databaseId: { type: 'string', description: 'Target Notion Database UUID (auto-detects database schema & title property)' },
       appendToPageId: { type: 'string', description: 'Existing Notion Page UUID to append this report to' },
+      baselineIds: { type: 'array', items: { type: 'string' }, description: 'Optional explicit baseline cohort sample IDs for cohort comparison' },
+      treatmentIds: { type: 'array', items: { type: 'string' }, description: 'Optional explicit treatment cohort sample IDs for cohort comparison' },
       includePlots: { type: 'boolean', description: 'Render and upload key 512x512 gating PNG plots to Notion (default true)' },
       includeDiagnostics: { type: 'boolean', description: 'Include panel diagnostic health section (default true)' },
-      includeComparison: { type: 'boolean', description: 'Include multi-sample cohort comparison table (default true)' },
-      embedUrl: { type: 'string', description: 'Optional FlowCyto live ?embed=notion URL to attach as a bookmark block' },
+      includeComparison: { type: 'boolean', description: 'Include multi-sample cohort comparison table when arms are specified or clearly labeled (default true)' },
+      embedUrl: { type: 'string', description: 'Optional FlowCyto live ?embed=notion URL to attach for built-in demo datasets' },
       notes: { type: 'string', description: 'Optional scientist summary notes' },
       tokenEnvVar: {
         type: 'string',
@@ -159,7 +176,115 @@ const WORKSPACE_TOOL_SCHEMAS: Record<WorkspaceMcpToolName, Record<string, unknow
   },
 };
 
-const TOOL_JSON_SCHEMAS: Record<CytoToolName, Record<string, unknown>> = {
+const GATE_NODE_JSON_SCHEMA: Record<string, unknown> = {
+  description:
+    'GateNode specification. Common fields: id, name, parentId (string | null), coordinateSpace ("display" in [0,1] or "raw"), optional color.',
+  oneOf: [
+    {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        name: { type: 'string' },
+        parentId: { type: ['string', 'null'] },
+        type: { const: 'polygon' },
+        xChannel: { type: 'string' },
+        yChannel: { type: 'string' },
+        vertices: {
+          type: 'array',
+          minItems: 3,
+          items: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 2 },
+        },
+        coordinateSpace: { type: 'string', enum: ['display', 'raw'] },
+        color: { type: 'string' },
+      },
+      required: ['id', 'name', 'parentId', 'type', 'xChannel', 'yChannel', 'vertices'],
+    },
+    {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        name: { type: 'string' },
+        parentId: { type: ['string', 'null'] },
+        type: { const: 'rectangle' },
+        xChannel: { type: 'string' },
+        yChannel: { type: 'string' },
+        xMin: { type: 'number' },
+        xMax: { type: 'number' },
+        yMin: { type: 'number' },
+        yMax: { type: 'number' },
+        coordinateSpace: { type: 'string', enum: ['display', 'raw'] },
+        color: { type: 'string' },
+      },
+      required: ['id', 'name', 'parentId', 'type', 'xChannel', 'yChannel', 'xMin', 'xMax', 'yMin', 'yMax'],
+    },
+    {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        name: { type: 'string' },
+        parentId: { type: ['string', 'null'] },
+        type: { const: 'ellipse' },
+        xChannel: { type: 'string' },
+        yChannel: { type: 'string' },
+        cx: { type: 'number' },
+        cy: { type: 'number' },
+        rx: { type: 'number' },
+        ry: { type: 'number' },
+        angleRad: { type: 'number' },
+        coordinateSpace: { type: 'string', enum: ['display', 'raw'] },
+        color: { type: 'string' },
+      },
+      required: ['id', 'name', 'parentId', 'type', 'xChannel', 'yChannel', 'cx', 'cy', 'rx', 'ry', 'angleRad'],
+    },
+    {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        name: { type: 'string' },
+        parentId: { type: ['string', 'null'] },
+        type: { const: 'quadrant' },
+        xChannel: { type: 'string' },
+        yChannel: { type: 'string' },
+        cx: { type: 'number' },
+        cy: { type: 'number' },
+        region: { type: 'string', enum: ['Q1', 'Q2', 'Q3', 'Q4'] },
+        coordinateSpace: { type: 'string', enum: ['display', 'raw'] },
+        color: { type: 'string' },
+      },
+      required: ['id', 'name', 'parentId', 'type', 'xChannel', 'yChannel', 'cx', 'cy', 'region'],
+    },
+    {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        name: { type: 'string' },
+        parentId: { type: ['string', 'null'] },
+        type: { const: 'range' },
+        xChannel: { type: 'string' },
+        min: { type: 'number' },
+        max: { type: 'number' },
+        coordinateSpace: { type: 'string', enum: ['display', 'raw'] },
+        color: { type: 'string' },
+      },
+      required: ['id', 'name', 'parentId', 'type', 'xChannel', 'min', 'max'],
+    },
+    {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        name: { type: 'string' },
+        parentId: { type: ['string', 'null'] },
+        type: { const: 'boolean' },
+        op: { type: 'string', enum: ['AND', 'OR', 'NOT'] },
+        refs: { type: 'array', items: { type: 'string' }, minItems: 1 },
+        color: { type: 'string' },
+      },
+      required: ['id', 'name', 'parentId', 'type', 'op', 'refs'],
+    },
+  ],
+};
+
+export const TOOL_JSON_SCHEMAS: Record<CytoToolName, Record<string, unknown>> = {
   inspect: {
     type: 'object',
     properties: {
@@ -213,13 +338,13 @@ const TOOL_JSON_SCHEMAS: Record<CytoToolName, Record<string, unknown>> = {
   gate: {
     type: 'object',
     properties: {
-      sampleId: { type: 'string' },
-      filePath: { type: 'string' },
+      sampleId: { type: 'string', description: 'Loaded sample ID or workspace-contained path' },
+      filePath: { type: 'string', description: 'Optional FCS/LMD file path inside workspace root' },
       action: { type: 'string', enum: ['add', 'update', 'remove', 'evaluate', 'check_fmo'] },
-      gate: { type: 'object' },
-      gateId: { type: 'string' },
-      fmoSampleId: { type: 'string' },
-      maxFmoLeakagePct: { type: 'number' },
+      gate: GATE_NODE_JSON_SCHEMA,
+      gateId: { type: 'string', description: 'Target gate ID for remove/check_fmo' },
+      fmoSampleId: { type: 'string', description: 'Required FMO control sample ID or file path for action="check_fmo"' },
+      maxFmoLeakagePct: { type: 'number', description: 'Maximum allowed FMO leakage % (default 1.0)' },
     },
     required: ['action'],
   },
@@ -228,7 +353,7 @@ const TOOL_JSON_SCHEMAS: Record<CytoToolName, Record<string, unknown>> = {
     properties: {
       sampleId: { type: 'string' },
       filePath: { type: 'string' },
-      applyToWorkspace: { type: 'boolean' },
+      applyToWorkspace: { type: 'boolean', description: 'Replace workspace gates with proposed hierarchy' },
     },
   },
   apply_template: {
@@ -236,7 +361,10 @@ const TOOL_JSON_SCHEMAS: Record<CytoToolName, Record<string, unknown>> = {
     properties: {
       sampleId: { type: 'string' },
       filePath: { type: 'string' },
-      templateId: { type: 'string' },
+      templateId: {
+        type: 'string',
+        description: `Built-in template ID (${BUILTIN_GATING_TEMPLATES.map((t) => t.id).join(', ')})`,
+      },
       applyToWorkspace: { type: 'boolean' },
     },
     required: ['templateId'],
@@ -300,13 +428,15 @@ const TOOL_JSON_SCHEMAS: Record<CytoToolName, Record<string, unknown>> = {
     properties: {
       sampleId: { type: 'string' },
       filePath: { type: 'string' },
-      xChannel: { type: 'string' },
-      yChannel: { type: 'string' },
+      xChannel: { type: 'string', description: 'X-axis channel name, stain, or ontology alias' },
+      yChannel: { type: 'string', description: 'Optional Y-axis channel (omit for 1D histogram)' },
+      xTransform: { type: 'object', description: 'Optional TransformSpec override for X-axis' },
+      yTransform: { type: 'object', description: 'Optional TransformSpec override for Y-axis' },
       format: { type: 'string', enum: ['svg', 'pdf', 'png', 'ascii'] },
       plotType: { type: 'string', enum: ['density', 'contour', 'histogram'] },
       theme: { type: 'string', enum: ['light', 'dark'] },
       colormap: { type: 'string', enum: ['viridis', 'turbo', 'plasma', 'magma', 'jet'] },
-      gateId: { type: 'string' },
+      gateId: { type: 'string', description: 'Existing workspace gate ID to subset plotted events' },
       outPath: {
         type: 'string',
         description: 'Optional workspace-contained path to write plot directly to disk and return { outPath, bytes }',
@@ -413,18 +543,18 @@ const TOOL_ANNOTATIONS: Record<
   compensate: { title: 'Compute / Apply Compensation', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   unmix: { title: 'Full-Spectrum Unmixing', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   gate: { title: 'Manage Gating Hierarchy', readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
-  propose_gates: { title: 'AI Gate Proposal', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-  apply_template: { title: 'Apply Gating Template', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  propose_gates: { title: 'AI Gate Proposal', readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+  apply_template: { title: 'Apply Gating Template', readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
   stats: { title: 'Population Statistics', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   dimred: { title: 'PCA / UMAP / FlowSOM / Leiden', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   cell_cycle: { title: 'Cell Cycle DNA Fit', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   proliferation: { title: 'CFSE Proliferation Fit', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   bead_assay: { title: 'Multiplex Bead Assay', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  plot: { title: 'Render Cytometry Plot', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  convert: { title: 'Export Interop Format', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  plot: { title: 'Render Cytometry Plot', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  convert: { title: 'Export Interop Format', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   migrate: { title: 'Migrate Legacy Workspace', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   diff: { title: 'Semantic FCS / Workspace Diff', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  analyze_study: { title: 'End-to-End Study Analysis', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  analyze_study: { title: 'End-to-End Study Analysis', readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   compare_samples: { title: 'Compare Cohort Samples', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   diagnose_panel: { title: 'Audit Panel Health', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   notion_export: { title: 'Export Notion Report Payload', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -538,13 +668,228 @@ function isSupportedWorkspaceFile(fileName: string): boolean {
     lower.endsWith('.lmd') ||
     lower.endsWith('.acs') ||
     lower.endsWith('.wsp') ||
-    lower.endsWith('.flowcyto.json')
+    lower.endsWith('.flowcyto.json') ||
+    lower.endsWith('.flowcyto')
   );
 }
 
 const MAX_FCS_FILE_BYTES = 512 * 1024 * 1024;
 const MAX_TEXT_FILE_BYTES = 50 * 1024 * 1024;
 const MAX_WORKSPACE_SCAN_FILES = 500;
+const DEFAULT_MAX_CACHED_DATASETS = 32;
+const MAX_INLINE_CONVERT_BYTES = 2 * 1024 * 1024;
+
+function shellSingleQuote(val: string): string {
+  return `'${val.replace(/'/g, `'\\''`)}'`;
+}
+
+function isDatasetAlreadyCompensated(ds: FcsDataset): boolean {
+  const entry = Object.entries(ds.keywords).find(([k]) => {
+    const upper = k.trim().toUpperCase();
+    return upper === 'FLOWCYTO_COMPENSATED' || upper === '$FLOWCYTO_COMPENSATED';
+  });
+  const val = String(entry?.[1] ?? '').trim().toLowerCase();
+  return val === 'true' || val === '1';
+}
+
+function canApplyCompMatrix(ds: FcsDataset, comp: CompensationMatrix): boolean {
+  if (!comp || comp.channels.length === 0) return false;
+  return comp.channels.every((ch) => ds.channels.some((c) => c.name === ch));
+}
+
+function sanitizeDiagnostics(diag: PanelDiagnosticsResult): PanelDiagnosticsResult {
+  return {
+    ...diag,
+    issues: diag.issues.map((iss) => ({
+      ...iss,
+      recommendation: iss.recommendation.replace(
+        /flowcyto compensate --use-embedded/g,
+        'flowcyto compensate <sample.fcs> --out <out.fcs>',
+      ),
+    })),
+  };
+}
+
+function isPositiveGateOnAxis(gate: GateNode, axis: 'x' | 'y'): boolean {
+  if (gate.type === 'boolean') return false;
+  if (gate.type === 'quadrant') {
+    return axis === 'x'
+      ? gate.region === 'Q2' || gate.region === 'Q3'
+      : gate.region === 'Q1' || gate.region === 'Q2';
+  }
+  if (gate.type === 'rectangle') {
+    return axis === 'x'
+      ? !(gate.xMin <= 0 && gate.xMax < 0.99)
+      : !(gate.yMin <= 0 && gate.yMax < 0.99);
+  }
+  if (gate.type === 'range') {
+    return axis === 'x' ? !(gate.min <= 0 && gate.max < 0.99) : false;
+  }
+  return true;
+}
+
+function inferFmoChannel(fmoDs: FcsDataset, refDs: FcsDataset): string | undefined {
+  const stem = fmoDs.sampleName.replace(/\.(fcs|lmd)$/i, '');
+  const afterFmo = stem.replace(/^.*FMO[-_\s]?/i, '');
+  const parts = afterFmo.split(/[-_/\s]+/).filter(Boolean);
+  for (const part of parts) {
+    const idx = resolveChannelIndex(refDs, part);
+    if (idx >= 0 && !refDs.channels[idx].isScatterOrTime) {
+      return refDs.channels[idx].name;
+    }
+  }
+  const allParts = stem.split(/[^a-zA-Z0-9]+/).filter((p) => p.length >= 2 && p.toLowerCase() !== 'fmo');
+  for (const part of allParts) {
+    const idx = resolveChannelIndex(refDs, part);
+    if (idx >= 0 && !refDs.channels[idx].isScatterOrTime) {
+      return refDs.channels[idx].name;
+    }
+  }
+  return undefined;
+}
+
+function readPngDimensions(bytes: Uint8Array): { width: number; height: number } {
+  if (bytes.length >= 24 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    return { width: view.getUint32(16, false), height: view.getUint32(20, false) };
+  }
+  return { width: 512, height: 512 };
+}
+
+/**
+ * Publish a Notion report with automatic Database property schema detection
+ * (prevents HTTP 400 when a user's Notion database omits optional ELN columns
+ * or uses a custom title property name) plus 30s timeout and redirect rejection.
+ */
+async function publishReportToNotionSmart(
+  reportInput: NotionReportInput,
+  options: NotionPublishOptions,
+): Promise<NotionPublishResult> {
+  const baseFetch = options.fetchImpl ?? globalThis.fetch;
+  if (typeof baseFetch !== 'function') {
+    throw new Error('Global fetch() is unavailable in this runtime');
+  }
+  const apiBase = (options.apiBaseUrl ?? 'https://api.notion.com').replace(/\/+$/, '');
+  const token = options.token.trim();
+
+  const hardenedFetch = (input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> => {
+    const mergedInit: RequestInit = {
+      ...init,
+      redirect: init?.redirect ?? 'error',
+      signal: init?.signal ?? (typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal ? AbortSignal.timeout(30_000) : undefined),
+    };
+    return baseFetch(input, mergedInit);
+  };
+
+  let dbTitleProp: string | undefined;
+  let dbSchemaTypes: Record<string, string> | undefined;
+  if (options.databaseId && options.databaseId.trim().length > 0 && token) {
+    try {
+      const dbId = validateNotionId(options.databaseId);
+      const dbRes = await hardenedFetch(`${apiBase}/v1/databases/${encodeURIComponent(dbId)}`, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Notion-Version': '2022-06-28',
+        },
+      });
+      if (dbRes.ok) {
+        const dbJson = (await dbRes.json().catch(() => null)) as {
+          properties?: Record<string, { type?: string }>;
+        } | null;
+        if (dbJson && dbJson.properties && typeof dbJson.properties === 'object') {
+          const types: Record<string, string> = {};
+          for (const [propName, def] of Object.entries(dbJson.properties)) {
+            if (def && typeof def === 'object' && typeof def.type === 'string') {
+              types[propName] = def.type;
+              if (def.type === 'title' && !dbTitleProp) {
+                dbTitleProp = propName;
+              }
+            }
+          }
+          if (Object.keys(types).length > 0) {
+            dbSchemaTypes = types;
+          }
+        }
+      }
+    } catch {
+      // Proceed cleanly with fallback handling on POST /v1/pages
+    }
+  }
+
+  const schemaAwareFetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> => {
+    const url = String(input);
+    const isDbPagePost =
+      Boolean(options.databaseId) &&
+      url.endsWith('/v1/pages') &&
+      (init?.method ?? 'GET').toUpperCase() === 'POST' &&
+      typeof init?.body === 'string';
+
+    if (isDbPagePost && dbSchemaTypes) {
+      try {
+        const bodyObj = JSON.parse(init!.body as string) as {
+          properties?: Record<string, Record<string, unknown>>;
+          [key: string]: unknown;
+        };
+        if (bodyObj.properties && typeof bodyObj.properties === 'object') {
+          const titleKey = dbTitleProp ?? 'Name';
+          const originalTitle =
+            bodyObj.properties[titleKey] ??
+            bodyObj.properties.Name ??
+            bodyObj.properties.title;
+          const filtered: Record<string, unknown> = {};
+          if (originalTitle) {
+            filtered[titleKey] = originalTitle;
+          }
+          for (const [propName, propVal] of Object.entries(bodyObj.properties)) {
+            if (propName === titleKey || propName === 'Name') continue;
+            const expectedType = dbSchemaTypes[propName];
+            if (
+              expectedType &&
+              propVal &&
+              typeof propVal === 'object' &&
+              Object.prototype.hasOwnProperty.call(propVal, expectedType)
+            ) {
+              filtered[propName] = propVal;
+            }
+          }
+          bodyObj.properties = filtered as Record<string, Record<string, unknown>>;
+          return hardenedFetch(input, { ...init, body: JSON.stringify(bodyObj) });
+        }
+      } catch {
+        // Fall through to normal request
+      }
+    }
+
+    const res = await hardenedFetch(input, init);
+    if (isDbPagePost && !dbSchemaTypes && res.status === 400) {
+      const errBody = await res.clone().text().catch(() => '');
+      if (/is not a property that exists/i.test(errBody)) {
+        try {
+          const bodyObj = JSON.parse(init!.body as string) as {
+            properties?: Record<string, unknown>;
+            [key: string]: unknown;
+          };
+          const titleKey = dbTitleProp ?? 'Name';
+          const titleVal = bodyObj.properties?.[titleKey] ?? bodyObj.properties?.Name;
+          if (titleVal) {
+            bodyObj.properties = { [titleKey]: titleVal };
+            return hardenedFetch(input, { ...init, body: JSON.stringify(bodyObj) });
+          }
+        } catch {
+          // Return original response
+        }
+      }
+    }
+    return res;
+  }) as unknown as typeof fetch;
+
+  return publishReportToNotion(reportInput, {
+    ...options,
+    propertyMap: dbTitleProp ? { ...options.propertyMap, title: dbTitleProp } : options.propertyMap,
+    fetchImpl: schemaAwareFetch,
+  });
+}
 
 const ALLOWED_PLOT_OUT_EXTS = new Set(['.svg', '.pdf', '.png', '.txt']);
 const CONVERT_TARGET_ALLOWED_EXTS: Record<string, readonly string[]> = {
@@ -669,12 +1014,21 @@ export class FlowCytoMcpEngine {
   readonly context: CytoToolContext;
   readonly wsBridge?: WsBridgeBroadcaster;
   readonly notionFetch?: typeof fetch;
+  readonly maxCachedDatasets: number;
   private readonly samplePaths = new Map<string, string>();
+  private readonly compensatedCache = new WeakMap<
+    FcsDataset,
+    { compKey: string; dataset: FcsDataset }
+  >();
 
   constructor(options: McpServerOptions = {}) {
     this.workspaceRoot = path.resolve(options.workspaceRoot ?? process.cwd());
     this.wsBridge = options.wsBridge;
     this.notionFetch = options.notionFetch;
+    this.maxCachedDatasets = Math.max(
+      1,
+      Math.floor(options.maxCachedDatasets ?? DEFAULT_MAX_CACHED_DATASETS),
+    );
     this.context = {
       datasets: new Map<string, FcsDataset>(),
       workspace: createEmptyWorkspace('FlowCyto MCP Session'),
@@ -686,10 +1040,23 @@ export class FlowCytoMcpEngine {
       options.preloadStarterFixture !== undefined ? options.preloadStarterFixture : !envNoFixtures;
 
     if (shouldPreload) {
-      const pbmc = generatePbmcStarterBundle(1500);
-      const healthy = parseFcs(pbmc.files['PBMC_Healthy_Donor1.fcs']);
-      const stim = parseFcs(pbmc.files['PBMC_Stimulated_Donor1.fcs']);
-      const fmo = parseFcs(pbmc.files['FMO_CCR7_BV605.fcs']);
+      let healthy: FcsDataset;
+      let stim: FcsDataset;
+      let fmo: FcsDataset;
+      if (
+        options.preloadedStarterDatasets?.has('PBMC_Healthy_Donor1.fcs') &&
+        options.preloadedStarterDatasets?.has('PBMC_Stimulated_Donor1.fcs') &&
+        options.preloadedStarterDatasets?.has('FMO_CCR7_BV605.fcs')
+      ) {
+        healthy = options.preloadedStarterDatasets.get('PBMC_Healthy_Donor1.fcs')!;
+        stim = options.preloadedStarterDatasets.get('PBMC_Stimulated_Donor1.fcs')!;
+        fmo = options.preloadedStarterDatasets.get('FMO_CCR7_BV605.fcs')!;
+      } else {
+        const pbmc = generatePbmcStarterBundle(1500);
+        healthy = parseFcs(pbmc.files['PBMC_Healthy_Donor1.fcs']);
+        stim = parseFcs(pbmc.files['PBMC_Stimulated_Donor1.fcs']);
+        fmo = parseFcs(pbmc.files['FMO_CCR7_BV605.fcs']);
+      }
       this.context.datasets.set('PBMC_Healthy_Donor1.fcs', healthy);
       this.context.datasets.set('PBMC_Stimulated_Donor1.fcs', stim);
       this.context.datasets.set('FMO_CCR7_BV605.fcs', fmo);
@@ -720,7 +1087,82 @@ export class FlowCytoMcpEngine {
           eventCount: fmo.eventCount,
         },
       ];
+      this.enforceDatasetCacheLimit();
     }
+  }
+
+  private touchDataset(key: string): void {
+    const existing = this.context.datasets.get(key);
+    if (!existing) return;
+    this.context.datasets.delete(key);
+    this.context.datasets.set(key, existing);
+  }
+
+  private enforceDatasetCacheLimit(): void {
+    while (this.context.datasets.size > this.maxCachedDatasets) {
+      let evictKey: string | undefined;
+      for (const k of this.context.datasets.keys()) {
+        if (k !== this.context.activeSampleId) {
+          evictKey = k;
+          break;
+        }
+      }
+      if (evictKey === undefined) {
+        evictKey = this.context.datasets.keys().next().value;
+      }
+      if (evictKey === undefined) break;
+      this.context.datasets.delete(evictKey);
+      this.samplePaths.delete(evictKey);
+    }
+  }
+
+  private putDataset(key: string, ds: FcsDataset, relPath?: string): void {
+    if (this.context.datasets.has(key)) {
+      this.context.datasets.delete(key);
+    }
+    this.context.datasets.set(key, ds);
+    if (relPath !== undefined) {
+      this.samplePaths.set(key, relPath);
+    }
+    this.enforceDatasetCacheLimit();
+  }
+
+  /**
+   * Return a dataset consistently compensated ONCE with the workspace's active compensation
+   * matrix when applicable (never double-compensating datasets already marked FLOWCYTO_COMPENSATED).
+   */
+  private getEvaluatedDataset(ds: FcsDataset): {
+    dataset: FcsDataset;
+    compensated: boolean;
+    compMatrix?: CompensationMatrix;
+  } {
+    const comp = this.context.workspace.compensationMatrices.at(-1);
+    if (isDatasetAlreadyCompensated(ds)) {
+      return { dataset: ds, compensated: true, compMatrix: comp };
+    }
+    if (comp && ds.modality === 'conventional' && canApplyCompMatrix(ds, comp)) {
+      const compKey = `${comp.id}:${comp.channels.join(',')}`;
+      const cached = this.compensatedCache.get(ds);
+      if (cached && cached.compKey === compKey) {
+        return { dataset: cached.dataset, compensated: true, compMatrix: comp };
+      }
+      const compensatedDs = applyCompensation(ds, comp);
+      this.compensatedCache.set(ds, { compKey, dataset: compensatedDs });
+      return { dataset: compensatedDs, compensated: true, compMatrix: comp };
+    }
+    return { dataset: ds, compensated: false };
+  }
+
+  private buildCompensatedContext(): CytoToolContext {
+    const datasets = new Map<string, FcsDataset>();
+    for (const [k, ds] of this.context.datasets.entries()) {
+      datasets.set(k, this.getEvaluatedDataset(ds).dataset);
+    }
+    return {
+      datasets,
+      workspace: this.context.workspace,
+      activeSampleId: this.context.activeSampleId,
+    };
   }
 
   private canonicalRoot(): string {
@@ -749,11 +1191,10 @@ export class FlowCytoMcpEngine {
       existingRel === relPath || (existingRel === undefined && !this.context.datasets.has(base))
         ? base
         : relPath;
-    this.context.datasets.set(key, ds);
-    this.samplePaths.set(key, relPath);
     if (options.setActive !== false) {
       this.context.activeSampleId = key;
     }
+    this.putDataset(key, ds, relPath);
     if (!this.context.workspace.samples.some((s) => s.id === key)) {
       this.context.workspace.samples.push({
         id: key,
@@ -807,7 +1248,8 @@ export class FlowCytoMcpEngine {
     }
 
     const rootCanon = this.canonicalRoot();
-    const isInside = (p: string) => p === rootCanon || p.startsWith(rootCanon + path.sep);
+    const rootPrefix = rootCanon.endsWith(path.sep) ? rootCanon : rootCanon + path.sep;
+    const isInside = (p: string) => p === rootCanon || p.startsWith(rootPrefix);
     const visited = new Set<string>();
     const results: Array<{ path: string; name: string; extension: string; sizeBytes: number }> = [];
 
@@ -906,11 +1348,18 @@ export class FlowCytoMcpEngine {
     if (toolName === 'load_workspace') {
       const filePath = typeof args.filePath === 'string' ? args.filePath : '';
       if (!filePath) throw new Error('load_workspace requires filePath');
-      const lower = filePath.toLowerCase();
-      if (!lower.endsWith('.flowcyto.json') && !lower.endsWith('.json')) {
-        throw new SecurityError('load_workspace requires a .flowcyto.json or .json file', 400);
-      }
       const safePath = resolveSafeWorkspacePath(this.workspaceRoot, filePath);
+      const lowerSafe = safePath.toLowerCase();
+      if (
+        !lowerSafe.endsWith('.flowcyto.json') &&
+        !lowerSafe.endsWith('.flowcyto') &&
+        !lowerSafe.endsWith('.json')
+      ) {
+        throw new SecurityError(
+          'load_workspace requires a .flowcyto.json, .flowcyto, or .json file',
+          400,
+        );
+      }
       assertFileSizeWithin(safePath, MAX_TEXT_FILE_BYTES, 'Workspace JSON');
       const raw = fs.readFileSync(safePath, 'utf8');
       const ws = parseWorkspaceJson(raw);
@@ -947,9 +1396,8 @@ export class FlowCytoMcpEngine {
               (!this.context.datasets.has(baseName) || this.samplePaths.get(baseName) === relSamplePath
                 ? baseName
                 : relSamplePath);
-            this.context.datasets.set(sampleKey, ds);
-            this.samplePaths.set(sampleKey, relSamplePath);
             if (!this.context.activeSampleId) this.context.activeSampleId = sampleKey;
+            this.putDataset(sampleKey, ds, relSamplePath);
             reloadedSamples.push(sampleKey);
             loaded = true;
             break;
@@ -1022,9 +1470,13 @@ export class FlowCytoMcpEngine {
         : this.context.activeSampleId ?? this.context.datasets.keys().next().value;
     if (!requestedKey) throw new Error('No dataset loaded in FlowCyto context');
     const direct = this.context.datasets.get(requestedKey);
-    if (direct) return { key: requestedKey, dataset: direct };
+    if (direct) {
+      this.touchDataset(requestedKey);
+      return { key: requestedKey, dataset: direct };
+    }
     for (const [k, candidate] of this.context.datasets.entries()) {
       if (candidate.sampleName === requestedKey) {
+        this.touchDataset(k);
         return { key: k, dataset: candidate };
       }
     }
@@ -1082,8 +1534,9 @@ export class FlowCytoMcpEngine {
     }
 
     const sampleRef = typeof args.sampleId === 'string' ? args.sampleId : undefined;
-    const { key, dataset } = this.resolveDatasetEntry(sampleRef);
-    const qc = runTimeSeriesQc(dataset);
+    const { key, dataset: rawDataset } = this.resolveDatasetEntry(sampleRef);
+    const { dataset, compensated, compMatrix } = this.getEvaluatedDataset(rawDataset);
+    const qc = runTimeSeriesQc(rawDataset);
     const gates = this.context.workspace.gates;
     const ev = evaluateGateDag(dataset, gates, {
       transforms: this.context.workspace.transforms,
@@ -1094,30 +1547,103 @@ export class FlowCytoMcpEngine {
       transforms: this.context.workspace.transforms,
       rootMask: qc.mask,
     });
-    const comp = this.context.workspace.compensationMatrices.at(-1);
     const model = this.context.workspace.unmixingModels.at(-1);
+
+    // Discover loaded FMO controls and compute FMO checks on compensated space
+    const fmoChannels: string[] = [];
+    const fmoChecks: FmoValidationResult[] = [];
+    for (const [, candidateDs] of this.context.datasets.entries()) {
+      if (classifySampleRole(candidateDs) !== 'fmo') continue;
+      const chName = inferFmoChannel(candidateDs, dataset);
+      if (!chName) continue;
+      fmoChannels.push(chName);
+      const targetGate = gates.find((g) => {
+        if (g.type === 'boolean') return false;
+        if (g.xChannel === chName && isPositiveGateOnAxis(g, 'x')) return true;
+        if ('yChannel' in g && g.yChannel === chName && isPositiveGateOnAxis(g, 'y')) return true;
+        return false;
+      });
+      if (targetGate) {
+        const evalFmo = this.getEvaluatedDataset(candidateDs).dataset;
+        fmoChecks.push(
+          checkFmoBoundary({
+            fmoDataset: evalFmo,
+            gate: targetGate,
+            allGates: gates,
+            channel: chName,
+            transforms: this.context.workspace.transforms,
+          }),
+        );
+      }
+    }
+
     const diagnostics =
       args.includeDiagnostics !== false
-        ? diagnosePanel(dataset, { comp, model, transforms: this.context.workspace.transforms })
+        ? sanitizeDiagnostics(
+            diagnosePanel(dataset, {
+              comp: compensated ? compMatrix : undefined,
+              model,
+              transforms: this.context.workspace.transforms,
+              fmoChannels,
+            }),
+          )
         : undefined;
 
     const allKeys = Array.from(this.context.datasets.keys());
     let comparison: NotionReportInput['comparison'];
     if (args.includeComparison !== false && allKeys.length >= 2 && gates.length > 0) {
-      const bio = allKeys
-        .map((id) => ({ id, dataset: this.context.datasets.get(id)! }))
-        .filter((x) => !/(unstained|comp_|spectral_ref_|^fmo)/i.test(x.dataset.sampleName));
-      if (bio.length >= 2) {
-        const mid = Math.ceil(bio.length / 2);
+      const explicitBase = Array.isArray(args.baselineIds)
+        ? (args.baselineIds as unknown[]).filter((v): v is string => typeof v === 'string' && v.length > 0)
+        : undefined;
+      const explicitTreat = Array.isArray(args.treatmentIds)
+        ? (args.treatmentIds as unknown[]).filter((v): v is string => typeof v === 'string' && v.length > 0)
+        : undefined;
+
+      let baseArm: Array<{ id: string; dataset: FcsDataset }> = [];
+      let treatArm: Array<{ id: string; dataset: FcsDataset }> = [];
+
+      if (explicitBase?.length && explicitTreat?.length) {
+        baseArm = explicitBase.map((id) => {
+          const resolved = this.resolveDatasetEntry(id);
+          return { id: resolved.key, dataset: this.getEvaluatedDataset(resolved.dataset).dataset };
+        });
+        treatArm = explicitTreat.map((id) => {
+          const resolved = this.resolveDatasetEntry(id);
+          return { id: resolved.key, dataset: this.getEvaluatedDataset(resolved.dataset).dataset };
+        });
+      } else {
+        const bio = allKeys
+          .map((id) => {
+            const raw = this.context.datasets.get(id)!;
+            return { id, raw, dataset: this.getEvaluatedDataset(raw).dataset };
+          })
+          .filter((x) => classifySampleRole(x.raw) === 'sample');
+
+        // Only auto-group when sample names carry explicit baseline/treatment labels (never arbitrary 50/50 split)
+        const baseRe = /(?:^|[^a-z])(healthy|control|ctrl|baseline|unstim|unstimulated|vehicle|dmso|wt|wildtype|mock|naive)(?:$|[^a-z])/i;
+        const treatRe = /(?:^|[^a-z])(stim|stimulated|treated|treatment|drug|disease|patient|ko|knockout|activated|perturbed)(?:$|[^a-z])/i;
+        const matchedBase = bio.filter(
+          (x) => (baseRe.test(x.id) || baseRe.test(x.raw.sampleName)) && !(treatRe.test(x.id) || treatRe.test(x.raw.sampleName)),
+        );
+        const matchedTreat = bio.filter(
+          (x) => (treatRe.test(x.id) || treatRe.test(x.raw.sampleName)) && !(baseRe.test(x.id) || baseRe.test(x.raw.sampleName)),
+        );
+        if (matchedBase.length > 0 && matchedTreat.length > 0) {
+          baseArm = matchedBase.map((x) => ({ id: x.id, dataset: x.dataset }));
+          treatArm = matchedTreat.map((x) => ({ id: x.id, dataset: x.dataset }));
+        }
+      }
+
+      if (baseArm.length > 0 && treatArm.length > 0) {
         const cmp = compareSamples({
-          baseline: bio.slice(0, mid),
-          treatment: bio.slice(mid),
+          baseline: baseArm,
+          treatment: treatArm,
           gates,
           transforms: this.context.workspace.transforms,
         });
         comparison = {
-          baselineNames: bio.slice(0, mid).map((b) => b.dataset.sampleName),
-          treatmentNames: bio.slice(mid).map((t) => t.dataset.sampleName),
+          baselineNames: baseArm.map((b) => b.dataset.sampleName),
+          treatmentNames: treatArm.map((t) => t.dataset.sampleName),
           topShifts: cmp.topShifts.slice(0, 10),
           findings: cmp.findings,
         };
@@ -1141,6 +1667,9 @@ export class FlowCytoMcpEngine {
           xTransform: this.context.workspace.transforms[xCh],
           yTransform: yCh ? this.context.workspace.transforms[yCh] : undefined,
           theme: 'light',
+          size: 512,
+          title: g.name,
+          gates,
           mask,
         });
         plots.push({
@@ -1160,6 +1689,8 @@ export class FlowCytoMcpEngine {
             xChannel: xCh,
             yChannel: yCh,
             theme: 'light',
+            size: 512,
+            gates,
             mask: qc.mask,
           }),
         });
@@ -1177,25 +1708,28 @@ export class FlowCytoMcpEngine {
       eventCount: dataset.eventCount,
       correctionSummary: model
         ? `${model.method.toUpperCase()} spectral unmixing`
-        : comp
-          ? `Compensated (${comp.channels.length} channels)`
-          : dataset.modality === 'cytof'
-            ? 'Arcsinh (cofactor 5)'
-            : 'Raw events',
+        : compensated && compMatrix
+          ? `Compensated (${compMatrix.channels.length} channels)`
+          : compensated
+            ? 'Compensated'
+            : dataset.modality === 'cytof'
+              ? 'Arcsinh (cofactor 5)'
+              : 'Raw events',
       qc,
       gates,
       stats,
+      fmoChecks: fmoChecks.length > 0 ? fmoChecks : undefined,
       diagnostics: diagnostics
         ? { status: diagnostics.status, score: diagnostics.score, issues: diagnostics.issues }
         : undefined,
       comparison,
       workspace: this.context.workspace,
       embedUrl: typeof args.embedUrl === 'string' ? args.embedUrl : undefined,
-      cliCommand: `flowcyto analyze "${dataset.sampleName}" --workspace study.flowcyto.json --json`,
+      cliCommand: `flowcyto analyze ${shellSingleQuote(dataset.sampleName || key)} --workspace study.flowcyto.json --json`,
       notes: typeof args.notes === 'string' ? args.notes : undefined,
     };
 
-    const res = await publishReportToNotion(reportInput, {
+    const res = await publishReportToNotionSmart(reportInput, {
       token,
       parentPageId: typeof args.parentPageId === 'string' ? args.parentPageId : undefined,
       databaseId: typeof args.databaseId === 'string' ? args.databaseId : undefined,
@@ -1229,10 +1763,19 @@ export class FlowCytoMcpEngine {
     if (req && typeof req === 'object' && !Array.isArray(req)) {
       const rpc = req as Partial<JsonRpcRequest>;
       const hasId = Object.prototype.hasOwnProperty.call(rpc, 'id') && rpc.id !== undefined;
-      const id =
-        typeof rpc.id === 'string' || typeof rpc.id === 'number' || rpc.id === null
-          ? rpc.id
-          : null;
+      const validId =
+        !hasId ||
+        typeof rpc.id === 'string' ||
+        typeof rpc.id === 'number' ||
+        rpc.id === null;
+      if (!validId) {
+        return {
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32600, message: 'Invalid Request: id must be string, number, or null' },
+        };
+      }
+      const id = hasId ? (rpc.id as string | number | null) : null;
       if (
         hasId &&
         rpc.jsonrpc === '2.0' &&
@@ -1255,10 +1798,14 @@ export class FlowCytoMcpEngine {
           if (err instanceof SecurityError) {
             return { jsonrpc: '2.0', id, error: { code: -32003, message: err.message } };
           }
+          const msg = err instanceof Error ? err.message : String(err);
           return {
             jsonrpc: '2.0',
             id,
-            error: { code: -32000, message: err instanceof Error ? err.message : String(err) },
+            result: {
+              content: [{ type: 'text', text: msg }],
+              isError: true,
+            },
           };
         }
       }
@@ -1301,10 +1848,19 @@ export class FlowCytoMcpEngine {
     }
     const rpc = req as Partial<JsonRpcRequest>;
     const hasId = Object.prototype.hasOwnProperty.call(rpc, 'id') && rpc.id !== undefined;
-    const id =
-      typeof rpc.id === 'string' || typeof rpc.id === 'number' || rpc.id === null
-        ? rpc.id
-        : null;
+    const validId =
+      !hasId ||
+      typeof rpc.id === 'string' ||
+      typeof rpc.id === 'number' ||
+      rpc.id === null;
+    if (!validId) {
+      return {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'Invalid Request: id must be string, number, or null' },
+      };
+    }
+    const id = hasId ? (rpc.id as string | number | null) : null;
 
     if (rpc.jsonrpc !== '2.0') {
       return {
@@ -1323,18 +1879,24 @@ export class FlowCytoMcpEngine {
     }
 
     // JSON-RPC 2.0 notifications (omitted `id`) must never receive a response.
-    if (!hasId || rpc.method === 'notifications/initialized' || rpc.method === 'initialized') {
+    if (!hasId) {
       return null;
+    }
+    if (rpc.method === 'notifications/initialized' || rpc.method === 'initialized') {
+      return { jsonrpc: '2.0', id, result: {} };
     }
 
     try {
       switch (rpc.method) {
-        case 'initialize':
+        case 'initialize': {
+          const clientVer =
+            typeof rpc.params?.protocolVersion === 'string' ? rpc.params.protocolVersion : '';
+          const negotiatedVersion = clientVer === '2025-06-18' ? '2025-06-18' : '2025-03-26';
           return {
             jsonrpc: '2.0',
             id,
             result: {
-              protocolVersion: '2025-03-26',
+              protocolVersion: negotiatedVersion,
               capabilities: {
                 tools: { listChanged: false },
                 resources: { subscribe: false, listChanged: false },
@@ -1342,10 +1904,11 @@ export class FlowCytoMcpEngine {
               },
               serverInfo: {
                 name: 'flowcyto-mcp',
-                version: '0.1.4',
+                version: '0.1.5',
               },
             },
           };
+        }
 
         case 'ping':
           return { jsonrpc: '2.0', id, result: {} };
@@ -1388,21 +1951,7 @@ export class FlowCytoMcpEngine {
               },
             };
           }
-          if (isWorkspaceTool(rawName)) {
-            const wsRes = this.executeWorkspaceTool(rawName, args);
-            return {
-              jsonrpc: '2.0',
-              id,
-              result: {
-                content: [{ type: 'text', text: JSON.stringify(wsRes, null, 2) }],
-                structuredContent: wsRes,
-                isError: false,
-              },
-            };
-          }
-
-          const toolName = rawName as CytoToolName;
-          if (!CYTO_TOOL_NAMES.includes(toolName)) {
+          if (!isWorkspaceTool(rawName) && !CYTO_TOOL_NAMES.includes(rawName as CytoToolName)) {
             return {
               jsonrpc: '2.0',
               id,
@@ -1410,312 +1959,548 @@ export class FlowCytoMcpEngine {
             };
           }
 
-          // Extract and pre-validate optional outPath for convert/plot before calling cyto-core
-          const outPath =
-            (toolName === 'convert' || toolName === 'plot') &&
-            typeof args.outPath === 'string' &&
-            args.outPath.length > 0
-              ? args.outPath
-              : undefined;
-          if (outPath !== undefined) {
-            delete args.outPath;
-          }
-          let validatedOut: { safeOut: string; relOut: string } | undefined;
-          if (outPath !== undefined) {
-            const safeOut = resolveSafeWorkspacePath(this.workspaceRoot, outPath);
-            const relOut = this.toRelativePath(safeOut);
-            assertSafeOutputTarget(
-              toolName as 'plot' | 'convert',
-              relOut,
-              typeof args.to === 'string' ? args.to : undefined,
-            );
-            if (toolName === 'convert' && args.to === 'anndata') {
-              if (fs.existsSync(safeOut) && !fs.statSync(safeOut).isDirectory()) {
-                throw new SecurityError(
-                  `Convert target "anndata" outPath "${relOut}" already exists as a non-directory`,
-                  400,
-                );
-              }
+          try {
+            if (isWorkspaceTool(rawName)) {
+              const wsRes = this.executeWorkspaceTool(rawName, args);
+              return {
+                jsonrpc: '2.0',
+                id,
+                result: {
+                  content: [{ type: 'text', text: JSON.stringify(wsRes, null, 2) }],
+                  structuredContent: wsRes,
+                  isError: false,
+                },
+              };
             }
-            validatedOut = { safeOut, relOut };
-          }
 
-          // Support `unstained` alias alongside `unstainedId` for compensate/unmix
-          if (
-            (toolName === 'compensate' || toolName === 'unmix') &&
-            typeof args.unstained === 'string' &&
-            args.unstained.length > 0 &&
-            !args.unstainedId
-          ) {
-            args.unstainedId = args.unstained;
-            delete args.unstained;
-          }
+            const toolName = rawName as CytoToolName;
 
-          let filePathJustLoaded = false;
-          // Safe filePath loading with strict workspace path containment
-          if (typeof args.filePath === 'string' && args.filePath.length > 0) {
-            if (toolName === 'migrate') {
-              const safePath = resolveSafeWorkspacePath(this.workspaceRoot, args.filePath);
-              const ext = path.extname(safePath.toLowerCase());
-              if (!ALLOWED_MIGRATE_IN_EXTS.has(ext) && !safePath.toLowerCase().endsWith('.flowcyto.json')) {
-                throw new SecurityError(
-                  `Disallowed migrate file extension "${ext || '(none)'}"`,
-                  400,
-                );
-              }
-              assertFileSizeWithin(safePath, MAX_TEXT_FILE_BYTES, 'Migration artifact');
-              args.content = fs.readFileSync(safePath, 'utf8');
-              args.fileName = args.fileName ?? path.basename(safePath);
-            } else {
-              const loadedId = this.loadFileIntoContext(args.filePath);
-              args.sampleId = loadedId;
-              filePathJustLoaded = true;
+            // Extract and pre-validate optional outPath for convert/plot before calling cyto-core
+            const outPath =
+              (toolName === 'convert' || toolName === 'plot') &&
+              typeof args.outPath === 'string' &&
+              args.outPath.length > 0
+                ? args.outPath
+                : undefined;
+            if (outPath !== undefined) {
+              delete args.outPath;
             }
-            delete args.filePath;
-          }
+            let validatedOut: { safeOut: string; relOut: string } | undefined;
+            if (outPath !== undefined) {
+              const safeOut = resolveSafeWorkspacePath(this.workspaceRoot, outPath);
+              const relOut = this.toRelativePath(safeOut);
+              assertSafeOutputTarget(
+                toolName as 'plot' | 'convert',
+                relOut,
+                typeof args.to === 'string' ? args.to : undefined,
+              );
+              if (toolName === 'convert' && args.to === 'anndata') {
+                if (fs.existsSync(safeOut) && !fs.statSync(safeOut).isDirectory()) {
+                  throw new SecurityError(
+                    `Convert target "anndata" outPath "${relOut}" already exists as a non-directory`,
+                    400,
+                  );
+                }
+              }
+              validatedOut = { safeOut, relOut };
+            }
 
-          if (toolName === 'diff' && args.kind === 'workspace') {
-            for (const [idField, wsField] of [
-              ['leftId', 'leftWorkspace'],
-              ['rightId', 'rightWorkspace'],
-            ] as const) {
-              const ref = args[idField];
-              if (!args[wsField] && typeof ref === 'string' && ref.length > 0) {
-                if (ref === 'current' || ref === 'workspace://current') {
-                  args[wsField] = this.context.workspace;
-                } else {
-                  const safeWsPath = resolveSafeWorkspacePath(this.workspaceRoot, ref);
-                  const lowerRef = safeWsPath.toLowerCase();
-                  if (!lowerRef.endsWith('.flowcyto.json') && !lowerRef.endsWith('.json')) {
-                    throw new SecurityError(
-                      `Workspace diff requires .flowcyto.json or .json files; got "${ref}"`,
-                      400,
-                    );
+            // Support `unstained` alias alongside `unstainedId` for compensate/unmix
+            if (
+              (toolName === 'compensate' || toolName === 'unmix') &&
+              typeof args.unstained === 'string' &&
+              args.unstained.length > 0 &&
+              !args.unstainedId
+            ) {
+              args.unstainedId = args.unstained;
+              delete args.unstained;
+            }
+
+            let filePathJustLoaded = false;
+            // Safe filePath loading with strict workspace path containment
+            if (typeof args.filePath === 'string' && args.filePath.length > 0) {
+              if (toolName === 'migrate') {
+                const safePath = resolveSafeWorkspacePath(this.workspaceRoot, args.filePath);
+                const ext = path.extname(safePath.toLowerCase());
+                if (
+                  !ALLOWED_MIGRATE_IN_EXTS.has(ext) &&
+                  !safePath.toLowerCase().endsWith('.flowcyto.json') &&
+                  !safePath.toLowerCase().endsWith('.flowcyto')
+                ) {
+                  throw new SecurityError(
+                    `Disallowed migrate file extension "${ext || '(none)'}"`,
+                    400,
+                  );
+                }
+                assertFileSizeWithin(safePath, MAX_TEXT_FILE_BYTES, 'Migration artifact');
+                args.content = fs.readFileSync(safePath, 'utf8');
+                args.fileName = args.fileName ?? path.basename(safePath);
+              } else {
+                const loadedId = this.loadFileIntoContext(args.filePath);
+                args.sampleId = loadedId;
+                filePathJustLoaded = true;
+              }
+              delete args.filePath;
+            }
+
+            if (toolName === 'diff' && args.kind === 'workspace') {
+              for (const [idField, wsField] of [
+                ['leftId', 'leftWorkspace'],
+                ['rightId', 'rightWorkspace'],
+              ] as const) {
+                const ref = args[idField];
+                if (!args[wsField] && typeof ref === 'string' && ref.length > 0) {
+                  if (ref === 'current' || ref === 'workspace://current') {
+                    args[wsField] = this.context.workspace;
+                  } else {
+                    const safeWsPath = resolveSafeWorkspacePath(this.workspaceRoot, ref);
+                    const lowerRef = safeWsPath.toLowerCase();
+                    if (
+                      !lowerRef.endsWith('.flowcyto.json') &&
+                      !lowerRef.endsWith('.flowcyto') &&
+                      !lowerRef.endsWith('.json')
+                    ) {
+                      throw new SecurityError(
+                        `Workspace diff requires .flowcyto.json, .flowcyto, or .json files; got "${ref}"`,
+                        400,
+                      );
+                    }
+                    assertFileSizeWithin(safeWsPath, MAX_TEXT_FILE_BYTES, 'Workspace JSON');
+                    args[wsField] = parseWorkspaceJson(fs.readFileSync(safeWsPath, 'utf8'));
                   }
-                  assertFileSizeWithin(safeWsPath, MAX_TEXT_FILE_BYTES, 'Workspace JSON');
-                  args[wsField] = parseWorkspaceJson(fs.readFileSync(safeWsPath, 'utf8'));
+                }
+              }
+            } else {
+              // Reject path-traversal attempts & auto-load workspace-contained files in sample ref fields
+              for (const field of ['sampleId', 'leftId', 'rightId'] as const) {
+                const val = args[field];
+                if (typeof val === 'string' && val.length > 0) {
+                  args[field] = this.maybeAutoLoadSampleRef(val, { setActive: field === 'sampleId' });
+                }
+              }
+              for (const field of ['fmoSampleId', 'unstainedId'] as const) {
+                const val = args[field];
+                if (typeof val === 'string' && val.length > 0) {
+                  args[field] = this.maybeAutoLoadSampleRef(val, { setActive: false });
+                }
+              }
+              for (const listField of ['sampleIds', 'baselineIds', 'treatmentIds'] as const) {
+                if (Array.isArray(args[listField])) {
+                  args[listField] = (args[listField] as unknown[]).map((item) =>
+                    typeof item === 'string' && item.length > 0
+                      ? this.maybeAutoLoadSampleRef(item, { setActive: false })
+                      : item,
+                  );
                 }
               }
             }
-          } else {
-            // Reject path-traversal attempts & auto-load workspace-contained files in sample ref fields
-            for (const field of ['sampleId', 'leftId', 'rightId'] as const) {
-              const val = args[field];
-              if (typeof val === 'string' && val.length > 0) {
-                args[field] = this.maybeAutoLoadSampleRef(val, { setActive: field === 'sampleId' });
-              }
-            }
-            for (const field of ['fmoSampleId', 'unstainedId'] as const) {
-              const val = args[field];
-              if (typeof val === 'string' && val.length > 0) {
-                args[field] = this.maybeAutoLoadSampleRef(val, { setActive: false });
-              }
-            }
-          }
 
-          // Auto-load singleStainMap file paths for compensate & unmix without mutating activeSampleId
-          if (
-            (toolName === 'compensate' || toolName === 'unmix') &&
-            args.singleStainMap &&
-            typeof args.singleStainMap === 'object' &&
-            !Array.isArray(args.singleStainMap)
-          ) {
-            const resolvedMap: Record<string, string> = Object.create(null);
-            for (const [ch, refVal] of Object.entries(
-              args.singleStainMap as Record<string, unknown>,
-            )) {
-              if (ch === '__proto__' || ch === 'constructor' || ch === 'prototype') continue;
-              if (typeof refVal === 'string' && refVal.length > 0) {
-                resolvedMap[ch] = this.maybeAutoLoadSampleRef(refVal, { setActive: false });
+            // Auto-load singleStainMap file paths for compensate & unmix without mutating activeSampleId
+            if (
+              (toolName === 'compensate' || toolName === 'unmix') &&
+              args.singleStainMap &&
+              typeof args.singleStainMap === 'object' &&
+              !Array.isArray(args.singleStainMap)
+            ) {
+              const resolvedMap: Record<string, string> = Object.create(null);
+              for (const [ch, refVal] of Object.entries(
+                args.singleStainMap as Record<string, unknown>,
+              )) {
+                if (ch === '__proto__' || ch === 'constructor' || ch === 'prototype') continue;
+                if (typeof refVal === 'string' && refVal.length > 0) {
+                  resolvedMap[ch] = this.maybeAutoLoadSampleRef(refVal, { setActive: false });
+                }
+              }
+              args.singleStainMap = resolvedMap;
+            }
+
+            // Require explicit fmoSampleId on gate(action="check_fmo") so we never self-check the biological sample
+            if (
+              toolName === 'gate' &&
+              args.action === 'check_fmo' &&
+              (typeof args.fmoSampleId !== 'string' || args.fmoSampleId.trim().length === 0)
+            ) {
+              throw new Error('gate(action="check_fmo") requires fmoSampleId pointing to an FMO control sample');
+            }
+
+            // Validate explicit gateId exists in workspace before evaluating plot/dimred/cell_cycle/proliferation
+            if (
+              (toolName === 'plot' ||
+                toolName === 'dimred' ||
+                toolName === 'cell_cycle' ||
+                toolName === 'proliferation') &&
+              typeof args.gateId === 'string' &&
+              args.gateId.length > 0
+            ) {
+              if (!this.context.workspace.gates.some((g) => g.id === args.gateId)) {
+                throw new Error(`Gate "${args.gateId}" not found in workspace`);
               }
             }
-            args.singleStainMap = resolvedMap;
-          }
 
-          let rawResult: any;
-          if (toolName === 'plot' && args.format === 'png') {
-            const parsedPlot = TOOL_SCHEMAS.plot.parse({ ...args, format: 'svg' });
-            if (parsedPlot.xChannel.trim().length === 0) {
-              throw new Error('plot xChannel must not be empty');
-            }
-            const { dataset: ds } = this.resolveDatasetEntry(parsedPlot.sampleId);
-            let mask: Uint8Array | null = null;
-            if (typeof parsedPlot.gateId === 'string' && parsedPlot.gateId.length > 0) {
-              const ev = evaluateGateDag(ds, this.context.workspace.gates, {
-                transforms: this.context.workspace.transforms,
+            let rawResult: any;
+            if (toolName === 'plot' && args.format === 'png') {
+              const parsedPlot = TOOL_SCHEMAS.plot.parse({ ...args, format: 'svg' });
+              if (parsedPlot.xChannel.trim().length === 0) {
+                throw new Error('plot xChannel must not be empty');
+              }
+              const { dataset: rawDs } = this.resolveDatasetEntry(parsedPlot.sampleId);
+              const { dataset: ds } = this.getEvaluatedDataset(rawDs);
+              let mask: Uint8Array | null = null;
+              if (typeof parsedPlot.gateId === 'string' && parsedPlot.gateId.length > 0) {
+                const ev = evaluateGateDag(ds, this.context.workspace.gates, {
+                  transforms: this.context.workspace.transforms,
+                });
+                mask = ev.masks.get(parsedPlot.gateId) ?? null;
+                if (!mask) {
+                  throw new Error(`Gate "${parsedPlot.gateId}" not found in workspace`);
+                }
+              }
+              const xIdx = resolveChannelIndex(ds, parsedPlot.xChannel);
+              const xChName = xIdx >= 0 ? ds.channels[xIdx].name : parsedPlot.xChannel;
+              const xTransform =
+                parsedPlot.xTransform ??
+                this.context.workspace.transforms[xChName] ??
+                this.context.workspace.transforms[parsedPlot.xChannel];
+
+              let yChName = parsedPlot.yChannel;
+              let yTransform = parsedPlot.yTransform;
+              if (parsedPlot.yChannel) {
+                const yIdx = resolveChannelIndex(ds, parsedPlot.yChannel);
+                yChName = yIdx >= 0 ? ds.channels[yIdx].name : parsedPlot.yChannel;
+                yTransform =
+                  yTransform ??
+                  this.context.workspace.transforms[yChName] ??
+                  this.context.workspace.transforms[parsedPlot.yChannel];
+              }
+
+              const bytes = exportPlotPng(ds, {
+                xChannel: xChName,
+                yChannel: yChName,
+                xTransform,
+                yTransform,
+                plotType: parsedPlot.plotType,
+                theme: parsedPlot.theme === 'dark' ? 'dark' : 'light',
+                colormap: parsedPlot.colormap as ColormapName | undefined,
+                size: 512,
+                gates: this.context.workspace.gates,
+                mask,
               });
-              mask = ev.masks.get(parsedPlot.gateId) ?? null;
-            }
-            const xIdx = resolveChannelIndex(ds, parsedPlot.xChannel);
-            const xChName = xIdx >= 0 ? ds.channels[xIdx].name : parsedPlot.xChannel;
-            const xTransform =
-              parsedPlot.xTransform ??
-              this.context.workspace.transforms[xChName] ??
-              this.context.workspace.transforms[parsedPlot.xChannel];
+              rawResult = { format: 'png', byteLength: bytes.length, bytes };
+            } else if (toolName === 'analyze_study') {
+              // Safely single-compensate datasets ONCE (avoiding double-compensation & partial-matrix crashes)
+              const requestedIds = Array.isArray(args.sampleIds) && args.sampleIds.length > 0
+                ? (args.sampleIds as string[])
+                : Array.from(this.context.datasets.keys());
+              const existingComp = this.context.workspace.compensationMatrices.at(-1);
+              const primaryRawEntry =
+                requestedIds
+                  .map((k) => ({ id: k, ds: this.context.datasets.get(k) }))
+                  .find((e) => e.ds && classifySampleRole(e.ds) === 'sample') ??
+                requestedIds
+                  .map((k) => ({ id: k, ds: this.context.datasets.get(k) }))
+                  .find((e) => e.ds);
 
-            let yChName = parsedPlot.yChannel;
-            let yTransform = parsedPlot.yTransform;
-            if (parsedPlot.yChannel) {
-              const yIdx = resolveChannelIndex(ds, parsedPlot.yChannel);
-              yChName = yIdx >= 0 ? ds.channels[yIdx].name : parsedPlot.yChannel;
-              yTransform =
-                yTransform ??
-                this.context.workspace.transforms[yChName] ??
-                this.context.workspace.transforms[parsedPlot.yChannel];
-            }
+              let effectiveComp: CompensationMatrix | undefined;
+              if (primaryRawEntry?.ds) {
+                const pDs = primaryRawEntry.ds;
+                if (existingComp && canApplyCompMatrix(pDs, existingComp)) {
+                  effectiveComp = existingComp;
+                } else if (
+                  !existingComp &&
+                  pDs.spillover &&
+                  pDs.modality === 'conventional' &&
+                  !isDatasetAlreadyCompensated(pDs)
+                ) {
+                  effectiveComp = buildCompensationMatrix(
+                    pDs.spillover,
+                    `embedded_${pDs.sampleName}`,
+                    `${pDs.sampleName} Embedded`,
+                  );
+                }
+              }
 
-            const bytes = exportPlotPng(ds, {
-              xChannel: xChName,
-              yChannel: yChName,
-              xTransform,
-              yTransform,
-              theme: parsedPlot.theme === 'dark' ? 'dark' : 'light',
-              colormap: parsedPlot.colormap as ColormapName | undefined,
-              mask,
-            });
-            rawResult = { format: 'png', byteLength: bytes.length, bytes };
-          } else {
-            rawResult = executeCytoTool(toolName, args, this.context);
-          }
+              const safeDatasets = new Map<string, FcsDataset>();
+              let anyCompensated = false;
+              const fmoChannels: string[] = [];
+              for (const [k, rawDs] of this.context.datasets.entries()) {
+                let prepared: FcsDataset;
+                if (isDatasetAlreadyCompensated(rawDs)) {
+                  anyCompensated = true;
+                  prepared = { ...rawDs, spillover: undefined };
+                } else if (
+                  effectiveComp &&
+                  rawDs.modality === 'conventional' &&
+                  canApplyCompMatrix(rawDs, effectiveComp)
+                ) {
+                  const compDs = applyCompensation(rawDs, effectiveComp);
+                  anyCompensated = true;
+                  prepared = { ...compDs, spillover: undefined };
+                } else {
+                  prepared = { ...rawDs, spillover: undefined };
+                }
+                safeDatasets.set(k, prepared);
+                if (primaryRawEntry?.ds && classifySampleRole(rawDs) === 'fmo') {
+                  const chName = inferFmoChannel(rawDs, primaryRawEntry.ds);
+                  if (chName) fmoChannels.push(chName);
+                }
+              }
 
-          // If outPath was supplied on convert/plot, write directly inside workspaceRoot to avoid inline base64
-          let inlinePngBytes: Uint8Array | undefined;
-          let inlinePngMeta: Record<string, unknown> | undefined;
-          let safeResult: unknown;
-          if (validatedOut !== undefined) {
-            const { safeOut, relOut } = validatedOut;
-            let writtenBytes = 0;
-            if (rawResult && rawResult.bytes instanceof Uint8Array) {
-              writtenBytes = writeFileAtomic(safeOut, rawResult.bytes);
-            } else if (rawResult && typeof rawResult.content === 'string') {
-              writtenBytes = writeFileAtomic(safeOut, rawResult.content);
-            } else if (rawResult && rawResult.bundle && typeof rawResult.bundle === 'object') {
-              const bundle = rawResult.bundle as {
-                eventsCsv: string;
-                metadataJson: string;
-                exportAnnDataScript: string;
-                loadFlowKitScript: string;
+              const wsProxy = {
+                ...this.context.workspace,
+                compensationMatrices: [] as CompensationMatrix[],
+                gates: [...this.context.workspace.gates],
+                provenance: [...this.context.workspace.provenance],
               };
-              fs.mkdirSync(safeOut, { recursive: true });
-              writtenBytes += writeFileAtomic(path.join(safeOut, 'events.csv'), bundle.eventsCsv);
-              writtenBytes += writeFileAtomic(path.join(safeOut, 'metadata.json'), bundle.metadataJson);
-              writtenBytes += writeFileAtomic(
-                path.join(safeOut, 'export_anndata.py'),
-                bundle.exportAnnDataScript,
+              rawResult = executeCytoTool(toolName, args, {
+                datasets: safeDatasets,
+                workspace: wsProxy,
+                activeSampleId: this.context.activeSampleId,
+              });
+
+              if (args.applyToWorkspace !== false) {
+                this.context.workspace.gates = wsProxy.gates;
+                this.context.workspace.provenance = wsProxy.provenance;
+                if (
+                  effectiveComp &&
+                  !this.context.workspace.compensationMatrices.some((m) => m.id === effectiveComp!.id)
+                ) {
+                  this.context.workspace.compensationMatrices.push(effectiveComp);
+                }
+              }
+
+              if (rawResult && typeof rawResult === 'object') {
+                rawResult.compensationApplied = anyCompensated;
+                const primaryEvalDs = safeDatasets.get(rawResult.primarySampleId);
+                if (primaryEvalDs) {
+                  rawResult.diagnostics = sanitizeDiagnostics(
+                    diagnosePanel(primaryEvalDs, {
+                      comp: effectiveComp,
+                      model: this.context.workspace.unmixingModels.at(-1),
+                      transforms: this.context.workspace.transforms,
+                      fmoChannels,
+                    }),
+                  );
+                }
+              }
+            } else if (toolName === 'diagnose_panel') {
+              const evalCtx = this.buildCompensatedContext();
+              const { dataset: rawDs } = this.resolveDatasetEntry(args.sampleId);
+              const { compensated, compMatrix } = this.getEvaluatedDataset(rawDs);
+              if (!Array.isArray(args.fmoChannels) || args.fmoChannels.length === 0) {
+                const autoFmo: string[] = [];
+                for (const [, cand] of this.context.datasets.entries()) {
+                  if (classifySampleRole(cand) === 'fmo') {
+                    const ch = inferFmoChannel(cand, rawDs);
+                    if (ch) autoFmo.push(ch);
+                  }
+                }
+                if (autoFmo.length > 0) args.fmoChannels = autoFmo;
+              }
+              const diagCtx = {
+                ...evalCtx,
+                workspace: {
+                  ...this.context.workspace,
+                  compensationMatrices: compensated && compMatrix ? [compMatrix] : [],
+                },
+              };
+              rawResult = sanitizeDiagnostics(
+                executeCytoTool(toolName, args, diagCtx) as PanelDiagnosticsResult,
               );
-              writtenBytes += writeFileAtomic(
-                path.join(safeOut, 'load_flowkit.py'),
-                bundle.loadFlowKitScript,
-              );
+            } else if (
+              toolName === 'stats' ||
+              toolName === 'plot' ||
+              toolName === 'compare_samples' ||
+              toolName === 'notion_export' ||
+              toolName === 'dimred' ||
+              toolName === 'cell_cycle' ||
+              toolName === 'proliferation' ||
+              toolName === 'propose_gates' ||
+              toolName === 'apply_template' ||
+              (toolName === 'gate' && (args.action === 'evaluate' || args.action === 'check_fmo'))
+            ) {
+              const evalCtx = this.buildCompensatedContext();
+              rawResult = executeCytoTool(toolName, args, evalCtx);
+              if (toolName === 'notion_export' && rawResult && typeof rawResult === 'object') {
+                // Ensure generated CLI command inside notion_export Markdown uses single-quoted escaping
+                const { dataset: activeDs } = this.resolveDatasetEntry(args.sampleId);
+                const unsafeCmd = `flowcyto analyze "${activeDs.sampleName}" --workspace study.flowcyto.json --json`;
+                const safeCmd = `flowcyto analyze ${shellSingleQuote(activeDs.sampleName)} --workspace study.flowcyto.json --json`;
+                if (typeof rawResult.markdown === 'string') {
+                  rawResult.markdown = rawResult.markdown.replaceAll(unsafeCmd, safeCmd);
+                }
+              }
             } else {
-              writtenBytes = writeFileAtomic(safeOut, JSON.stringify(sanitizeForJson(rawResult), null, 2));
+              rawResult = executeCytoTool(toolName, args, this.context);
+              this.enforceDatasetCacheLimit();
             }
-            safeResult = {
-              format: rawResult?.format ?? args.to ?? args.format,
-              outPath: relOut,
-              bytes: writtenBytes,
-            };
-          } else if (toolName === 'plot' && args.format === 'png' && rawResult?.bytes instanceof Uint8Array) {
-            inlinePngBytes = rawResult.bytes;
-            inlinePngMeta = {
-              format: 'png',
-              xChannel: args.xChannel,
-              yChannel: args.yChannel,
-              byteLength: rawResult.byteLength,
-              width: 512,
-              height: 512,
-            };
-            safeResult = inlinePngMeta;
-          } else {
-            safeResult = sanitizeForJson(rawResult);
-          }
 
-          const sampleMeta = this.resolveSampleMeta(args.sampleId);
-          const shouldEmitWorkspaceUpdate =
-            (toolName === 'gate' && args.action !== 'evaluate' && args.action !== 'check_fmo') ||
-            (toolName === 'apply_template' && args.applyToWorkspace !== false) ||
-            (toolName === 'analyze_study' && args.applyToWorkspace !== false) ||
-            (toolName === 'migrate' && args.applyToWorkspace === true) ||
-            toolName === 'compensate' ||
-            toolName === 'unmix';
+            // If outPath was supplied on convert/plot, write directly inside workspaceRoot to avoid inline base64
+            let inlinePngBytes: Uint8Array | undefined;
+            let inlinePngMeta: Record<string, unknown> | undefined;
+            let safeResult: unknown;
+            if (validatedOut !== undefined) {
+              const { safeOut, relOut } = validatedOut;
+              let writtenBytes = 0;
+              if (rawResult && rawResult.bytes instanceof Uint8Array) {
+                writtenBytes = writeFileAtomic(safeOut, rawResult.bytes);
+              } else if (rawResult && typeof rawResult.content === 'string') {
+                writtenBytes = writeFileAtomic(safeOut, rawResult.content);
+              } else if (rawResult && rawResult.bundle && typeof rawResult.bundle === 'object') {
+                const bundle = rawResult.bundle as {
+                  eventsCsv: string;
+                  metadataJson: string;
+                  exportAnnDataScript: string;
+                  loadFlowKitScript: string;
+                };
+                fs.mkdirSync(safeOut, { recursive: true });
+                writtenBytes += writeFileAtomic(path.join(safeOut, 'events.csv'), bundle.eventsCsv);
+                writtenBytes += writeFileAtomic(path.join(safeOut, 'metadata.json'), bundle.metadataJson);
+                writtenBytes += writeFileAtomic(
+                  path.join(safeOut, 'export_anndata.py'),
+                  bundle.exportAnnDataScript,
+                );
+                writtenBytes += writeFileAtomic(
+                  path.join(safeOut, 'load_flowkit.py'),
+                  bundle.loadFlowKitScript,
+                );
+              } else {
+                writtenBytes = writeFileAtomic(safeOut, JSON.stringify(sanitizeForJson(rawResult), null, 2));
+              }
+              safeResult = {
+                format: rawResult?.format ?? args.to ?? args.format,
+                outPath: relOut,
+                bytes: writtenBytes,
+              };
+            } else if (toolName === 'plot' && args.format === 'png' && rawResult?.bytes instanceof Uint8Array) {
+              const pngBytes: Uint8Array = rawResult.bytes;
+              inlinePngBytes = pngBytes;
+              const dims = readPngDimensions(pngBytes);
+              inlinePngMeta = {
+                format: 'png',
+                xChannel: args.xChannel,
+                yChannel: args.yChannel,
+                byteLength: rawResult.byteLength,
+                width: dims.width,
+                height: dims.height,
+              };
+              safeResult = inlinePngMeta;
+            } else {
+              if (toolName === 'convert') {
+                const inlineSize =
+                  rawResult?.bytes instanceof Uint8Array
+                    ? rawResult.bytes.byteLength
+                    : typeof rawResult?.content === 'string'
+                      ? Buffer.byteLength(rawResult.content, 'utf8')
+                      : 0;
+                if (inlineSize > MAX_INLINE_CONVERT_BYTES) {
+                  throw new Error(
+                    `Inline convert output (${inlineSize} bytes) exceeds ${MAX_INLINE_CONVERT_BYTES} byte cap; supply "outPath" to write directly to disk`,
+                  );
+                }
+              }
+              safeResult = sanitizeForJson(rawResult);
+            }
 
-          // Push full actionable live canvas updates over :47831 WS bridge
-          if (toolName === 'inspect' && !filePathJustLoaded) {
-            const absSamplePath = sampleMeta.samplePath
-              ? path.resolve(this.canonicalRoot(), sampleMeta.samplePath)
-              : undefined;
-            this.emitWs('sample:load', {
-              ...sampleMeta,
-              ...(absSamplePath
-                ? { samplePath: absSamplePath, relativePath: sampleMeta.samplePath }
-                : {}),
-              ...(safeResult && typeof safeResult === 'object' ? (safeResult as Record<string, unknown>) : {}),
-            });
-          } else if (toolName === 'qc') {
-            this.emitWs('qc:highlight', {
-              ...(safeResult && typeof safeResult === 'object' ? (safeResult as Record<string, unknown>) : {}),
-              ...sampleMeta,
-              qc: safeResult,
-            });
-          } else if (toolName === 'propose_gates') {
-            const proposals =
-              safeResult && typeof safeResult === 'object' && Array.isArray((safeResult as any).proposals)
-                ? (safeResult as any).proposals
-                : [];
-            this.emitWs('gate:propose', {
-              ...(safeResult && typeof safeResult === 'object' ? (safeResult as Record<string, unknown>) : {}),
-              ...sampleMeta,
-              gates: proposals.map((p: any) => p.gate),
-              proposals,
-              workspace: this.context.workspace,
-            });
-          } else if (toolName === 'plot') {
-            this.emitWs('plot:focus', {
-              ...sampleMeta,
-              channel: args.xChannel,
-              xChannel: args.xChannel,
-              yChannel: args.yChannel,
-            });
-          } else if (shouldEmitWorkspaceUpdate) {
-            const compensationMatrix =
-              toolName === 'compensate'
-                ? this.context.workspace.compensationMatrices[
-                    this.context.workspace.compensationMatrices.length - 1
-                  ]
+            const sampleMeta = this.resolveSampleMeta(args.sampleId);
+            const shouldEmitWorkspaceUpdate =
+              (toolName === 'gate' && args.action !== 'evaluate' && args.action !== 'check_fmo') ||
+              (toolName === 'apply_template' && args.applyToWorkspace !== false) ||
+              (toolName === 'analyze_study' && args.applyToWorkspace !== false) ||
+              (toolName === 'migrate' && args.applyToWorkspace === true) ||
+              toolName === 'compensate' ||
+              toolName === 'unmix';
+
+            // Push full actionable live canvas updates over :47831 WS bridge
+            if (toolName === 'inspect' && !filePathJustLoaded) {
+              const absSamplePath = sampleMeta.samplePath
+                ? path.resolve(this.canonicalRoot(), sampleMeta.samplePath)
                 : undefined;
-            this.emitWs('workspace:update', {
-              tool: toolName,
-              action: toolName === 'gate' ? args.action : undefined,
-              replace: toolName === 'gate' && args.action === 'remove' ? true : undefined,
-              ...sampleMeta,
-              ...(compensationMatrix ? { compensationMatrix } : {}),
-              gates: this.context.workspace.gates,
-              gate: args.gate,
-              workspace: this.context.workspace,
-              result: safeResult,
-              gateCount: this.context.workspace.gates.length,
-              sampleCount: this.context.workspace.samples.length,
-            });
-          }
+              this.emitWs('sample:load', {
+                ...sampleMeta,
+                ...(absSamplePath
+                  ? { samplePath: absSamplePath, relativePath: sampleMeta.samplePath }
+                  : {}),
+                ...(safeResult && typeof safeResult === 'object' ? (safeResult as Record<string, unknown>) : {}),
+              });
+            } else if (toolName === 'qc') {
+              this.emitWs('qc:highlight', {
+                ...(safeResult && typeof safeResult === 'object' ? (safeResult as Record<string, unknown>) : {}),
+                ...sampleMeta,
+                qc: safeResult,
+              });
+            } else if (toolName === 'propose_gates') {
+              const proposals =
+                safeResult && typeof safeResult === 'object' && Array.isArray((safeResult as any).proposals)
+                  ? (safeResult as any).proposals
+                  : [];
+              this.emitWs('gate:propose', {
+                ...(safeResult && typeof safeResult === 'object' ? (safeResult as Record<string, unknown>) : {}),
+                ...sampleMeta,
+                gates: proposals.map((p: any) => p.gate),
+                proposals,
+                workspace: this.context.workspace,
+              });
+            } else if (toolName === 'plot') {
+              this.emitWs('plot:focus', {
+                ...sampleMeta,
+                channel: args.xChannel,
+                xChannel: args.xChannel,
+                yChannel: args.yChannel,
+              });
+            } else if (shouldEmitWorkspaceUpdate) {
+              const compensationMatrix =
+                toolName === 'compensate'
+                  ? this.context.workspace.compensationMatrices[
+                      this.context.workspace.compensationMatrices.length - 1
+                    ]
+                  : undefined;
+              this.emitWs('workspace:update', {
+                tool: toolName,
+                action: toolName === 'gate' ? args.action : undefined,
+                replace: toolName === 'gate' && args.action === 'remove' ? true : undefined,
+                ...sampleMeta,
+                ...(compensationMatrix ? { compensationMatrix } : {}),
+                gates: this.context.workspace.gates,
+                gate: args.gate,
+                workspace: this.context.workspace,
+                result: safeResult,
+                gateCount: this.context.workspace.gates.length,
+                sampleCount: this.context.workspace.samples.length,
+              });
+            }
 
-          return {
-            jsonrpc: '2.0',
-            id,
-            result: {
-              content: inlinePngBytes
-                ? [
-                    {
-                      type: 'image',
-                      data: Buffer.from(inlinePngBytes).toString('base64'),
-                      mimeType: 'image/png',
-                    },
-                    { type: 'text', text: JSON.stringify(inlinePngMeta, null, 2) },
-                  ]
-                : [{ type: 'text', text: JSON.stringify(safeResult, null, 2) }],
-              structuredContent: safeResult,
-              isError: false,
-            },
-          };
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: {
+                content: inlinePngBytes
+                  ? [
+                      {
+                        type: 'image',
+                        data: Buffer.from(inlinePngBytes).toString('base64'),
+                        mimeType: 'image/png',
+                      },
+                      { type: 'text', text: JSON.stringify(inlinePngMeta, null, 2) },
+                    ]
+                  : [{ type: 'text', text: JSON.stringify(safeResult, null, 2) }],
+                structuredContent: safeResult,
+                isError: false,
+              },
+            };
+          } catch (toolErr) {
+            if (toolErr instanceof SecurityError) {
+              throw toolErr;
+            }
+            const msg = toolErr instanceof Error ? toolErr.message : String(toolErr);
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: {
+                content: [{ type: 'text', text: msg }],
+                isError: true,
+              },
+            };
+          }
         }
 
         case 'resources/list':
@@ -1751,11 +2536,13 @@ export class FlowCytoMcpEngine {
               unmixingModelCount: this.context.workspace.unmixingModels.length,
             };
           } else if (uri === 'flowcyto://workspace/stats') {
-            const { key, dataset } = this.resolveDatasetEntry();
-            const qc = runTimeSeriesQc(dataset);
+            const { key, dataset: rawDs } = this.resolveDatasetEntry();
+            const { dataset, compensated } = this.getEvaluatedDataset(rawDs);
+            const qc = runTimeSeriesQc(rawDs);
             payload = {
               sampleId: key,
               sampleName: dataset.sampleName,
+              compensated,
               qcPassed: qc.passed,
               qcGoodFraction: qc.goodEventFraction,
               populations: computePopulationStats(dataset, this.context.workspace.gates, {
@@ -1878,25 +2665,54 @@ export function startStdioMcpServer(options: McpServerOptions = {}): FlowCytoMcp
     crlfDelay: Infinity,
   });
 
-  rl.on('line', async (line) => {
+  // Serialize requests sequentially so async tools (e.g. notion_publish) never race state mutations
+  let queue: Promise<void> = Promise.resolve();
+
+  rl.on('line', (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
-    let req: unknown;
-    try {
-      req = JSON.parse(trimmed);
-    } catch {
-      const errResp: JsonRpcResponse = {
-        jsonrpc: '2.0',
-        id: null,
-        error: { code: -32700, message: 'Parse error: invalid JSON' },
-      };
-      process.stdout.write(JSON.stringify(errResp) + '\n');
-      return;
-    }
-    const resp = await engine.handleRequestAsync(req);
-    if (resp) {
-      process.stdout.write(JSON.stringify(resp) + '\n');
-    }
+    queue = queue
+      .then(async () => {
+        let req: unknown;
+        try {
+          req = JSON.parse(trimmed);
+        } catch {
+          const errResp: JsonRpcResponse = {
+            jsonrpc: '2.0',
+            id: null,
+            error: { code: -32700, message: 'Parse error: invalid JSON' },
+          };
+          process.stdout.write(JSON.stringify(errResp) + '\n');
+          return;
+        }
+        try {
+          const resp = await engine.handleRequestAsync(req);
+          if (resp) {
+            process.stdout.write(JSON.stringify(resp) + '\n');
+          }
+        } catch (err) {
+          const fallbackResp: JsonRpcResponse = {
+            jsonrpc: '2.0',
+            id: null,
+            error: { code: -32603, message: err instanceof Error ? err.message : String(err) },
+          };
+          process.stdout.write(JSON.stringify(fallbackResp) + '\n');
+        }
+      })
+      .catch(() => {
+        // Keep queue alive on unexpected write error
+      });
+  });
+
+  // Cleanly stop any hosted :47831 WS bridge when stdin closes so no orphan process lingers
+  rl.on('close', () => {
+    void queue.finally(async () => {
+      try {
+        await options.wsBridge?.stop?.();
+      } catch {
+        // ignore shutdown error
+      }
+    });
   });
 
   return engine;
@@ -1940,16 +2756,27 @@ export async function startHttpMcpServer(
   if (expectedToken !== undefined && expectedToken.trim().length === 0) {
     throw new SecurityError('FLOWCYTO_MCP_TOKEN must not be empty', 400);
   }
-  const engine = new FlowCytoMcpEngine(options);
+  const defaultEngine = new FlowCytoMcpEngine(options);
+  const sharedPreloadedStarter =
+    defaultEngine.context.datasets.size > 0
+      ? new Map<string, FcsDataset>(defaultEngine.context.datasets)
+      : undefined;
   const MAX_ISSUED_SESSIONS = 1024;
-  const issuedSessions = new Set<string>();
+  const sessionEngines = new Map<string, FlowCytoMcpEngine>();
+  let actualPort = 0;
+
+  const createIsolatedSessionEngine = (): FlowCytoMcpEngine =>
+    new FlowCytoMcpEngine({
+      ...options,
+      preloadedStarterDatasets: sharedPreloadedStarter,
+    });
 
   const server = http.createServer((req, res) => {
     // 1. Strict Host & Origin checks (mitigate DNS rebinding & cross-site requests)
     if (
       hasDuplicateOriginHeader(req.rawHeaders) ||
       !isAllowedOrigin(req.headers.origin) ||
-      !isAllowedHost(req.headers.host)
+      !isAllowedHost(req.headers.host, actualPort || undefined)
     ) {
       res.writeHead(403, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Forbidden Origin or Host header' }));
@@ -2016,12 +2843,12 @@ export async function startHttpMcpServer(
         res.end(JSON.stringify({ error: 'Missing Mcp-Session-Id header' }));
         return;
       }
-      if (!issuedSessions.has(incomingSession)) {
+      if (!sessionEngines.has(incomingSession)) {
         res.writeHead(404, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Unknown or expired Mcp-Session-Id' }));
         return;
       }
-      issuedSessions.delete(incomingSession);
+      sessionEngines.delete(incomingSession);
       res.writeHead(204);
       res.end();
       return;
@@ -2044,12 +2871,14 @@ export async function startHttpMcpServer(
     }
 
     const incomingSession = req.headers['mcp-session-id'];
+    let targetEngine: FlowCytoMcpEngine = defaultEngine;
     if (incomingSession !== undefined) {
-      if (typeof incomingSession !== 'string' || !issuedSessions.has(incomingSession)) {
+      if (typeof incomingSession !== 'string' || !sessionEngines.has(incomingSession)) {
         res.writeHead(404, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Unknown or expired Mcp-Session-Id' }));
         return;
       }
+      targetEngine = sessionEngines.get(incomingSession)!;
     }
 
     const chunks: Buffer[] = [];
@@ -2061,7 +2890,7 @@ export async function startHttpMcpServer(
       totalBytes += chunk.length;
       if (totalBytes > maxBodyBytes) {
         aborted = true;
-        if (!res.headersSent) {
+        if (!res.headersSent && !res.destroyed) {
           res.writeHead(413, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: `Payload exceeds ${maxBodyBytes} byte limit` }));
         }
@@ -2071,55 +2900,72 @@ export async function startHttpMcpServer(
       chunks.push(chunk);
     });
 
-    req.on('end', async () => {
-      if (aborted || res.writableEnded) return;
-      const bodyStr = Buffer.concat(chunks).toString('utf8');
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(bodyStr);
-      } catch {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            jsonrpc: '2.0',
-            id: null,
-            error: { code: -32700, message: 'Parse error: invalid JSON' },
-          }),
-        );
-        return;
-      }
-
-      const resp = await engine.handleRequestAsync(parsed);
-      let activeSession = typeof incomingSession === 'string' ? incomingSession : undefined;
-      if (
-        !activeSession &&
-        parsed &&
-        typeof parsed === 'object' &&
-        !Array.isArray(parsed) &&
-        (parsed as { jsonrpc?: unknown }).jsonrpc === '2.0' &&
-        (parsed as { method?: unknown }).method === 'initialize' &&
-        Object.prototype.hasOwnProperty.call(parsed, 'id') &&
-        (parsed as { id?: unknown }).id !== undefined &&
-        resp &&
-        !Array.isArray(resp) &&
-        !resp.error
-      ) {
-        activeSession = crypto.randomUUID();
-        if (issuedSessions.size >= MAX_ISSUED_SESSIONS) {
-          const oldest = issuedSessions.values().next().value;
-          if (oldest !== undefined) issuedSessions.delete(oldest);
+    req.on('end', () => {
+      void (async () => {
+        if (aborted || res.writableEnded || res.destroyed) return;
+        const bodyStr = Buffer.concat(chunks).toString('utf8');
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(bodyStr);
+        } catch {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: null,
+              error: { code: -32700, message: 'Parse error: invalid JSON' },
+            }),
+          );
+          return;
         }
-        issuedSessions.add(activeSession);
-      }
-      const headers: Record<string, string> = {};
-      if (resp) headers['Content-Type'] = 'application/json';
-      if (activeSession) headers['Mcp-Session-Id'] = activeSession;
-      res.writeHead(resp ? 200 : 202, headers);
-      res.end(resp ? JSON.stringify(resp) : '');
+
+        const isNewInit =
+          incomingSession === undefined &&
+          Boolean(parsed) &&
+          typeof parsed === 'object' &&
+          !Array.isArray(parsed) &&
+          (parsed as { jsonrpc?: unknown }).jsonrpc === '2.0' &&
+          (parsed as { method?: unknown }).method === 'initialize' &&
+          Object.prototype.hasOwnProperty.call(parsed, 'id') &&
+          (parsed as { id?: unknown }).id !== undefined;
+
+        const sessionCandidateEngine = isNewInit ? createIsolatedSessionEngine() : targetEngine;
+        const resp = await sessionCandidateEngine.handleRequestAsync(parsed);
+        if (res.writableEnded || res.destroyed) return;
+
+        let activeSession = typeof incomingSession === 'string' ? incomingSession : undefined;
+        if (isNewInit && resp && !Array.isArray(resp) && !resp.error) {
+          activeSession = crypto.randomUUID();
+          if (sessionEngines.size >= MAX_ISSUED_SESSIONS) {
+            const oldest = sessionEngines.keys().next().value;
+            if (oldest !== undefined) sessionEngines.delete(oldest);
+          }
+          sessionEngines.set(activeSession, sessionCandidateEngine);
+        }
+        const headers: Record<string, string> = {};
+        if (resp) headers['Content-Type'] = 'application/json';
+        if (activeSession) headers['Mcp-Session-Id'] = activeSession;
+        res.writeHead(resp ? 200 : 202, headers);
+        res.end(resp ? JSON.stringify(resp) : '');
+      })().catch((err) => {
+        if (!res.headersSent && !res.destroyed && !res.writableEnded) {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: null,
+              error: { code: -32603, message: err instanceof Error ? err.message : String(err) },
+            }),
+          );
+        }
+      });
     });
   });
 
-  const actualPort = await new Promise<number>((resolve, reject) => {
+  server.headersTimeout = 10_000;
+  server.requestTimeout = 30_000;
+
+  actualPort = await new Promise<number>((resolve, reject) => {
     server.once('error', reject);
     server.listen(requestedPort, host, () => {
       server.off('error', reject);
@@ -2131,8 +2977,11 @@ export async function startHttpMcpServer(
   return {
     port: actualPort,
     host,
-    engine,
-    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    engine: defaultEngine,
+    close: () => {
+      sessionEngines.clear();
+      return new Promise<void>((resolve) => server.close(() => resolve()));
+    },
   };
 }
 

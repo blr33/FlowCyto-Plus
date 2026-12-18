@@ -101,17 +101,25 @@ function readStudy(snapshot: Snapshot): Promise<Study> {
   const { fixture, comp, model, dataset } = snapshot;
   if (!snapshot.liveData && fixture !== 'local') return run('restore', fixture, comp, model);
   return new Promise((resolve, reject) => {
+    let fallbackTimer = 0;
     const timer = window.setTimeout(() => {
+      clearTimeout(fallbackTimer);
       requests.delete(dataset);
       reject(Error('Open this sample again from its original workspace to load the event data.'));
     }, 10000);
     requests.set(dataset, (study) => {
       clearTimeout(timer);
+      clearTimeout(fallbackTimer);
       requests.delete(dataset);
       resolve(study);
     });
     const to = (!state && query.get('opener')) || snapshot.senderId;
     channel?.postMessage({ fetch: dataset, to, from: senderId });
+    fallbackTimer = window.setTimeout(() => {
+      if (requests.has(dataset)) {
+        channel?.postMessage({ fetch: dataset, to: null, from: senderId });
+      }
+    }, 500);
   });
 }
 async function receive(payload: WindowMessage) {
@@ -200,8 +208,8 @@ function publish(drag: boolean) {
   broadcast(latest);
 }
 
-export function update(changes: Partial<State>, drag = false) {
-  if (state?.syncing || state?.syncError) return;
+export function update(changes: Partial<State>, drag = false): boolean {
+  if (state?.syncing || state?.syncError) return false;
   const next = { ...state, ...changes };
   const { study, ...settings } = next;
   const { samples, fixture, comp, model } = study;
@@ -238,6 +246,7 @@ export function update(changes: Partial<State>, drag = false) {
   };
   publish(drag);
   render(next);
+  return true;
 }
 
 export async function start() {
@@ -256,7 +265,7 @@ export async function start() {
   if (channel)
     channel.onmessage = ({ data }) => {
       if (data.fetch) {
-        if (data.to === senderId && data.fetch === dataset)
+        if ((!data.to || data.to === senderId) && data.fetch === dataset && state?.study)
           channel.postMessage({ provide: dataset, to: data.from, study: state.study });
       } else if (data.provide) {
         if (data.to === senderId) requests.get(data.provide)?.(data.study);
@@ -298,10 +307,14 @@ export async function start() {
     }
   } else {
     const reqFix = query.get('fixture');
+    const validFixtures: Fixture[] = ['pbmc', 'spectral', 'cytof', 'cycle', 'beads'];
+    if (notionEmbed && (!reqFix || !validFixtures.includes(reqFix as Fixture))) {
+      throw Error(
+        'Live Notion embeds only support built-in demo datasets. Local FCS files remain private on your computer — export Markdown or static PNG figures instead.',
+      );
+    }
     const initialFixture =
-      notionEmbed && reqFix && ['pbmc', 'spectral', 'cytof', 'cycle', 'beads'].includes(reqFix)
-        ? (reqFix as Fixture)
-        : 'pbmc';
+      notionEmbed && reqFix && validFixtures.includes(reqFix as Fixture) ? (reqFix as Fixture) : 'pbmc';
     update({
       dirty: false,
       study: await run('fixture', initialFixture),
@@ -366,7 +379,8 @@ export async function openWindow(
   const query = params.toString().replaceAll('..', '%2E%2E');
   const width = mode === 'plot' ? 840 : 1120;
   const height = mode === 'plot' ? 700 : 800;
-  const title = state.study.samples[sample].name + (mode === 'plot' ? ' · Graph' : ' · Gating Strategy');
+  const targetSample = state.study.samples[sample] ?? state.study.samples[0];
+  const title = (targetSample?.name ?? 'Sample') + (mode === 'plot' ? ' · Graph' : ' · Gating Strategy');
   if (native) await native.core.invoke('open_plot_window', { label, title, query, width, height });
   else {
     const win = window.open('?' + query, label, 'width=' + width + ',height=' + height + ',resizable=yes');

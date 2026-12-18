@@ -4,7 +4,7 @@ import path from 'node:path';
 import { createEmptyWorkspace, parseFcs, serializeWorkspaceJson, writeFcs } from '@flowcyto/cyto-core';
 import { generateCellCycleAndProliferationFixture, generatePbmcStarterBundle, generateSpectralAuroraBundle } from '@flowcyto/cyto-data';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { EXIT_OK, EXIT_USAGE, installAgentConfigs, parseCliArgs, runCli, runGitInit, runInitAgent } from '../src/index.js';
+import { EXIT_OK, EXIT_USAGE, exportPlotPng, installAgentConfigs, parseCliArgs, runCli, runGitInit, runInitAgent } from '../src/index.js';
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -429,7 +429,8 @@ describe('@flowcyto/cli adversarial hardening', () => {
     expect(merged).toContain('[not_a_table]');
     expect(merged).toContain('[mcp_servers."my#srv"]');
     expect(merged).not.toContain('old-flowcyto');
-    expect(merged).toContain('command = "flowcyto-mcp"');
+    expect(merged).toContain(`command = ${JSON.stringify(process.execPath)}`);
+    expect(merged).toContain('--workspace-root');
     expect(merged).toContain('[mcp_servers.flowcyto.env]');
 
     // 4. File permissions: 0o600 for private agent configs, 0o644 for repo files
@@ -444,5 +445,183 @@ describe('@flowcyto/cli adversarial hardening', () => {
     expect(fs.statSync(gitRes.gitattributesPath).mode & 0o777).toBe(0o644);
     expect(fs.statSync(agentRes.skillPath).mode & 0o777).toBe(0o644);
     expect(fs.statSync(agentRes.agentsPath).mode & 0o777).toBe(0o644);
+  });
+
+  it('Track F P0/P1: non-destructive init-agent, JSONC/TOML/atomic install-agent, no double-comp in analyze/compare/notion, diagnose --controls, strict compare & --gate, multi-sample CSV, and 512x512 PNG parity', async () => {
+    const tmp = makeTempDir('flowcyto-cli-trackf-');
+    dirs.push(tmp);
+
+    // 1. Non-destructive init-agent preserves custom AGENTS.md & SKILL.md, creates .bak, updates idempotently
+    const repoDir = path.join(tmp, 'existing-repo');
+    fs.mkdirSync(repoDir, { recursive: true });
+    const agentsFile = path.join(repoDir, 'AGENTS.md');
+    const skillFile = path.join(repoDir, 'SKILL.md');
+    fs.writeFileSync(agentsFile, '# My Existing Team Rules\nNever delete raw data.\n', 'utf8');
+    fs.writeFileSync(skillFile, '# My Existing Skill\nCustom instructions.\n', 'utf8');
+
+    const initDry = runInitAgent(repoDir, { dryRun: true });
+    expect(initDry.agentsAction).toBe('dry-run');
+    expect(fs.readFileSync(agentsFile, 'utf8')).not.toContain('<!-- flowcyto:start -->');
+
+    const init1 = runInitAgent(repoDir);
+    expect(init1.agentsAction).toBe('updated');
+    expect(init1.skillAction).toBe('updated');
+    expect(init1.agentsBackupPath && fs.existsSync(init1.agentsBackupPath)).toBe(true);
+    expect(init1.skillBackupPath && fs.existsSync(init1.skillBackupPath)).toBe(true);
+    const mergedAgents = fs.readFileSync(agentsFile, 'utf8');
+    expect(mergedAgents).toContain('# My Existing Team Rules');
+    expect(mergedAgents).toContain('Never delete raw data.');
+    expect(mergedAgents).toContain('<!-- flowcyto:start -->');
+    expect(mergedAgents).toContain('<!-- flowcyto:end -->');
+
+    // Re-running init-agent updates delimited block without duplicating it
+    runInitAgent(repoDir);
+    const mergedAgents2 = fs.readFileSync(agentsFile, 'utf8');
+    expect(mergedAgents2.match(/<!-- flowcyto:start -->/g)?.length).toBe(1);
+
+    // 2. install-agent: JSONC support (VS Code comments + trailing commas), --workspace-root & --mcp-bin,
+    // TOML dotted-key rejection, and atomic pre-validation preventing partial mutation on --target all
+    const cfgDir = path.join(tmp, 'agent-cfg');
+    const vscDir = path.join(cfgDir, 'vscode');
+    fs.mkdirSync(vscDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(vscDir, 'mcp.json'),
+      `{\n  // VS Code comment with URL http://127.0.0.1:47831\n  "servers": {\n    "keep": { "command": "foo", },\n  },\n}\n`,
+      'utf8',
+    );
+    const studyRoot = path.join(tmp, 'my-studies');
+    fs.mkdirSync(studyRoot, { recursive: true });
+    const vscRes = installAgentConfigs({
+      targets: ['vscode'],
+      configDir: cfgDir,
+      workspaceRoot: studyRoot,
+      mcpBin: '/custom/bin/flowcyto-mcp',
+    });
+    expect(vscRes[0].action).toBe('updated');
+    const vscParsed = JSON.parse(fs.readFileSync(path.join(vscDir, 'mcp.json'), 'utf8'));
+    expect(vscParsed.servers.keep.command).toBe('foo');
+    expect(vscParsed.servers.flowcyto.command).toBe('/custom/bin/flowcyto-mcp');
+    expect(vscParsed.servers.flowcyto.args).toEqual(['--workspace-root', path.resolve(studyRoot)]);
+
+    // TOML dotted key under [mcp_servers] rejected cleanly
+    const codexDir = path.join(cfgDir, 'codex');
+    fs.mkdirSync(codexDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(codexDir, 'config.toml'),
+      '[mcp_servers]\nflowcyto.command = "old"\n',
+      'utf8',
+    );
+    const ccPath = path.join(cfgDir, 'claude-code', 'mcp.json');
+    expect(() =>
+      installAgentConfigs({ targets: ['claude-code', 'codex'], configDir: cfgDir }),
+    ).toThrow(/mcp_servers/);
+    // Atomic pre-validation: claude-code must NOT have been created when codex failed!
+    expect(fs.existsSync(ccPath)).toBe(false);
+
+    // 3. No double-compensation in analyze, compare, and notion on already-compensated FCS files
+    const pbmc = generatePbmcStarterBundle(400);
+    const rawHealthy = path.join(tmp, 'PBMC_Healthy_Donor1.fcs');
+    const rawStim = path.join(tmp, 'PBMC_Stimulated_Donor1.fcs');
+    const compHealthy = path.join(tmp, 'PBMC_Healthy_Donor1_comp.fcs');
+    const compStim = path.join(tmp, 'PBMC_Stimulated_Donor1_comp.fcs');
+    const wsPath = path.join(tmp, 'study.flowcyto.json');
+    fs.writeFileSync(rawHealthy, pbmc.files['PBMC_Healthy_Donor1.fcs']);
+    fs.writeFileSync(rawStim, pbmc.files['PBMC_Stimulated_Donor1.fcs']);
+
+    expect((await captureCli(['compensate', rawHealthy, '--out', compHealthy, '--workspace', wsPath, '--json'])).code).toBe(EXIT_OK);
+    expect((await captureCli(['compensate', rawStim, '--out', compStim, '--workspace', wsPath, '--json'])).code).toBe(EXIT_OK);
+
+    const anRaw = await captureCli(['analyze', rawHealthy, '--workspace', path.join(tmp, 'ws_raw.flowcyto.json'), '--json']);
+    const anComp = await captureCli(['analyze', compHealthy, '--workspace', wsPath, '--json']);
+    expect(anRaw.code).toBe(EXIT_OK);
+    expect(anComp.code).toBe(EXIT_OK);
+    const rawPeMean = JSON.parse(anRaw.stdout).populationStats[0].channels['PE-A'].mean;
+    const compPeMean = JSON.parse(anComp.stdout).populationStats[0].channels['PE-A'].mean;
+    expect(Math.abs(compPeMean - rawPeMean)).toBeLessThan(1.0);
+
+    // 4. diagnose --controls actually loads single-stain, unstained, and FMO controls and avoids --use-embedded
+    const ctrlDir = path.join(tmp, 'controls');
+    fs.mkdirSync(ctrlDir, { recursive: true });
+    for (const [fname, bytes] of Object.entries(pbmc.files)) {
+      if (fname !== 'PBMC_Healthy_Donor1.fcs' && fname !== 'PBMC_Stimulated_Donor1.fcs') {
+        fs.writeFileSync(path.join(ctrlDir, fname), bytes);
+      }
+    }
+    const diagNoCtrl = await captureCli(['diagnose', rawHealthy, '--json']);
+    const diagNoCtrlJson = JSON.parse(diagNoCtrl.stdout);
+    expect(
+      diagNoCtrlJson.issues.every((i: any) => !String(i.recommendation).includes('--use-embedded')),
+    ).toBe(true);
+    expect(
+      diagNoCtrlJson.issues.some((i: any) => i.category === 'controls' && i.channel === 'BV605-A'),
+    ).toBe(true);
+
+    const diagWithCtrl = await captureCli(['diagnose', rawHealthy, '--controls', ctrlDir, '--json']);
+    expect(diagWithCtrl.code).toBe(EXIT_OK);
+    const diagWithCtrlJson = JSON.parse(diagWithCtrl.stdout);
+    // FMO_CCR7_BV605.fcs in --controls covers BV605-A, so no missing-FMO warning for BV605-A!
+    expect(
+      diagWithCtrlJson.issues.some((i: any) => i.category === 'controls' && i.channel === 'BV605-A'),
+    ).toBe(false);
+
+    // 5. compare: unmatched --baseline/--treatment or overlap exits 2 (never silently falls back to 50/50)
+    await expect(
+      runCli(['compare', rawHealthy, rawStim, '--workspace', wsPath, '--baseline', 'NO_MATCH', '--treatment', 'Stimulated']),
+    ).rejects.toMatchObject({ exitCode: EXIT_USAGE });
+    await expect(
+      runCli(['compare', rawHealthy, rawStim, '--workspace', wsPath, '--baseline', 'Donor1', '--treatment', 'Donor1']),
+    ).rejects.toMatchObject({ exitCode: EXIT_USAGE });
+
+    // 6. Unknown --gate fails with exit code 2 in dimred, cell-cycle, proliferation, and plot
+    await expect(
+      runCli(['dimred', rawHealthy, '--method', 'pca', '--workspace', wsPath, '--gate', 'DOES_NOT_EXIST']),
+    ).rejects.toMatchObject({ exitCode: EXIT_USAGE });
+    await expect(
+      runCli(['plot', rawHealthy, '--x', 'FSC-A', '--y', 'SSC-A', '--workspace', wsPath, '--gate', 'DOES_NOT_EXIST']),
+    ).rejects.toMatchObject({ exitCode: EXIT_USAGE });
+
+    // 7. Multi-sample stats --format csv emits single unified header and zero blank lines
+    const csvOut = path.join(tmp, 'multi_stats.csv');
+    const statsCsvRes = await captureCli(['stats', rawHealthy, rawStim, '--workspace', wsPath, '--format', 'csv', '--out', csvOut]);
+    expect(statsCsvRes.code).toBe(EXIT_OK);
+    const csvLines = fs.readFileSync(csvOut, 'utf8').trimEnd().split('\n');
+    const headerLines = csvLines.filter((l) => l.startsWith('Sample,GateID,'));
+    expect(headerLines).toHaveLength(1);
+    expect(csvLines.some((l) => l.trim() === '')).toBe(false);
+
+    // Empty dir qc fails with EXIT_USAGE instead of returning allPassed: true
+    const emptyDir = path.join(tmp, 'empty_qc');
+    fs.mkdirSync(emptyDir);
+    await expect(runCli(['qc', emptyDir, '--json'])).rejects.toMatchObject({ exitCode: EXIT_USAGE });
+
+    // 8. exportPlotPng: 512x512 IHDR, alias resolution ("cd3"), contour, gates, and empty-histogram clean render
+    const dsParsed = parseFcs(pbmc.files['PBMC_Healthy_Donor1.fcs']);
+    const png512 = exportPlotPng(dsParsed, {
+      xChannel: 'cd3',
+      yChannel: 'SSC-A',
+      plotType: 'contour',
+      gates: [
+        {
+          id: 'g_rect',
+          name: 'T Cells',
+          parentId: null,
+          type: 'rectangle',
+          xChannel: 'FITC-A',
+          yChannel: 'SSC-A',
+          xMin: 0.4,
+          xMax: 0.9,
+          yMin: 0.1,
+          yMax: 0.6,
+          coordinateSpace: 'display',
+        },
+      ],
+    });
+    const dv = new DataView(png512.buffer, png512.byteOffset, png512.byteLength);
+    expect(dv.getUint32(16, false)).toBe(512);
+    expect(dv.getUint32(20, false)).toBe(512);
+
+    const emptyMask = new Uint8Array(dsParsed.eventCount);
+    const emptyHistPng = exportPlotPng(dsParsed, { xChannel: 'FSC-A', mask: emptyMask });
+    expect(emptyHistPng.subarray(0, 4)).toEqual(new Uint8Array([0x89, 0x50, 0x4e, 0x47]));
   });
 });

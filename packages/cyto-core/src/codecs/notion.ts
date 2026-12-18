@@ -648,7 +648,7 @@ export function buildNotionDatabaseProperties(
       date: { start: dateIso },
     },
     [propertyMap.flowcytoVersion ?? 'FlowCyto Version']: {
-      rich_text: richText(input.flowcytoVersion ?? '0.1.4'),
+      rich_text: richText(input.flowcytoVersion ?? '0.1.5'),
     },
   };
 

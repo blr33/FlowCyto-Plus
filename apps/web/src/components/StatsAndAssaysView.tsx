@@ -21,53 +21,57 @@ const headers = [
 ];
 type Result = ReturnType<typeof jobs.stats>;
 function Assays({ cycle: a, proliferation: b, beads }: Result) {
-  if (a && b)
+  if (a || b)
     return (
-      <div className="grid grid-cols-2 gap-3 assayFit">
-        <section className="card blockPanel">
-          <h2>Cell-Cycle DNA Fit</h2>
-          <p>
-            G0/G1 {num(a.pctG0G1, 1)}% · S {num(a.pctS, 1)}% · G2/M {num(a.pctG2M, 1)}%
-          </p>
-          <svg viewBox="0 0 480 170">
-            {(['observed', 'fitted', 'g0g1', 's', 'g2m'] as const).map((key, i) => {
-              const max = Math.max(...a.fitCurve.map((p) => Math.max(p.observed, p.fitted)), 1);
+      <div className={'grid gap-3 assayFit ' + (a && b ? 'grid-cols-2' : 'grid-cols-1')}>
+        {a && (
+          <section className="card blockPanel">
+            <h2>Cell-Cycle DNA Fit</h2>
+            <p>
+              {a.dnaChannel} · G0/G1 {num(a.pctG0G1, 1)}% · S {num(a.pctS, 1)}% · G2/M {num(a.pctG2M, 1)}%
+            </p>
+            <svg viewBox="0 0 480 170">
+              {(['observed', 'fitted', 'g0g1', 's', 'g2m'] as const).map((key, i) => {
+                const max = Math.max(...a.fitCurve.map((p) => Math.max(p.observed, p.fitted)), 1);
+                return (
+                  <polyline
+                    key={key}
+                    fill="none"
+                    stroke={['#85858e', '#5475ad', '#37836d', '#b57025', '#8b68ad'][i]}
+                    strokeWidth="2"
+                    points={a.fitCurve
+                      .map((p, j) => [(j * 480) / a.fitCurve.length, 164 - (p[key] * 155) / max].join(','))
+                      .join(' ')}
+                  />
+                );
+              })}
+            </svg>
+            <p>
+              Observed (gray) · Fit (blue) · G2/G1 {num(a.g2g1Ratio, 2)} · CV G1 {num(a.cvG1, 2)}%
+            </p>
+          </section>
+        )}
+        {b && (
+          <section className="card blockPanel">
+            <h2>CFSE Proliferation Generations</h2>
+            <p>
+              {b.dyeChannel} · Division index {num(b.divisionIndex, 2)} · Proliferation index{' '}
+              {num(b.proliferationIndex, 2)} · {num(b.percentDivided, 1)}% divided
+            </p>
+            {b.generations.map((g) => {
+              const maxFrac = Math.max(...b.generations.map((q) => q.fraction), 1e-6);
               return (
-                <polyline
-                  key={key}
-                  fill="none"
-                  stroke={['#85858e', '#5475ad', '#37836d', '#b57025', '#8b68ad'][i]}
-                  strokeWidth="2"
-                  points={a.fitCurve
-                    .map((p, j) => [(j * 480) / a.fitCurve.length, 164 - (p[key] * 155) / max].join(','))
-                    .join(' ')}
-                />
+                <div className="barRow" key={g.generation}>
+                  G{g.generation}
+                  <div className="microBar" role="progressbar" aria-valuenow={g.fraction} aria-valuemax={maxFrac}>
+                    <i style={{ width: Math.min(100, (g.fraction / maxFrac) * 100) + '%' }} />
+                  </div>
+                  <code>{num(100 * g.fraction, 1)}%</code>
+                </div>
               );
             })}
-          </svg>
-          <p>
-            Observed (gray) · Fit (blue) · G2/G1 {num(a.g2g1Ratio, 2)} · CV G1 {num(a.cvG1, 2)}%
-          </p>
-        </section>
-        <section className="card blockPanel">
-          <h2>CFSE Proliferation Generations</h2>
-          <p>
-            Division index {num(b.divisionIndex, 2)} · Proliferation index {num(b.proliferationIndex, 2)} ·{' '}
-            {num(b.percentDivided, 1)}% divided
-          </p>
-          {b.generations.map((g) => {
-            const maxFrac = Math.max(...b.generations.map((q) => q.fraction), 1e-6);
-            return (
-              <div className="barRow" key={g.generation}>
-                G{g.generation}
-                <div className="microBar" role="progressbar" aria-valuenow={g.fraction} aria-valuemax={maxFrac}>
-                  <i style={{ width: Math.min(100, (g.fraction / maxFrac) * 100) + '%' }} />
-                </div>
-                <code>{num(100 * g.fraction, 1)}%</code>
-              </div>
-            );
-          })}
-        </section>
+          </section>
+        )}
       </div>
     );
   if (beads)
@@ -115,25 +119,28 @@ export function StatsAndAssaysView() {
   const s = useStudio(),
     { data, gates, study, root } = s;
   const [channel, set] = useState(s.view.x);
+  const activeChannel = data.channels.some((ch) => ch.name === channel)
+    ? channel
+    : (data.channels[0]?.name ?? s.view.x);
   const [sort, order] = useState({ i: -1, d: 1 });
   const { value, error } = useResult(
-    () => run('stats', data, gates, channel, root),
-    [data, gates, channel, root],
+    () => run('stats', data, gates, activeChannel, root),
+    [data, gates, activeChannel, root],
   );
   const rows = value?.rows ?? [];
   const table = rows.map((r) => {
-    const m = r.channels[channel];
+    const m = r.channels[activeChannel];
     return [
       r.gateName,
       r.count,
       r.pctParent,
       r.pctTotal,
-      m.mean,
-      m.gMFI,
-      m.median,
-      m.rSD,
-      m.cv,
-      m.rCV,
+      m?.mean ?? NaN,
+      m?.gMFI ?? NaN,
+      m?.median ?? NaN,
+      m?.rSD ?? NaN,
+      m?.cv ?? NaN,
+      m?.rCV ?? NaN,
       r.stain,
     ];
   });
@@ -144,8 +151,8 @@ export function StatsAndAssaysView() {
     );
   const [batch, toggle] = useState(false);
   const group = useResult(
-    async () => (batch ? run('groupStats', study.samples, channel, s.exclude) : undefined),
-    [batch, study.samples, channel, s.exclude],
+    async () => (batch ? run('groupStats', study.samples, activeChannel, s.exclude) : undefined),
+    [batch, study.samples, activeChannel, s.exclude],
   );
   const wsp = () =>
     c.writeWsp({
@@ -161,7 +168,7 @@ export function StatsAndAssaysView() {
       ],
     });
   const exports = {
-    'Tidy CSV': async () => save('populations.csv', await run('csv', data, rows, channel)),
+    'Tidy CSV': async () => save('populations.csv', await run('csv', data, rows, activeChannel)),
     'GraphPad Prism': async () =>
       save(
         'populations.pzfx',
@@ -187,12 +194,17 @@ export function StatsAndAssaysView() {
   };
   return (
     <div className="page">
-      <div className="row spread">
-        <h1>Stats & Assays</h1>
+      <div className="row spread wrap">
+        <div>
+          <h1>Stats & Assays</h1>
+          <p className="tabSubtitle">
+            Population counts, % Parent, and MFI/rSD with 1-click export to GraphPad Prism (.pzfx), FlowJo (.wsp), R/Python scripts, and Notion ELN.
+          </p>
+        </div>
         <button aria-pressed={batch} className={batch ? 'active' : ''} onClick={() => toggle(!batch)}>
           Batch Group Table
         </button>
-        <Channel ds={data} value={channel} onChange={set} axis="Marker" />
+        <Channel ds={data} value={activeChannel} onChange={set} axis="Marker" />
       </div>
       {batch ? (
         <section className="card blockPanel">

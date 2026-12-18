@@ -57,7 +57,11 @@ export function isAllowedOrigin(rawOrigin: string | string[] | undefined): boole
   // Ensure raw string had no trailing path/slash spoofing beyond origin
   if (parsed.origin !== trimmed) return false;
 
-  if (parsed.hostname !== 'localhost' && parsed.hostname !== '127.0.0.1') {
+  if (
+    parsed.hostname !== 'localhost' &&
+    parsed.hostname !== '127.0.0.1' &&
+    parsed.hostname !== '[::1]'
+  ) {
     return false;
   }
 
@@ -75,11 +79,14 @@ export function isAllowedOrigin(rawOrigin: string | string[] | undefined): boole
  * Strictly validate HTTP `Host` header against localhost / loopback addresses
  * to prevent DNS rebinding attacks.
  */
-export function isAllowedHost(rawHost: string | string[] | undefined): boolean {
+export function isAllowedHost(
+  rawHost: string | string[] | undefined,
+  expectedPort?: number,
+): boolean {
   if (!rawHost) return false;
   if (Array.isArray(rawHost)) {
     if (rawHost.length !== 1) return false;
-    return isAllowedHost(rawHost[0]);
+    return isAllowedHost(rawHost[0], expectedPort);
   }
   if (/[\x00-\x1f\x7f]/.test(rawHost)) return false;
   const host = rawHost.trim().toLowerCase();
@@ -122,6 +129,9 @@ export function isAllowedHost(rawHost: string | string[] | undefined): boolean {
     if (!/^[1-9]\d{0,4}$/.test(portStr)) return false;
     const port = Number(portStr);
     if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+    if (expectedPort !== undefined && expectedPort > 0 && port !== expectedPort) {
+      return false;
+    }
   }
 
   return true;
@@ -195,8 +205,13 @@ export function resolveSafeWorkspacePath(rootDir: string, userPath: string): str
     ? path.resolve(userPath)
     : path.resolve(canonicalRoot, userPath);
 
+  const canonicalPrefix = canonicalRoot.endsWith(path.sep)
+    ? canonicalRoot
+    : canonicalRoot + path.sep;
+  const rawPrefix = rawRoot.endsWith(path.sep) ? rawRoot : rawRoot + path.sep;
+
   const isInside = (target: string): boolean =>
-    target === canonicalRoot || target.startsWith(canonicalRoot + path.sep);
+    target === canonicalRoot || target.startsWith(canonicalPrefix);
 
   // If rootDir itself traverses a symlink (e.g. macOS /tmp -> /private/tmp) and the caller
   // supplied an absolute path through that same symlinked root, map it onto canonicalRoot
@@ -205,7 +220,7 @@ export function resolveSafeWorkspacePath(rootDir: string, userPath: string): str
     !isInside(candidate) &&
     path.isAbsolute(userPath) &&
     rawRoot !== canonicalRoot &&
-    (candidate === rawRoot || candidate.startsWith(rawRoot + path.sep))
+    (candidate === rawRoot || candidate.startsWith(rawPrefix))
   ) {
     candidate = path.join(canonicalRoot, path.relative(rawRoot, candidate));
   }

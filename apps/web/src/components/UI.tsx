@@ -40,6 +40,7 @@ const paths = {
   back: 'M19 12H5m0 0 6-6m-6 6 6 6',
   plus: 'M12 5v14M5 12h14',
   save: 'M5 3h11l3 3v15H5zM8 3v5h8V3M8 21v-7h8v7',
+  help: 'M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20Zm0-6h.01M9.5 9a2.5 2.5 0 0 1 4.7 1.1c-.2 1.1-1.4 1.5-2.2 2.2v.7',
 };
 export type IconName = keyof typeof paths;
 export function Icon({ name, size = 16 }: { name: IconName; size?: number }) {
@@ -57,6 +58,25 @@ export function Icon({ name, size = 16 }: { name: IconName; size?: number }) {
     >
       <path d={paths[name]} />
     </svg>
+  );
+}
+export function HelpTip({
+  label,
+  text,
+  align = 'right',
+}: {
+  label: string;
+  text: string;
+  align?: 'left' | 'right';
+}) {
+  return (
+    <span className={'helpTip ' + align} tabIndex={0} role="note" aria-label={label + ': ' + text}>
+      <Icon name="help" size={13} />
+      <span className="helpTipBubble" role="tooltip">
+        <strong>{label}</strong>
+        <span>{text}</span>
+      </span>
+    </span>
   );
 }
 export function Channel({

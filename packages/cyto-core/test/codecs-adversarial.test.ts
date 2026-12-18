@@ -1387,6 +1387,132 @@ describe('Codecs & Export Adversarial Regression Suite', () => {
       expect(removeRes.order).toEqual(['other_x']);
     });
 
+    it('fcs.ts: parses empty keyword values (//), leading/trailing delimiter values (///, ////), Latin-1 bytes, non-pow2 $PnR bitmasks, $BYTEORD whitespace, $MODE, fixed-width ASCII newlines, and truncated $NEXTDATA', () => {
+      // 1. P0 #2: Empty keyword values (//) and leading/trailing/only-delimiter values (///, ////)
+      const emptyValSeg = enc.encode('/$P1N/FSC-A/$P1S//$P2N/SSC-A/$P2S//$P3N/FITC-A/');
+      const emptyParsed = parseFcsTextSegment(emptyValSeg).keywords;
+      expect(emptyParsed.$P1N).toBe('FSC-A');
+      expect(emptyParsed.$P1S).toBe('');
+      expect(emptyParsed.$P2N).toBe('SSC-A');
+      expect(emptyParsed.$P2S).toBe('');
+      expect(emptyParsed.$P3N).toBe('FITC-A');
+
+      const trailingEmpty = parseFcsTextSegment(enc.encode('/$PAR/1/$P1S//')).keywords;
+      expect(trailingEmpty.$PAR).toBe('1');
+      expect(trailingEmpty.$P1S).toBe('');
+
+      const leadingSlash = parseFcsTextSegment(enc.encode('/$FIL///data//donor1.fcs/$P1N/FSC-A/')).keywords;
+      expect(leadingSlash.$FIL).toBe('/data/donor1.fcs');
+      expect(leadingSlash.$P1N).toBe('FSC-A');
+
+      const onlySlash = parseFcsTextSegment(enc.encode('/SEP////DIR/foo//bar///$P1N/A/')).keywords;
+      expect(onlySlash.SEP).toBe('/');
+      expect(onlySlash.DIR).toBe('foo/bar/');
+      expect(onlySlash.$P1N).toBe('A');
+
+      // 2. P1 #10: Windows-1252 / Latin-1 fallback (0xB5 = µ, 0xB0 = °, 0xE9 = é) without U+FFFD replacement
+      const latin1Seg = new Uint8Array([
+        0x2f, 0x24, 0x56, 0x4f, 0x4c, 0x2f, // /$VOL/
+        0x35, 0x30, 0x20, 0xb5, 0x4c, 0x2f, // 50 µL/
+        0x54, 0x45, 0x4d, 0x50, 0x2f, // TEMP/
+        0x32, 0x35, 0xb0, 0x43, 0x2f, // 25°C/
+      ]);
+      const latin1Kw = parseFcsTextSegment(latin1Seg).keywords;
+      expect(latin1Kw.$VOL).toBe('50 µL');
+      expect(latin1Kw.TEMP).toBe('25°C');
+
+      // 3. P1 #7: $PnR bitmasking for non-power-of-2 ranges (1023, 1000, 262143, 1048575) strips high instrument status bits
+      const mask16 = new Uint8Array(8);
+      const dv16 = new DataView(mask16.buffer);
+      dv16.setUint16(0, 0x8000 | 512, true); // high flag bit + 512 with $P1R=1023 (10-bit mask 0x3FF)
+      dv16.setUint16(2, 0xfc00 | 777, true); // high flag bits + 777 with $P2R=1000 (10-bit mask 0x3FF)
+      dv16.setUint16(4, 0x8000 | 1022, true);
+      dv16.setUint16(6, 0x4000 | 999, true);
+      const fcsMask16 = buildRawFcs(
+        '/$PAR/2/$TOT/2/$DATATYPE/I/$BYTEORD/1, 2, 3, 4/$P1N/A/$P1B/16/$P1R/1023/$P2N/B/$P2B/16/$P2R/1000/',
+        mask16,
+      );
+      const parsedMask16 = parseFcs(fcsMask16);
+      expect(parsedMask16.byteOrder).toBe('LE'); // whitespace in $BYTEORD "1, 2, 3, 4" parsed cleanly!
+      expect(Array.from(parsedMask16.columns[0])).toEqual([512, 1022]);
+      expect(Array.from(parsedMask16.columns[1])).toEqual([777, 999]);
+
+      const mask32 = new Uint8Array(8);
+      const dv32 = new DataView(mask32.buffer);
+      dv32.setUint32(0, 0x40000000 | 123456, true); // $P1R=262143 (18-bit mask 0x3FFFF)
+      dv32.setUint32(4, 0x80000000 | 900000, true); // $P2R=1048575 (20-bit mask 0xFFFFF)
+      const fcsMask32 = buildRawFcs(
+        '/$PAR/2/$TOT/1/$DATATYPE/I/$BYTEORD/1,2,3,4/$P1N/A/$P1B/32/$P1R/262143/$P2N/B/$P2B/32/$P2R/1048575/',
+        mask32,
+      );
+      const parsedMask32 = parseFcs(fcsMask32);
+      expect(parsedMask32.columns[0][0]).toBe(123456);
+      expect(parsedMask32.columns[1][0]).toBe(900000);
+
+      // 4. P1 #8, #9, #12, #13: Reject PDP $BYTEORD, histogram $MODE, missing $TOT, truncated $NEXTDATA; parse newline fixed-width ASCII
+      expect(() =>
+        parseFcs(buildRawFcs('/$PAR/1/$TOT/1/$DATATYPE/F/$BYTEORD/3,4,1,2/$P1N/A/', new Uint8Array(4))),
+      ).toThrow(/BYTEORD/i);
+      expect(() =>
+        parseFcs(buildRawFcs('/$PAR/1/$TOT/1/$MODE/C/$DATATYPE/F/$BYTEORD/1,2,3,4/$P1N/A/', new Uint8Array(4))),
+      ).toThrow(/MODE/i);
+      expect(() =>
+        parseFcs(buildRawFcs('/$PAR/1/$DATATYPE/F/$BYTEORD/1,2,3,4/$P1N/A/', new Uint8Array(4))),
+      ).toThrow(/TOT/i);
+      expect(() =>
+        parseFcs(buildRawFcs('/$PAR/1/$TOT/1/$DATATYPE/F/$BYTEORD/1,2,3,4/$P1N/A/$NEXTDATA/99999/', new Uint8Array(4))),
+      ).toThrow(/Truncated multi-dataset FCS/i);
+
+      const fixedAsciiNl = buildRawFcs(
+        '/$PAR/2/$TOT/2/$DATATYPE/A/$BYTEORD/1,2,3,4/$P1N/A/$P1B/4/$P2N/B/$P2B/4/',
+        enc.encode('10002000\n30004000'),
+      );
+      const parsedFixedNl = parseFcs(fixedAsciiNl);
+      expect(Array.from(parsedFixedNl.columns[0])).toEqual([1000, 3000]);
+      expect(Array.from(parsedFixedNl.columns[1])).toEqual([2000, 4000]);
+    });
+
+    it('acs.ts: rejects normalized duplicate paths, remote/traversal TOC URIs, encrypted ZIP entries, and Deflate size mismatches', () => {
+      // Path normalization duplicate bypasses
+      const dupDotSlash = createZipArchive([
+        { name: './sample.fcs', data: enc.encode('a') },
+        { name: 'sample.fcs', data: enc.encode('b') },
+      ]);
+      expect(() => extractZipArchive(dupDotSlash)).toThrow(/Duplicate ZIP entry/i);
+
+      const dupSlashNorm = createZipArchive([
+        { name: 'dir\\a.fcs', data: enc.encode('a') },
+        { name: 'dir//a.fcs', data: enc.encode('b') },
+      ]);
+      expect(() => extractZipArchive(dupSlashNorm)).toThrow(/Duplicate ZIP entry/i);
+
+      // Directory entries are skipped cleanly from extracted file map
+      const withDir = createZipArchive([
+        { name: 'data/', data: new Uint8Array(0) },
+        { name: 'data/sample.fcs', data: enc.encode('ok') },
+      ]);
+      const extractedDir = extractZipArchive(withDir);
+      expect(Object.keys(extractedDir)).toEqual(['data/sample.fcs']);
+
+      // Deflate uncompSize mismatch rejected
+      const badUncompSize = buildCustomZip([
+        { name: 'a.txt', rawData: enc.encode('hello world'), method: 8, uncompSizeOverride: 5 },
+      ]);
+      expect(() => extractZipArchive(badUncompSize)).toThrow(/does not match declared uncompressed size/i);
+
+      // Remote URI scheme & traversal in TOC rejected
+      expect(() =>
+        parseAcsTocXml(
+          '<toc:TOC xmlns:toc="http://www.isac-net.org/std/ACS/1.0/toc/"><toc:file toc:URI="https://evil.example/a.fcs" toc:mimeType="application/vnd.isac.fcs"/></toc:TOC>',
+        ),
+      ).toThrow(/URI scheme/i);
+      expect(() =>
+        parseAcsTocXml(
+          '<toc:TOC xmlns:toc="http://www.isac-net.org/std/ACS/1.0/toc/"><toc:file toc:URI="file:///../secret.fcs" toc:mimeType="application/vnd.isac.fcs"/></toc:TOC>',
+        ),
+      ).toThrow(/path traversal/i);
+    });
+
     it('matrices.ts: detects row labels starting with digits (e.g. 355nm-A, 405nm-A) while treating numeric first cells as matrix data', () => {
       const wavelengthCsv = [
         'Matrix,355nm-A,405nm-A,488nm-A',

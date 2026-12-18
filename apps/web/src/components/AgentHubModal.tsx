@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type * as c from '@flowcyto/cyto-core';
 import { DesktopActions } from './DesktopActions';
 import { popout } from '../store/windowManager';
@@ -12,15 +12,38 @@ export function AgentHubModal({ close }: { close: () => void }) {
   const [cmp, setCmp] = useState<c.CohortComparisonResult | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const bioIndices = s.study.samples
-    .map((sample, i) => ({ sample, i }))
-    .filter((x) => x.sample.role === 'sample')
-    .map((x) => x.i);
+  const bioIndices = useMemo(
+    () =>
+      s.study.samples
+        .map((sample, i) => ({ sample, i }))
+        .filter((x) => x.sample.role === 'sample')
+        .map((x) => x.i),
+    [s.study.samples],
+  );
+  const [armMap, setArmMap] = useState<Record<number, 'baseline' | 'treatment'>>(() => {
+    const mid = Math.ceil(bioIndices.length / 2);
+    return Object.fromEntries(bioIndices.map((idx, pos) => [idx, pos < mid ? 'baseline' : 'treatment']));
+  });
+  useEffect(() => {
+    const mid = Math.ceil(bioIndices.length / 2);
+    setArmMap((prev) => {
+      const next: Record<number, 'baseline' | 'treatment'> = {};
+      bioIndices.forEach((idx, pos) => {
+        next[idx] = prev[idx] ?? (pos < mid ? 'baseline' : 'treatment');
+      });
+      return next;
+    });
+  }, [bioIndices]);
+
+  const baselineIndices = bioIndices.filter((i) => armMap[i] === 'baseline');
+  const treatmentIndices = bioIndices.filter((i) => armMap[i] === 'treatment');
 
   async function runDiagnostics() {
     setBusy(true);
     try {
       setDiag(await run('diagnose', s.study, s.index));
+    } catch (e) {
+      s.notify(e instanceof Error ? e.message : String(e), 'error');
     } finally {
       setBusy(false);
     }
@@ -28,13 +51,18 @@ export function AgentHubModal({ close }: { close: () => void }) {
 
   async function runCompare() {
     if (bioIndices.length < 2) {
-      s.notify('Need at least 2 biological samples to compare');
+      s.notify('Need at least 2 biological samples to compare', 'warn');
+      return;
+    }
+    if (!baselineIndices.length || !treatmentIndices.length) {
+      s.notify('Assign at least 1 sample to Baseline and 1 sample to Treatment', 'warn');
       return;
     }
     setBusy(true);
     try {
-      const mid = Math.ceil(bioIndices.length / 2);
-      setCmp(await run('compare', s.study, s.index, bioIndices.slice(0, mid), bioIndices.slice(mid)));
+      setCmp(await run('compare', s.study, s.index, baselineIndices, treatmentIndices, s.exclude));
+    } catch (e) {
+      s.notify(e instanceof Error ? e.message : String(e), 'error');
     } finally {
       setBusy(false);
     }
@@ -45,7 +73,8 @@ export function AgentHubModal({ close }: { close: () => void }) {
       workspace: s.study.workspace.name,
       activeSample: s.sample.name,
       modality: s.data.modality,
-      events: s.data.eventCount,
+      events: s.exclude ? s.qc.goodEvents : s.data.eventCount,
+      qcFiltered: s.exclude,
       activeGate: s.gate ? { id: s.gate.id, name: s.gate.name, type: s.gate.type, count: s.count(s.gate.id) } : null,
       gateCount: s.gates.length,
       channels: s.data.channels.map((ch) => ({ name: ch.name, stain: ch.stain })),
@@ -56,7 +85,7 @@ export function AgentHubModal({ close }: { close: () => void }) {
       await navigator.clipboard?.writeText(JSON.stringify(payload, null, 2));
       s.notify('Copied AI agent context JSON');
     } catch {
-      s.notify('AI context snapshot prepared');
+      s.notify('Clipboard unavailable in this browser context', 'warn');
     }
   }
 
@@ -76,15 +105,48 @@ export function AgentHubModal({ close }: { close: () => void }) {
           <code>flowcyto analyze *.fcs --workspace study.flowcyto.json --sync</code>
           <code>flowcyto-mcp --http --port 47832</code>
         </div>
+        {bioIndices.length >= 2 && (
+          <div className="agentCard">
+            <strong>Cohort Comparison Arms ({s.exclude ? 'QC-filtered' : 'All events'})</strong>
+            <div className="row wrap" style={{ gap: 6 }}>
+              {bioIndices.map((idx) => {
+                const arm = armMap[idx] ?? 'baseline';
+                return (
+                  <button
+                    key={idx}
+                    type="button"
+                    className={'armChip ' + arm}
+                    title="Click to toggle between Baseline and Treatment arm"
+                    onClick={() =>
+                      setArmMap((prev) => ({
+                        ...prev,
+                        [idx]: prev[idx] === 'baseline' ? 'treatment' : 'baseline',
+                      }))
+                    }
+                  >
+                    <span>{s.study.samples[idx].name}</span>
+                    <code>{arm === 'baseline' ? 'Base' : 'Treat'}</code>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
         <div className="row wrap">
-          <button type="button" className="primary" data-testid="run-panel-diagnostics" disabled={busy} onClick={() => void runDiagnostics()}>
+          <button
+            type="button"
+            className="primary"
+            data-testid="run-panel-diagnostics"
+            disabled={busy}
+            onClick={() => void runDiagnostics()}
+          >
             <Icon name="ai" size={14} />
             Run Panel Diagnostics
           </button>
           <button
             type="button"
             data-testid="run-cohort-compare"
-            disabled={busy || bioIndices.length < 2}
+            disabled={busy || bioIndices.length < 2 || !baselineIndices.length || !treatmentIndices.length}
             onClick={() => void runCompare()}
           >
             <Icon name="stats" size={14} />
@@ -130,33 +192,45 @@ export function AgentHubModal({ close }: { close: () => void }) {
       {cmp && (
         <section className="diagBox" data-testid="cohort-compare-result">
           <strong>Cohort Population Shifts</strong>
-          <div className="tableScroll">
-            <table>
-              <thead>
-                <tr>
-                  <th>Population</th>
-                  <th>Baseline %</th>
-                  <th>Treatment %</th>
-                  <th>Δ</th>
-                  <th>log2 FC</th>
-                </tr>
-              </thead>
-              <tbody>
-                {cmp.topShifts.slice(0, 8).map((sh) => (
-                  <tr key={sh.gateId}>
-                    <td>{sh.gateName}</td>
-                    <td>{num(sh.baselineMeanPct, 2)}%</td>
-                    <td>{num(sh.treatmentMeanPct, 2)}%</td>
-                    <td>
-                      {sh.deltaPctParent >= 0 ? '+' : ''}
-                      {num(sh.deltaPctParent, 2)}%
-                    </td>
-                    <td>{sh.log2FoldChange === null ? '—' : num(sh.log2FoldChange, 2)}</td>
+          <p className="smallText">
+            Baseline ({cmp.baselineIds.map((id) => s.study.samples[Number(id)]?.name ?? id).join(', ')}) vs
+            Treatment ({cmp.treatmentIds.map((id) => s.study.samples[Number(id)]?.name ?? id).join(', ')})
+          </p>
+          {cmp.topShifts.length === 0 ? (
+            <p className="smallText">
+              No gated populations to compare yet. Draw gates or run Auto-Gate first.
+            </p>
+          ) : (
+            <div className="tableScroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Population</th>
+                    <th>Baseline %</th>
+                    <th>Treatment %</th>
+                    <th>Δ</th>
+                    <th>log2 FC</th>
+                    <th>p-value</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody>
+                  {cmp.topShifts.slice(0, 8).map((sh) => (
+                    <tr key={sh.gateId}>
+                      <td>{sh.gateName}</td>
+                      <td>{num(sh.baselineMeanPct, 2)}%</td>
+                      <td>{num(sh.treatmentMeanPct, 2)}%</td>
+                      <td>
+                        {sh.deltaPctParent >= 0 ? '+' : ''}
+                        {num(sh.deltaPctParent, 2)}%
+                      </td>
+                      <td>{sh.log2FoldChange === null ? '—' : num(sh.log2FoldChange, 2)}</td>
+                      <td>{sh.pValue === null ? '—' : sh.pValue < 0.001 ? '<0.001' : num(sh.pValue, 3)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </section>
       )}
 

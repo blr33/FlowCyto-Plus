@@ -7,6 +7,7 @@ import {
   generatePbmcStarterBundle,
   generateSpectralAuroraBundle,
 } from '@flowcyto/cyto-data';
+import { encodeSimpleFcs31 as encodeSimpleFcs31Src } from '../../cyto-data/src/fcs-writer.js';
 import { describe, expect, it } from 'vitest';
 import {
   buildAcsTocXml,
@@ -196,8 +197,8 @@ describe('FCS 2.0/3.0/3.1/3.2, LMD, and ACS codecs', () => {
     expect(detectModality({ $CYT: 'BD LSRFortessa', $FIL: 'BD_CBA_Cytokines.fcs' }, baseChannels)).toBe('bead');
   });
 
-  it('preserves UTF-8 markers (IFN-γ, TNF-α, µL), $PnG gain scaling, integer $PnE log roundtrip, and >100MB offsets', () => {
-    // 1. UTF-8 TEXT segment roundtrip
+  it('preserves UTF-8 markers (IFN-γ, TNF-α, µL), keeps float $PnG as metadata, applies integer $PnG/$PnE, and handles >100MB offsets', () => {
+    // 1. UTF-8 TEXT segment roundtrip + FCS 3.1 spec: $PnG does NOT divide float ('F') / double ('D') data
     const utf8Fcs = encodeSimpleFcs31({
       channels: [
         { name: 'FSC-A', stain: 'FSC-A', range: 262144, gain: 4 },
@@ -218,21 +219,39 @@ describe('FCS 2.0/3.0/3.1/3.2, LMD, and ACS codecs', () => {
     expect(parsedUtf8.channels[1].stain).toBe('IFN-γ');
     expect(parsedUtf8.channels[2].stain).toBe('TNF-α');
     expect(parsedUtf8.keywords.$VOL).toBe('50 µL');
-    // $P1G=4 divides raw ADC counts [40000, 80000, 120000] by 4 -> [10000, 20000, 30000]
-    expect(parsedUtf8.columns[0][0]).toBeCloseTo(10000, 2);
-    expect(parsedUtf8.columns[0][1]).toBeCloseTo(20000, 2);
-    expect(parsedUtf8.columns[0][2]).toBeCloseTo(30000, 2);
+    // Per FCS 3.0/3.1/3.2, $P1G=4 is stored as hardware gain metadata and MUST NOT divide $DATATYPE=F values
+    expect(parsedUtf8.channels[0].gain).toBe(4);
+    expect(parsedUtf8.columns[0][0]).toBeCloseTo(40000, 2);
+    expect(parsedUtf8.columns[0][1]).toBeCloseTo(80000, 2);
+    expect(parsedUtf8.columns[0][2]).toBeCloseTo(120000, 2);
 
-    // Roundtrip via writeFcs in F, D, and I data types
-    for (const dt of ['F', 'D', 'I'] as const) {
+    // Roundtrip via writeFcs in F and D data types preserves float/double values and $P1G metadata
+    for (const dt of ['F', 'D'] as const) {
       const rewritten = writeFcs(parsedUtf8, { dataType: dt, version: 'FCS3.1' });
       const re = parseFcs(rewritten);
       expect(re.channels[1].stain).toBe('IFN-γ');
       expect(re.channels[2].stain).toBe('TNF-α');
       expect(re.keywords.$VOL).toBe('50 µL');
-      expect(re.columns[0][0]).toBeCloseTo(10000, 1);
-      expect(re.columns[0][2]).toBeCloseTo(30000, 1);
+      expect(re.channels[0].gain).toBe(4);
+      expect(re.columns[0][0]).toBeCloseTo(40000, 1);
+      expect(re.columns[0][2]).toBeCloseTo(120000, 1);
     }
+
+    // Roundtrip UTF-8 markers in integer ('I') mode with $P1G=4 where raw ADC (val*gain) fits in $PnR
+    const intGainDs: FcsDataset = {
+      ...parsedUtf8,
+      columns: [
+        new Float32Array([10000, 20000, 30000]),
+        parsedUtf8.columns[1],
+        parsedUtf8.columns[2],
+      ],
+    };
+    const reInt = parseFcs(writeFcs(intGainDs, { dataType: 'I', version: 'FCS3.1' }));
+    expect(reInt.channels[1].stain).toBe('IFN-γ');
+    expect(reInt.channels[2].stain).toBe('TNF-α');
+    expect(reInt.keywords.$VOL).toBe('50 µL');
+    expect(reInt.columns[0][0]).toBeCloseTo(10000, 1);
+    expect(reInt.columns[0][2]).toBeCloseTo(30000, 1);
 
     // 2. Integer $PnE log-decade write/read roundtrip
     const logIntDs: FcsDataset = {
@@ -386,5 +405,212 @@ describe('FCS 2.0/3.0/3.1/3.2, LMD, and ACS codecs', () => {
     expect(parsed.tocEntries).toHaveLength(2);
     expect(Buffer.compare(parsed.files['PBMC_Healthy_Donor1.fcs'], fcsBytes)).toBe(0);
     expect(Buffer.compare(parsed.files['workspace.flowcyto.json'], jsonBytes)).toBe(0);
+  });
+
+  it('P0 regressions: float/double $PnG invariance, valid $PnE=0,0 on float export, linear int clamping, LMD 16-bit downscaling, encodeSimpleFcs31 convergence, and ACS 1.0 TOC1/TOCn', () => {
+    // 1. P0 #1: Per-detector APD gains ($P1G=50, $P2G=500) on $DATATYPE=F/D must NOT divide data or break $SPILLOVER coordinates
+    const apdFcs = encodeSimpleFcs31({
+      channels: [
+        { name: 'FITC-A', stain: 'CD3', range: 4194304, gain: 50 },
+        { name: 'PE-A', stain: 'CD4', range: 4194304, gain: 500 },
+      ],
+      columns: [
+        new Float32Array([10000, 50000]),
+        new Float32Array([2000, 10000]),
+      ],
+      keywords: {
+        $SPILLOVER: '2,FITC-A,PE-A,1,0.2,0,1',
+      },
+    });
+    const parsedApd = parseFcs(apdFcs);
+    expect(parsedApd.channels[0].gain).toBe(50);
+    expect(parsedApd.channels[1].gain).toBe(500);
+    expect(parsedApd.columns[0][0]).toBeCloseTo(10000, 2);
+    expect(parsedApd.columns[1][0]).toBeCloseTo(2000, 2);
+    // Double precision ('D') also keeps $PnG as metadata without dividing values
+    const parsedApdD = parseFcs(writeFcs(parsedApd, { dataType: 'D' }));
+    expect(parsedApdD.columns[0][1]).toBeCloseTo(50000, 2);
+    expect(parsedApdD.columns[1][1]).toBeCloseTo(10000, 2);
+
+    // 2. P0 #4a: Exporting a $PnE log-decoded integer dataset to $DATATYPE=F MUST emit $PnE=0,0
+    const logInt: FcsDataset = {
+      version: 'FCS3.0',
+      keywords: {},
+      channels: [
+        {
+          index: 1,
+          name: 'FL1',
+          stain: 'CD3',
+          label: 'CD3 (FL1)',
+          range: 1024,
+          bits: 16,
+          amplification: [4, 0.1],
+          gain: 1,
+          isScatterOrTime: false,
+        },
+      ],
+      columns: [new Float32Array([0.1, 10, 500])],
+      eventCount: 3,
+      modality: 'conventional',
+      byteOrder: 'LE',
+      dataType: 'I',
+      delimiter: '/',
+      sampleName: 'LogToFloat.fcs',
+    };
+    const asFloat = parseFcs(writeFcs(logInt, { version: 'FCS3.1', dataType: 'F' }));
+    expect(asFloat.keywords.$P1E).toBe('0,0');
+    expect(asFloat.channels[0].amplification).toEqual([0, 0]);
+    expect(asFloat.columns[0][1]).toBeCloseTo(10, 3);
+    expect(asFloat.columns[0][2]).toBeCloseTo(500, 2);
+
+    // 3. P0 #4b: Linear $DATATYPE=I clamps bright values to $PnR - 1 instead of wrapping to 0
+    const wrapDs: FcsDataset = {
+      ...logInt,
+      channels: [{ ...logInt.channels[0], amplification: [0, 0], range: 1024, bits: 16 }],
+      columns: [new Float32Array([0, 1023, 1024, 2500])],
+      eventCount: 4,
+    };
+    const wrapParsed = parseFcs(writeFcs(wrapDs, { version: 'FCS3.1', dataType: 'I' }));
+    expect(Array.from(wrapParsed.columns[0])).toEqual([0, 1023, 1023, 1023]);
+    // FCS 3.1 16-bit int must emit 4-byte $BYTEORD=1,2,3,4 per §3.2.8
+    expect(wrapParsed.keywords.$BYTEORD).toBe('1,2,3,4');
+
+    // 4. P0 #4c: writeLmd with includeFcs20Header downscales 22-bit ranges into valid 16-bit compat and handles leading '/'
+    const auroraLike: FcsDataset = {
+      ...parsedApd,
+      keywords: { ...parsedApd.keywords, $FIL: '/runs/donor1.fcs' },
+      channels: [
+        { ...parsedApd.channels[0], range: 4194304, amplification: [4, 0.1] },
+        { ...parsedApd.channels[1], range: 4194304, amplification: [0, 0] },
+      ],
+      columns: [
+        new Float32Array([-500, 2097152, 4194304]),
+        new Float32Array([0, 1048576, 4194304]),
+      ],
+      eventCount: 3,
+    };
+    const lmdBytes = writeLmd([auroraLike], { includeFcs20Header: true });
+    const parsedLmd = parseLmd(lmdBytes);
+    expect(parsedLmd.datasets).toHaveLength(2);
+    // FCS 2.0 compat dataset must have valid 16-bit range <= 65536 and proportional non-clipped mid-scale values
+    expect(parsedLmd.datasets[0].channels[0].bits).toBe(16);
+    expect(parsedLmd.datasets[0].channels[0].range).toBeLessThanOrEqual(65536);
+    expect(parsedLmd.datasets[0].columns[0][0]).toBe(0);
+    expect(parsedLmd.datasets[0].columns[0][1]).toBeGreaterThan(20000);
+    expect(parsedLmd.datasets[0].columns[0][1]).toBeLessThan(40000);
+    expect(parsedLmd.datasets[0].columns[0][2]).toBe(65535);
+    // FCS 3.0 primary dataset must have $PnE=0,0 and lossless float values + preserved leading-'/' $FIL
+    expect(parsedLmd.primary.keywords.$P1E).toBe('0,0');
+    expect(parsedLmd.primary.keywords.$FIL).toBe('/runs/donor1.fcs');
+    expect(parsedLmd.primary.columns[0][0]).toBeCloseTo(-500, 2);
+    expect(parsedLmd.primary.columns[0][1]).toBeCloseTo(2097152, 0);
+
+    // 5. P0 #5: encodeSimpleFcs31 converges $BEGINDATA/$ENDDATA across the 999->1000 digit boundary and handles 0 events
+    const dec = new TextDecoder();
+    for (let padLen = 360; padLen <= 460; padLen += 2) {
+      const fcs = encodeSimpleFcs31Src({
+        channels: [{ name: 'FSC-A', range: 262144 }],
+        columns: [new Float32Array([1234.5, 98765.25])],
+        keywords: { NOTE: 'A'.repeat(padLen), EMPTY: '', $FIL: '/data/tube.fcs' },
+      });
+      const hdr = dec.decode(fcs.subarray(0, 58));
+      const hdrEndText = Number.parseInt(hdr.slice(18, 26).trim(), 10);
+      const hdrBeginData = Number.parseInt(hdr.slice(26, 34).trim(), 10);
+      const hdrEndData = Number.parseInt(hdr.slice(34, 42).trim(), 10);
+      const parsed = parseFcs(fcs);
+      expect(hdrEndText + 1).toBe(hdrBeginData);
+      expect(Number.parseInt(parsed.keywords.$BEGINDATA, 10)).toBe(hdrBeginData);
+      expect(Number.parseInt(parsed.keywords.$ENDDATA, 10)).toBe(hdrEndData);
+      expect(parsed.columns[0][0]).toBeCloseTo(1234.5, 2);
+      expect(parsed.columns[0][1]).toBeCloseTo(98765.25, 2);
+      expect(parsed.keywords.$FIL).toBe('/data/tube.fcs');
+    }
+    const emptySimple = encodeSimpleFcs31Src({
+      channels: [{ name: 'FSC-A', range: 262144 }],
+      columns: [new Float32Array(0)],
+    });
+    const emptyHdr = dec.decode(emptySimple.subarray(0, 58));
+    expect(Number.parseInt(emptyHdr.slice(26, 34).trim(), 10)).toBe(0);
+    expect(Number.parseInt(emptyHdr.slice(34, 42).trim(), 10)).toBe(0);
+    expect(parseFcs(emptySimple).eventCount).toBe(0);
+
+    // 6. P0 #6: writeAcs emits ISAC ACS 1.0 TOC1.xml; parseAcs picks highest TOCn.xml and preserves percent-encoded URIs
+    const sampleBytes = new TextEncoder().encode('FCSDATA');
+    const acs = writeAcs({ 'Donor 1.fcs': sampleBytes }, { 'Donor 1.fcs': 'Spaced name' });
+    // Verify TOC1.xml is present inside the ZIP header bytes
+    expect(dec.decode(acs)).toContain('TOC1.xml');
+    expect(dec.decode(acs)).toContain('file:///Donor%201.fcs');
+    const parsedAcs = parseAcs(acs);
+    expect(parsedAcs.tocEntries[0].uri).toBe('Donor 1.fcs');
+    expect(Buffer.compare(parsedAcs.files['Donor 1.fcs'], sampleBytes)).toBe(0);
+
+    // Multi-version TOC1.xml + TOC2.xml + TOC10.xml -> must pick TOC10.xml (highest numeric version, not lexicographic)
+    const enc = new TextEncoder();
+    const toc1 = enc.encode(buildAcsTocXml([{ uri: 'old.fcs', mimeType: 'application/vnd.isac.fcs' }]));
+    const toc2 = enc.encode(buildAcsTocXml([{ uri: 'mid.fcs', mimeType: 'application/vnd.isac.fcs' }]));
+    const toc10 = enc.encode(buildAcsTocXml([{ uri: 'latest.fcs', mimeType: 'application/vnd.isac.fcs' }]));
+    const multiTocZip = (() => {
+      // Reuse createZipArchive indirectly via raw Store ZIP layout using writeAcs then building via parseAcs?
+      // Better: build clean ZIP directly using TOC1/TOC2/TOC10
+      const entries = [
+        { name: 'TOC1.xml', data: toc1 },
+        { name: 'TOC2.xml', data: toc2 },
+        { name: 'TOC10.xml', data: toc10 },
+        { name: 'latest.fcs', data: sampleBytes },
+      ];
+      const localParts: Uint8Array[] = [];
+      const centralParts: Uint8Array[] = [];
+      let off = 0;
+      for (const e of entries) {
+        const nb = enc.encode(e.name);
+        const c = crc32(e.data);
+        const loc = new Uint8Array(30 + nb.length + e.data.length);
+        const lv = new DataView(loc.buffer);
+        lv.setUint32(0, 0x04034b50, true);
+        lv.setUint16(4, 20, true);
+        lv.setUint16(6, 0x0800, true);
+        lv.setUint32(14, c, true);
+        lv.setUint32(18, e.data.length, true);
+        lv.setUint32(22, e.data.length, true);
+        lv.setUint16(26, nb.length, true);
+        loc.set(nb, 30);
+        loc.set(e.data, 30 + nb.length);
+        localParts.push(loc);
+
+        const cd = new Uint8Array(46 + nb.length);
+        const cv = new DataView(cd.buffer);
+        cv.setUint32(0, 0x02014b50, true);
+        cv.setUint16(4, 20, true);
+        cv.setUint16(6, 20, true);
+        cv.setUint16(8, 0x0800, true);
+        cv.setUint32(16, c, true);
+        cv.setUint32(20, e.data.length, true);
+        cv.setUint32(24, e.data.length, true);
+        cv.setUint16(28, nb.length, true);
+        cv.setUint32(42, off, true);
+        cd.set(nb, 46);
+        centralParts.push(cd);
+        off += loc.length;
+      }
+      const cdOff = off;
+      const cdSize = centralParts.reduce((a, b) => a + b.length, 0);
+      const eocd = new Uint8Array(22);
+      const ev = new DataView(eocd.buffer);
+      ev.setUint32(0, 0x06054b50, true);
+      ev.setUint16(8, entries.length, true);
+      ev.setUint16(10, entries.length, true);
+      ev.setUint32(12, cdSize, true);
+      ev.setUint32(16, cdOff, true);
+      const out = new Uint8Array(cdOff + cdSize + 22);
+      let p = 0;
+      for (const part of [...localParts, ...centralParts, eocd]) {
+        out.set(part, p);
+        p += part.length;
+      }
+      return out;
+    })();
+    const multiTocParsed = parseAcs(multiTocZip);
+    expect(multiTocParsed.tocEntries.map((e) => e.uri)).toEqual(['latest.fcs']);
+    expect(Object.keys(multiTocParsed.files)).toEqual(['latest.fcs']);
   });
 });

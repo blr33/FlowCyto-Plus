@@ -3,30 +3,36 @@
 > Open-source, local-first, AI-native flow, spectral, and mass cytometry workbench built on one deterministic scientific engine across Desktop (macOS, Windows, Linux), Web, CLI (`flowcyto`), and MCP (`flowcyto-mcp`).
 
 ## Core Capabilities
-- **Codecs**: Lossless FCS 2.0 / 3.0 / 3.1 / 3.2, Beckman `.lmd`, ISAC `.acs`, FlowJo `.wsp`, Gating-ML 2.0, Cytobank/OMIQ/CSV matrices, GraphPad Prism `.pzfx`, Python `AnnData`/`FlowKit`, R `flowCore`, Vector SVG, PDF 1.4, and PNG plots.
+- **Codecs**: FCS 2.0 / 3.0 / 3.1 / 3.2 listmode (`HEADER`/`TEXT`/`DATA`), Beckman `.lmd`, ISAC `.acs`, FlowJo `.wsp`, Gating-ML 2.0, Cytobank/OMIQ/CSV matrices, GraphPad Prism `.pzfx`, Python `AnnData`/`FlowKit`, R `flowCore`, Vector SVG, PDF 1.4, and 512x512 PNG plots with axes and gate overlays.
 - **Mathematics & Corrections**: Exact Parks/Moore Logicle (`< 1e-12`), Arcsinh (`cofactor = 5`), conventional auto-spillover + Roederer SSM, full-spectrum OLS / WLS / NNLS unmixing with Autofluorescence extraction.
 - **Quality Control & Gating**: PeacoQC time-series QC, 6-type hierarchical gating DAG (`polygon`, `rectangle`, `ellipse`, `quadrant`, `range`, `boolean`), FMO leakage audit (`<= 1%`), AI Gating Proposer, template packs.
-- **Assays & High-Dim**: DNA cell cycle, CFSE proliferation, LEGENDplex multiplex beads + 4PL, PCA, UMAP, FlowSOM, Leiden clustering.
+- **Assays & High-Dim**: 3-component EM DNA cell-cycle model, CFSE proliferation, LEGENDplex multiplex beads + 4PL interpolation API, PCA, UMAP, FlowSOM, and kNN modularity clustering (Louvain/Leiden-style).
 
 ## CLI (`flowcyto`)
+Install from source (`npm install && npm run build && npm link -w @flowcyto/cli -w @flowcyto/mcp-server`, or run via `./node_modules/.bin/flowcyto`).
 - `flowcyto inspect <file.fcs> --json`
 - `flowcyto qc <files...> --min-good 0.85 --json` (exit code 3 on failure)
 - `flowcyto analyze <files...> --workspace study.flowcyto.json --json --sync`
 - `flowcyto compare <files...> --workspace study.flowcyto.json --baseline A --treatment B --json`
-- `flowcyto diagnose <sample.fcs> --json`
+- `flowcyto diagnose <sample.fcs> --controls <dir> --json`
 - `flowcyto notion export <files...> --workspace study.flowcyto.json --out report.md`
 - `flowcyto notion publish <files...> --workspace study.flowcyto.json --parent-page <id> --plots` (reads `$NOTION_TOKEN`)
-- `flowcyto schema [tool]`
-- `flowcyto install-agent --target all` (9 agent targets: Claude Code, Claude Desktop, Codex, Antigravity, ChatGPT, Cursor, Windsurf, Gemini CLI, VS Code)
+- `flowcyto schema [tool]` (emits machine-readable JSON Schema)
+- `flowcyto init-agent .` (non-destructively merges `SKILL.md` and `AGENTS.md` with `.bak` backups)
+- `flowcyto install-agent --target all --workspace-root <dir>` (9 agent targets: Claude Code, Claude Desktop, Codex, Antigravity, ChatGPT, Cursor, Windsurf, Gemini CLI, VS Code; writes absolute Node + resolved `@flowcyto/mcp-server` paths)
 
 ## MCP Server (`flowcyto-mcp`) — 25 Tools, 7 Resources, 5 Prompts
-- Supports STDIO and origin-hardened Streamable HTTP (`127.0.0.1:47832/mcp`) plus live WebSocket studio sync (`ws://127.0.0.1:47831`).
-- Every tool includes official MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`).
-- `plot(format="png")` returns native multimodal `image/png` blocks for visual inspection by AI models.
+- Supports STDIO and origin-hardened Streamable HTTP (JSON `POST`/`DELETE` on `127.0.0.1:47832/mcp` with per-session isolation) plus live WebSocket studio sync (`ws://127.0.0.1:47831` for Desktop App or local `http://localhost:5173` Web Studio — not HTTPS GitHub Pages due to browser mixed-content rules).
+- Every tool includes official MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) and standard MCP `isError: true` tool error responses.
+- `plot(format="png")` returns native multimodal 512x512 `image/png` blocks with axes, ticks, labels, and gate overlays for visual inspection by AI models.
 - Agentic macro tools: `analyze_study`, `compare_samples`, `diagnose_panel`, `notion_export`, `notion_publish`.
 - Live workspace resources: `flowcyto://workspace/current`, `flowcyto://workspace/summary`, `flowcyto://workspace/stats`, `flowcyto://workspace/provenance`, `flowcyto://fixtures/list`, `flowcyto://fluorophores`, `flowcyto://templates`.
 
 ## Notion ELN Integration
 - Export clean Notion-pasteable Markdown or REST API block/database payloads without external runtime dependencies.
-- Publish pages/database rows directly with multipart PNG figure uploads via `NOTION_TOKEN`.
-- Share interactive plots into Notion `/embed` blocks via `?embed=notion&sample=...&gate=...`.
+- Publish pages or database rows (with automatic database schema & title-property detection) plus multipart 512x512 PNG figure uploads via `NOTION_TOKEN`.
+- Share interactive plots for built-in demo datasets into Notion `/embed` blocks via `?embed=notion&fixture=...&sample=...&gate=...` (for local `.fcs` files, use static PNG upload or Markdown export).
+
+## Research Use Only (RUO) & Trademarks
+- FlowCyto is MIT-licensed open-source software intended strictly for **Research Use Only (RUO)** and is not cleared or intended for clinical diagnosis.
+- FlowJo, GraphPad Prism, Cytek Aurora, Sony ID7000, CyTOF/Helios, LEGENDplex, FCS Express, OMIQ, Cytobank, CytoFLEX, and Notion are trademarks of their respective owners; FlowCyto is an independent project unaffiliated with any of them.

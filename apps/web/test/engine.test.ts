@@ -114,7 +114,9 @@ describe('studio worker kernels', () => {
       ds: data,
       options: { xChannel: 'APC-A', title: 'Panel ' + i, width: 480, height: 380 },
     }));
-    expect(vectorFigure(panels).match(/<svg x=/g)).toHaveLength(4);
+    const svg = vectorFigure(panels);
+    expect(svg.match(/<g id="panel-\d+"/g)).toHaveLength(4);
+    expect(svg.match(/<svg\b/g)).toHaveLength(1);
     const pdf = new TextDecoder().decode(pdfFigure(panels));
     expect(pdf.match(/Panel [0-3]/g)).toHaveLength(4);
     expect(pdf.indexOf('xref')).toBe(Number(pdf.match(/startxref\n(\d+)/)?.[1]));

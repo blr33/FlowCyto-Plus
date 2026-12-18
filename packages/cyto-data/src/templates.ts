@@ -146,19 +146,19 @@ export const BUILTIN_GATING_TEMPLATES: readonly GatingTemplatePack[] = [
       },
       {
         id: 'cytof_live',
-        name: 'Live (Cisplatin-)',
+        name: 'Live (Cisplatin- CD45+)',
         parentId: 'cytof_singlets',
-        xMarker: 'Pt195Di',
-        yMarker: 'Y89Di',
+        xMarker: 'Cisplatin',
+        yMarker: 'CD45',
         gateType: 'rectangle',
-        description: 'Pt195-negative CD45-positive live leukocytes',
+        description: 'Cisplatin-negative CD45+ live leukocytes',
       },
       {
         id: 'cytof_t',
         name: 'CD3+ T Cells',
         parentId: 'cytof_live',
-        xMarker: 'Gd156Di',
-        yMarker: 'Nd142Di',
+        xMarker: 'CD3',
+        yMarker: 'CD19',
         gateType: 'rectangle',
         description: 'CD3+ CD19- T cells',
       },
@@ -515,6 +515,9 @@ export function parseCustomTemplatesPack(input: string | unknown): GatingTemplat
       item.cofactor !== undefined
         ? assertFiniteNumber(item.cofactor, `${base}.cofactor`)
         : undefined;
+    if (cofactor !== undefined && cofactor <= 0) {
+      throw new Error(`Invalid pack schema at ${base}.cofactor: expected positive number`);
+    }
 
     if (!Array.isArray(item.steps) || item.steps.length === 0) {
       throw new Error(`Invalid pack schema at ${base}.steps: expected non-empty array`);
@@ -536,9 +539,6 @@ export function parseCustomTemplatesPack(input: string | unknown): GatingTemplat
         s.parentId === null || s.parentId === undefined
           ? null
           : assertNonEmptyString(s.parentId, `${sPath}.parentId`);
-      const xMarker = assertNonEmptyString(s.xMarker, `${sPath}.xMarker`);
-      const yMarker =
-        s.yMarker !== undefined ? assertNonEmptyString(s.yMarker, `${sPath}.yMarker`) : undefined;
       const gateType = assertNonEmptyString(
         s.gateType,
         `${sPath}.gateType`,
@@ -546,6 +546,12 @@ export function parseCustomTemplatesPack(input: string | unknown): GatingTemplat
       if (!VALID_GATE_TYPES.has(gateType)) {
         throw new Error(`Invalid pack schema at ${sPath}.gateType: unknown "${gateType}"`);
       }
+      const xMarker =
+        gateType === 'boolean' && (s.xMarker === undefined || s.xMarker === '')
+          ? ''
+          : assertNonEmptyString(s.xMarker, `${sPath}.xMarker`);
+      const yMarker =
+        s.yMarker !== undefined ? assertNonEmptyString(s.yMarker, `${sPath}.yMarker`) : undefined;
       const sDesc = typeof s.description === 'string' ? s.description : '';
 
       const step: GatingTemplateStep = {
@@ -561,7 +567,37 @@ export function parseCustomTemplatesPack(input: string | unknown): GatingTemplat
         if (!isRecord(s.defaultBounds)) {
           throw new Error(`Invalid pack schema at ${sPath}.defaultBounds: expected object`);
         }
-        step.defaultBounds = s.defaultBounds as GatingTemplateStep['defaultBounds'];
+        const db: NonNullable<GatingTemplateStep['defaultBounds']> = {};
+        if (s.defaultBounds.xMin !== undefined) {
+          db.xMin = assertFiniteNumber(s.defaultBounds.xMin, `${sPath}.defaultBounds.xMin`);
+        }
+        if (s.defaultBounds.xMax !== undefined) {
+          db.xMax = assertFiniteNumber(s.defaultBounds.xMax, `${sPath}.defaultBounds.xMax`);
+        }
+        if (s.defaultBounds.yMin !== undefined) {
+          db.yMin = assertFiniteNumber(s.defaultBounds.yMin, `${sPath}.defaultBounds.yMin`);
+        }
+        if (s.defaultBounds.yMax !== undefined) {
+          db.yMax = assertFiniteNumber(s.defaultBounds.yMax, `${sPath}.defaultBounds.yMax`);
+        }
+        if (s.defaultBounds.polygon !== undefined) {
+          if (!Array.isArray(s.defaultBounds.polygon) || s.defaultBounds.polygon.length < 3) {
+            throw new Error(`Invalid pack schema at ${sPath}.defaultBounds.polygon: expected >= 3 vertices`);
+          }
+          db.polygon = s.defaultBounds.polygon.map((pt, pIdx) => {
+            const pair = assertNumberArray(pt, `${sPath}.defaultBounds.polygon[${pIdx}]`, 2);
+            return [pair[0], pair[1]] as [number, number];
+          });
+        }
+        if (s.defaultBounds.quadrantCenter !== undefined) {
+          const pair = assertNumberArray(
+            s.defaultBounds.quadrantCenter,
+            `${sPath}.defaultBounds.quadrantCenter`,
+            2,
+          );
+          db.quadrantCenter = [pair[0], pair[1]];
+        }
+        step.defaultBounds = db;
       }
       if (s.booleanOp !== undefined) {
         if (s.booleanOp !== 'AND' && s.booleanOp !== 'OR' && s.booleanOp !== 'NOT') {
@@ -570,22 +606,71 @@ export function parseCustomTemplatesPack(input: string | unknown): GatingTemplat
         step.booleanOp = s.booleanOp;
       }
       if (s.booleanRefs !== undefined) {
-        if (!Array.isArray(s.booleanRefs) || !s.booleanRefs.every((r) => typeof r === 'string')) {
-          throw new Error(`Invalid pack schema at ${sPath}.booleanRefs: expected string[]`);
+        if (!Array.isArray(s.booleanRefs) || !s.booleanRefs.every((r) => typeof r === 'string' && r.trim().length > 0)) {
+          throw new Error(`Invalid pack schema at ${sPath}.booleanRefs: expected non-empty string[]`);
         }
         step.booleanRefs = s.booleanRefs;
+      }
+      if (gateType === 'boolean' && (!step.booleanRefs || step.booleanRefs.length === 0)) {
+        throw new Error(`Invalid pack schema at ${sPath}.booleanRefs: boolean step requires at least one reference`);
       }
       return step;
     });
 
-    // Verify all parentIds reference defined steps
+    // Build valid emitted gate IDs (quadrant steps expand into `${id}_q1.._q4`)
+    const validTargetIds = new Set<string>();
+    const targetToStep = new Map<string, GatingTemplateStep>();
     for (const step of steps) {
-      if (step.parentId !== null && !seenIds.has(step.parentId)) {
+      if (step.gateType === 'quadrant') {
+        for (const q of ['_q1', '_q2', '_q3', '_q4']) {
+          const qId = `${step.id}${q}`;
+          validTargetIds.add(qId);
+          targetToStep.set(qId, step);
+        }
+      } else {
+        validTargetIds.add(step.id);
+        targetToStep.set(step.id, step);
+      }
+    }
+
+    // Verify all parentIds and booleanRefs reference defined emitted gate IDs
+    for (const step of steps) {
+      if (step.parentId !== null && step.parentId !== 'root' && !validTargetIds.has(step.parentId)) {
         throw new Error(
           `Invalid pack schema at ${base}: step "${step.id}" references unknown parentId "${step.parentId}"`,
         );
       }
+      if (step.booleanRefs) {
+        for (const ref of step.booleanRefs) {
+          if (!validTargetIds.has(ref)) {
+            throw new Error(
+              `Invalid pack schema at ${base}: step "${step.id}" references unknown booleanRef "${ref}"`,
+            );
+          }
+        }
+      }
     }
+
+    // Detect cycles across parentId and booleanRefs using 3-color DFS
+    const color = new Map<string, 1 | 2>();
+    const visit = (step: GatingTemplateStep) => {
+      const st = color.get(step.id);
+      if (st === 1) {
+        throw new Error(`Invalid pack schema at ${base}: cycle detected involving step "${step.id}"`);
+      }
+      if (st === 2) return;
+      color.set(step.id, 1);
+      if (step.parentId && targetToStep.has(step.parentId)) {
+        visit(targetToStep.get(step.parentId)!);
+      }
+      if (step.booleanRefs) {
+        for (const ref of step.booleanRefs) {
+          if (targetToStep.has(ref)) visit(targetToStep.get(ref)!);
+        }
+      }
+      color.set(step.id, 2);
+    };
+    for (const step of steps) visit(step);
 
     return {
       id,

@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 export type AgentTarget =
   | 'claude-code'
@@ -32,6 +34,16 @@ export interface InstallAgentFileResult {
   backupPath?: string;
   action: 'created' | 'updated' | 'dry-run';
   format: 'json' | 'toml' | 'markdown';
+  command?: string;
+  args?: string[];
+  warning?: string;
+}
+
+export interface McpLaunchSpec {
+  command: string;
+  args: string[];
+  workspaceRoot: string;
+  warning?: string;
 }
 
 function timestampSlug(): string {
@@ -112,6 +124,82 @@ function backupIfExists(filePath: string): string | undefined {
   return bak;
 }
 
+/**
+ * Resolve an executable absolute MCP server launch specification (`node` + resolved
+ * `@flowcyto/mcp-server` entrypoint + `['--workspace-root', resolvedRoot]`) so GUI hosts
+ * (Claude Desktop, Cursor, Windsurf, VS Code, Antigravity) and Windows never fail with ENOENT
+ * or `cwd = "/"`.
+ */
+export function resolveMcpLaunchSpec(options: {
+  workspaceRoot?: string;
+  mcpBin?: string;
+} = {}): McpLaunchSpec {
+  const workspaceRoot = path.resolve(
+    options.workspaceRoot && options.workspaceRoot.trim().length > 0
+      ? options.workspaceRoot
+      : os.homedir(),
+  );
+
+  if (options.mcpBin && options.mcpBin.trim().length > 0) {
+    const rawBin = options.mcpBin.trim();
+    if (/\.(?:c|m)?js$/i.test(rawBin)) {
+      const resolvedScript = path.resolve(rawBin);
+      return {
+        command: process.execPath,
+        args: [resolvedScript, '--workspace-root', workspaceRoot],
+        workspaceRoot,
+      };
+    }
+    return {
+      command: rawBin,
+      args: ['--workspace-root', workspaceRoot],
+      workspaceRoot,
+    };
+  }
+
+  let mcpEntrypoint: string | undefined;
+  try {
+    const req = createRequire(import.meta.url);
+    const resolved = req.resolve('@flowcyto/mcp-server');
+    mcpEntrypoint = fs.existsSync(resolved) ? fs.realpathSync(resolved) : resolved;
+  } catch {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const siblingBundled = path.resolve(here, 'flowcyto-mcp.cjs');
+    const siblingDist = path.resolve(here, '../../mcp-server/dist/index.js');
+    if (fs.existsSync(siblingBundled)) {
+      mcpEntrypoint = fs.realpathSync(siblingBundled);
+    } else if (fs.existsSync(siblingDist)) {
+      mcpEntrypoint = fs.realpathSync(siblingDist);
+    }
+  }
+
+  if (mcpEntrypoint) {
+    const isEphemeralNpx =
+      mcpEntrypoint.includes(`${path.sep}_npx${path.sep}`) ||
+      mcpEntrypoint.includes('/_npx/');
+    return {
+      command: process.execPath,
+      args: [mcpEntrypoint, '--workspace-root', workspaceRoot],
+      workspaceRoot,
+      ...(isEphemeralNpx
+        ? {
+            warning:
+              'Resolved @flowcyto/mcp-server inside an ephemeral _npx cache; install globally or pass --mcp-bin for persistent agent configs.',
+          }
+        : {}),
+    };
+  }
+
+  // Fallback to invoking the CLI binary's `mcp` subcommand with absolute Node binary
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const cliEntry = path.resolve(here, 'index.js');
+  return {
+    command: process.execPath,
+    args: [cliEntry, 'mcp', '--workspace-root', workspaceRoot],
+    workspaceRoot,
+  };
+}
+
 function defaultTargetRootAndPath(
   target: AgentTarget,
   configDirOverride?: string,
@@ -146,6 +234,11 @@ function defaultTargetRootAndPath(
 
   const platform = process.platform;
   const xdgConfig = process.env.XDG_CONFIG_HOME || path.join(home, '.config');
+  const winAppData =
+    process.env.APPDATA && process.env.APPDATA.trim().length > 0
+      ? process.env.APPDATA
+      : path.join(home, 'AppData', 'Roaming');
+
   switch (target) {
     case 'claude-code':
       return { rootDir: home, configPath: path.join(home, '.claude.json') };
@@ -157,18 +250,22 @@ function defaultTargetRootAndPath(
         };
       }
       if (platform === 'win32') {
-        const appData = process.env.APPDATA ?? home;
         return {
-          rootDir: appData,
-          configPath: path.join(appData, 'Claude', 'claude_desktop_config.json'),
+          rootDir: winAppData,
+          configPath: path.join(winAppData, 'Claude', 'claude_desktop_config.json'),
         };
       }
       return {
         rootDir: xdgConfig,
         configPath: path.join(xdgConfig, 'Claude', 'claude_desktop_config.json'),
       };
-    case 'codex':
-      return { rootDir: home, configPath: path.join(home, '.codex', 'config.toml') };
+    case 'codex': {
+      const codexHome =
+        process.env.CODEX_HOME && process.env.CODEX_HOME.trim().length > 0
+          ? path.resolve(process.env.CODEX_HOME)
+          : path.join(home, '.codex');
+      return { rootDir: path.dirname(codexHome), configPath: path.join(codexHome, 'config.toml') };
+    }
     case 'antigravity':
       return {
         rootDir: home,
@@ -193,10 +290,9 @@ function defaultTargetRootAndPath(
         };
       }
       if (platform === 'win32') {
-        const appData = process.env.APPDATA ?? home;
         return {
-          rootDir: appData,
-          configPath: path.join(appData, 'Code', 'User', 'mcp.json'),
+          rootDir: winAppData,
+          configPath: path.join(winAppData, 'Code', 'User', 'mcp.json'),
         };
       }
       return {
@@ -206,26 +302,113 @@ function defaultTargetRootAndPath(
   }
 }
 
-/** Non-destructively merge `mcpServers.flowcyto` into a JSON config file, preserving all existing keys. */
-function mergeJsonMcpConfig(existingContent: string | null): string {
+/**
+ * Strip `//` line comments, `/* ... *\/` block comments, and trailing commas outside string
+ * literals so VS Code / Cursor / Windsurf JSONC config files parse cleanly.
+ */
+function parseJsoncObject(raw: string): Record<string, unknown> {
+  let stripped = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; ) {
+    const ch = raw[i];
+    if (inString) {
+      stripped += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      stripped += ch;
+      i++;
+      continue;
+    }
+    if (ch === '/' && raw[i + 1] === '/') {
+      i += 2;
+      while (i < raw.length && raw[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && raw[i + 1] === '*') {
+      i += 2;
+      let closed = false;
+      while (i < raw.length) {
+        if (raw[i] === '*' && raw[i + 1] === '/') {
+          i += 2;
+          closed = true;
+          break;
+        }
+        i++;
+      }
+      if (!closed) {
+        throw new Error('Malformed JSONC: unclosed block comment');
+      }
+      continue;
+    }
+    stripped += ch;
+    i++;
+  }
+
+  // Remove trailing commas before `}` or `]` outside strings
+  let cleaned = '';
+  inString = false;
+  escaped = false;
+  for (let i = 0; i < stripped.length; i++) {
+    const ch = stripped[i];
+    if (inString) {
+      cleaned += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      cleaned += ch;
+      continue;
+    }
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < stripped.length && /\s/.test(stripped[j])) j++;
+      if (stripped[j] === '}' || stripped[j] === ']') {
+        continue;
+      }
+    }
+    cleaned += ch;
+  }
+
+  const parsed: unknown = JSON.parse(cleaned);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Existing JSON config root must be an object');
+  }
+  return parsed as Record<string, unknown>;
+}
+
+/** Non-destructively merge `mcpServers.flowcyto` into a JSON/JSONC config file, preserving all existing keys. */
+function mergeJsonMcpConfig(existingContent: string | null, launch: McpLaunchSpec): string {
   let obj: Record<string, unknown> = {};
   if (existingContent !== null && existingContent.trim().length > 0) {
-    const parsed: unknown = JSON.parse(existingContent);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      throw new Error('Existing JSON config root must be an object');
-    }
-    obj = parsed as Record<string, unknown>;
+    obj = parseJsoncObject(existingContent);
   }
-  const existingServers =
-    obj.mcpServers && typeof obj.mcpServers === 'object' && !Array.isArray(obj.mcpServers)
-      ? (obj.mcpServers as Record<string, unknown>)
-      : {};
+  if (
+    obj.mcpServers !== undefined &&
+    (!obj.mcpServers || typeof obj.mcpServers !== 'object' || Array.isArray(obj.mcpServers))
+  ) {
+    throw new Error('Existing JSON config "mcpServers" field must be an object');
+  }
+  const existingServers = (obj.mcpServers as Record<string, unknown> | undefined) ?? {};
 
   obj.mcpServers = {
     ...existingServers,
     flowcyto: {
-      command: 'flowcyto-mcp',
-      args: [],
+      command: launch.command,
+      args: [...launch.args],
       env: {
         FLOWCYTO_WS_PORT: '47831',
         FLOWCYTO_WS_URL: 'ws://127.0.0.1:47831',
@@ -235,27 +418,26 @@ function mergeJsonMcpConfig(existingContent: string | null): string {
   return JSON.stringify(obj, null, 2) + '\n';
 }
 
-/** Non-destructively merge `servers.flowcyto` into VS Code's User `mcp.json` schema. */
-function mergeVsCodeMcpConfig(existingContent: string | null): string {
+/** Non-destructively merge `servers.flowcyto` into VS Code's User `mcp.json` (JSONC-aware). */
+function mergeVsCodeMcpConfig(existingContent: string | null, launch: McpLaunchSpec): string {
   let obj: Record<string, unknown> = {};
   if (existingContent !== null && existingContent.trim().length > 0) {
-    const parsed: unknown = JSON.parse(existingContent);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      throw new Error('Existing JSON config root must be an object');
-    }
-    obj = parsed as Record<string, unknown>;
+    obj = parseJsoncObject(existingContent);
   }
-  const existingServers =
-    obj.servers && typeof obj.servers === 'object' && !Array.isArray(obj.servers)
-      ? (obj.servers as Record<string, unknown>)
-      : {};
+  if (
+    obj.servers !== undefined &&
+    (!obj.servers || typeof obj.servers !== 'object' || Array.isArray(obj.servers))
+  ) {
+    throw new Error('Existing VS Code mcp.json "servers" field must be an object');
+  }
+  const existingServers = (obj.servers as Record<string, unknown> | undefined) ?? {};
 
   obj.servers = {
     ...existingServers,
     flowcyto: {
       type: 'stdio',
-      command: 'flowcyto-mcp',
-      args: [],
+      command: launch.command,
+      args: [...launch.args],
       env: {
         FLOWCYTO_WS_PORT: '47831',
         FLOWCYTO_WS_URL: 'ws://127.0.0.1:47831',
@@ -295,7 +477,40 @@ function stripTomlComment(line: string): string {
   return line.trim();
 }
 
-/** Validate basic TOML structural integrity before merging so malformed files are rejected. */
+/** Find end position after closing 3..5 consecutive quote delimiter in TOML multiline string. */
+function findMultilineQuoteClose(raw: string, start: number, quoteChar: '"' | "'"): number {
+  let escaped = false;
+  for (let j = start; j < raw.length; j++) {
+    if (quoteChar === '"') {
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (raw[j] === '\\') {
+        escaped = true;
+        continue;
+      }
+    }
+    if (raw[j] === quoteChar) {
+      let runEnd = j;
+      while (runEnd < raw.length && raw[runEnd] === quoteChar) runEnd++;
+      const runLen = runEnd - j;
+      if (runLen >= 3) {
+        // TOML allows 1 or 2 quotes immediately before the closing triple-quote (4 or 5 total quotes)
+        return Math.min(runEnd, j + 5);
+      }
+      j = runEnd - 1;
+    }
+  }
+  return -1;
+}
+
+interface TomlLineState {
+  multiline: '"""' | "'''" | null;
+  bracketDepth: number;
+}
+
+/** Validate basic TOML structural integrity before merging so malformed files or conflicting keys are rejected. */
 function validateTomlStructure(content: string): void {
   const lines = content.split(/\r?\n/);
   let bracketDepth = 0;
@@ -307,32 +522,11 @@ function validateTomlStructure(content: string): void {
     let pos = 0;
 
     if (multilineQuote !== null) {
-      if (multilineQuote === "'''") {
-        const endIdx = raw.indexOf("'''");
-        if (endIdx < 0) continue;
-        pos = endIdx + 3;
-        multilineQuote = null;
-      } else {
-        let escaped = false;
-        let closedAt = -1;
-        for (let j = 0; j < raw.length; j++) {
-          if (escaped) {
-            escaped = false;
-            continue;
-          }
-          if (raw[j] === '\\') {
-            escaped = true;
-            continue;
-          }
-          if (raw.startsWith('"""', j)) {
-            closedAt = j + 3;
-            break;
-          }
-        }
-        if (closedAt < 0) continue;
-        pos = closedAt;
-        multilineQuote = null;
-      }
+      const q = multilineQuote[0] as '"' | "'";
+      const closedAt = findMultilineQuoteClose(raw, 0, q);
+      if (closedAt < 0) continue;
+      pos = closedAt;
+      multilineQuote = null;
     }
 
     if (pos === 0) {
@@ -347,17 +541,26 @@ function validateTomlStructure(content: string): void {
         ) {
           throw new Error(`Malformed TOML table header at line ${i + 1}`);
         }
-        currentSection = noComment.replace(/^\[+|\]+$/g, '').trim();
+        currentSection = noComment
+          .replace(/^\[+|\]+$/g, '')
+          .split('.')
+          .map((p) => p.trim().replace(/^["']|["']$/g, ''))
+          .join('.');
         continue;
       }
 
       if (bracketDepth === 0) {
         if (
-          (!currentSection && /^(?:mcp_servers|"mcp_servers"|'mcp_servers')\s*=/.test(trimmed)) ||
-          (/^(?:mcp_servers|"mcp_servers"|'mcp_servers')\.flowcyto\s*=/.test(trimmed)) ||
-          (currentSection === 'mcp_servers' && /^(?:flowcyto|"flowcyto"|'flowcyto')\s*=/.test(trimmed))
+          (!currentSection &&
+            /^(?:mcp_servers|"mcp_servers"|'mcp_servers')(?:\s*=|\s*\.\s*(?:flowcyto|"flowcyto"|'flowcyto')(?:\s*=|\s*\.))/.test(
+              trimmed,
+            )) ||
+          (currentSection === 'mcp_servers' &&
+            /^(?:flowcyto|"flowcyto"|'flowcyto')(?:\s*=|\s*\.)/.test(trimmed))
         ) {
-          throw new Error(`Invalid TOML at line ${i + 1}: "mcp_servers" must be a table`);
+          throw new Error(
+            `Invalid TOML at line ${i + 1}: conflicting inline/dotted "mcp_servers.flowcyto" definition (expected [mcp_servers.flowcyto] table)`,
+          );
         }
         const eqIdx = trimmed.indexOf('=');
         if (eqIdx < 0) {
@@ -371,31 +574,11 @@ function validateTomlStructure(content: string): void {
     for (let j = pos; j < raw.length; ) {
       const ch = raw[j];
       if (multilineQuote !== null) {
-        if (multilineQuote === "'''") {
-          if (raw.startsWith("'''", j)) {
-            multilineQuote = null;
-            j += 3;
-            continue;
-          }
-          j++;
-          continue;
-        }
-        if (esc) {
-          esc = false;
-          j++;
-          continue;
-        }
-        if (ch === '\\') {
-          esc = true;
-          j++;
-          continue;
-        }
-        if (raw.startsWith('"""', j)) {
-          multilineQuote = null;
-          j += 3;
-          continue;
-        }
-        j++;
+        const q = multilineQuote[0] as '"' | "'";
+        const closedAt = findMultilineQuoteClose(raw, j, q);
+        if (closedAt < 0) break;
+        multilineQuote = null;
+        j = closedAt;
         continue;
       }
 
@@ -447,41 +630,34 @@ function validateTomlStructure(content: string): void {
   }
 }
 
-function advanceTomlMultilineState(
-  line: string,
-  state: '"""' | "'''" | null,
-): '"""' | "'''" | null {
-  let multiline = state;
+function advanceTomlLineState(line: string, state: TomlLineState): TomlLineState {
+  let multiline = state.multiline;
+  let bracketDepth = state.bracketDepth;
   let inSingle: '"' | "'" | null = null;
   let esc = false;
-  for (let j = 0; j < line.length; ) {
+  let j = 0;
+
+  if (multiline !== null) {
+    const q = multiline[0] as '"' | "'";
+    const closedAt = findMultilineQuoteClose(line, 0, q);
+    if (closedAt < 0) return { multiline, bracketDepth };
+    multiline = null;
+    j = closedAt;
+  }
+
+  // Skip table header line bracket tracking when at top level
+  if (j === 0 && bracketDepth === 0 && line.trim().startsWith('[')) {
+    return { multiline: null, bracketDepth: 0 };
+  }
+
+  for (; j < line.length; ) {
     const ch = line[j];
     if (multiline !== null) {
-      if (multiline === "'''") {
-        if (line.startsWith("'''", j)) {
-          multiline = null;
-          j += 3;
-          continue;
-        }
-        j++;
-        continue;
-      }
-      if (esc) {
-        esc = false;
-        j++;
-        continue;
-      }
-      if (ch === '\\') {
-        esc = true;
-        j++;
-        continue;
-      }
-      if (line.startsWith('"""', j)) {
-        multiline = null;
-        j += 3;
-        continue;
-      }
-      j++;
+      const q = multiline[0] as '"' | "'";
+      const closedAt = findMultilineQuoteClose(line, j, q);
+      if (closedAt < 0) break;
+      multiline = null;
+      j = closedAt;
       continue;
     }
     if (inSingle !== null) {
@@ -512,18 +688,23 @@ function advanceTomlMultilineState(
     }
     if (ch === '"' || ch === "'") {
       inSingle = ch;
+      j++;
+      continue;
     }
+    if (ch === '[' || ch === '{') bracketDepth++;
+    else if (ch === ']' || ch === '}') bracketDepth = Math.max(0, bracketDepth - 1);
     j++;
   }
-  return multiline;
+  return { multiline, bracketDepth };
 }
 
 /** Non-destructively merge `[mcp_servers.flowcyto]` into a TOML config file preserving existing comments & tables. */
-function mergeCodexTomlConfig(existingContent: string | null): string {
+function mergeCodexTomlConfig(existingContent: string | null, launch: McpLaunchSpec): string {
+  const argsToml = `[${launch.args.map((a) => JSON.stringify(a)).join(', ')}]`;
   const blockLines = [
     '[mcp_servers.flowcyto]',
-    'command = "flowcyto-mcp"',
-    'args = []',
+    `command = ${JSON.stringify(launch.command)}`,
+    `args = ${argsToml}`,
     '',
     '[mcp_servers.flowcyto.env]',
     'FLOWCYTO_WS_PORT = "47831"',
@@ -540,12 +721,12 @@ function mergeCodexTomlConfig(existingContent: string | null): string {
 
   const lines = existingContent.split(/\r?\n/);
   const outLines: string[] = [];
-  let multiline: '"""' | "'''" | null = null;
+  let state: TomlLineState = { multiline: null, bracketDepth: 0 };
   let skippingSection: 'flowcyto' | 'env' | null = null;
   let insertedBlock = false;
 
   for (const line of lines) {
-    if (multiline === null) {
+    if (state.multiline === null && state.bracketDepth === 0) {
       const trimmed = line.trim();
       if (trimmed.startsWith('[')) {
         const header = stripTomlComment(trimmed);
@@ -561,12 +742,12 @@ function mergeCodexTomlConfig(existingContent: string | null): string {
               outLines.push(...blockLines);
               insertedBlock = true;
             }
-            multiline = advanceTomlMultilineState(line, multiline);
+            state = advanceTomlLineState(line, state);
             continue;
           }
           if (sectionName === 'mcp_servers.flowcyto.env') {
             skippingSection = 'env';
-            multiline = advanceTomlMultilineState(line, multiline);
+            state = advanceTomlLineState(line, state);
             continue;
           }
           skippingSection = null;
@@ -576,7 +757,7 @@ function mergeCodexTomlConfig(existingContent: string | null): string {
       }
     }
 
-    multiline = advanceTomlMultilineState(line, multiline);
+    state = advanceTomlLineState(line, state);
     if (skippingSection !== null) {
       continue;
     }
@@ -591,22 +772,23 @@ function mergeCodexTomlConfig(existingContent: string | null): string {
 }
 
 /** Non-destructively merge a managed FlowCyto connector block into a Markdown guide for ChatGPT MCP. */
-function mergeChatGptMarkdownConfig(existingContent: string | null): string {
+function mergeChatGptMarkdownConfig(existingContent: string | null, launch: McpLaunchSpec): string {
   const startMarker = '<!-- flowcyto:mcp:start -->';
   const endMarker = '<!-- flowcyto:mcp:end -->';
   const block = [
     startMarker,
     '## FlowCyto Local MCP Connector (ChatGPT Desktop / Streamable HTTP)',
     '',
-    'Start the local Streamable HTTP MCP endpoint:',
+    'Start the local Streamable HTTP MCP endpoint with a Bearer token:',
     '',
     '```bash',
-    'flowcyto mcp --http --port 47832',
+    'export FLOWCYTO_MCP_TOKEN="replace-with-a-random-secret"',
+    `flowcyto mcp --http --port 47832 --token "$FLOWCYTO_MCP_TOKEN" --workspace-root ${JSON.stringify(launch.workspaceRoot)}`,
     '```',
     '',
     '- **Endpoint URL**: `http://127.0.0.1:47832/mcp`',
     '- **Health Check**: `http://127.0.0.1:47832/health`',
-    '- **Canvas WS Bridge**: `ws://127.0.0.1:47831`',
+    '- **Canvas WS Bridge**: `ws://127.0.0.1:47831` *(Desktop App or local `npm run dev:web` Studio)*',
     endMarker,
   ].join('\n');
 
@@ -624,8 +806,23 @@ export function installAgentConfigs(options: {
   targets: readonly AgentTarget[];
   dryRun?: boolean;
   configDir?: string;
+  workspaceRoot?: string;
+  mcpBin?: string;
 }): InstallAgentFileResult[] {
-  const results: InstallAgentFileResult[] = [];
+  const launch = resolveMcpLaunchSpec({
+    workspaceRoot: options.workspaceRoot,
+    mcpBin: options.mcpBin,
+  });
+
+  // Phase 1: Pre-validate and plan all targets before mutating any file (prevents partial writes on --target all)
+  const plans: Array<{
+    target: AgentTarget;
+    rootDir: string;
+    configPath: string;
+    exists: boolean;
+    format: 'json' | 'toml' | 'markdown';
+    nextContent: string;
+  }> = [];
 
   for (const target of options.targets) {
     const { rootDir, configPath } = defaultTargetRootAndPath(target, options.configDir);
@@ -635,51 +832,99 @@ export function installAgentConfigs(options: {
       throw new Error(`Target path is not a regular file: "${configPath}"`);
     }
     const exists = st !== null;
+    if (exists && !options.dryRun) {
+      fs.accessSync(configPath, fs.constants.W_OK);
+      fs.accessSync(path.dirname(configPath), fs.constants.W_OK);
+    }
     const existing = exists ? fs.readFileSync(configPath, 'utf8') : null;
 
     let format: 'json' | 'toml' | 'markdown';
     let nextContent: string;
     if (target === 'codex') {
       format = 'toml';
-      nextContent = mergeCodexTomlConfig(existing);
+      nextContent = mergeCodexTomlConfig(existing, launch);
     } else if (target === 'chatgpt') {
       format = 'markdown';
-      nextContent = mergeChatGptMarkdownConfig(existing);
+      nextContent = mergeChatGptMarkdownConfig(existing, launch);
     } else if (target === 'vscode') {
       format = 'json';
-      nextContent = mergeVsCodeMcpConfig(existing);
+      nextContent = mergeVsCodeMcpConfig(existing, launch);
     } else {
       format = 'json';
-      nextContent = mergeJsonMcpConfig(existing);
+      nextContent = mergeJsonMcpConfig(existing, launch);
     }
+
+    plans.push({ target, rootDir, configPath, exists, format, nextContent });
+  }
+
+  // Phase 2: Execute writes only after every target passed validation
+  const results: InstallAgentFileResult[] = [];
+  for (const plan of plans) {
+    const commandMeta =
+      plan.format === 'markdown'
+        ? {}
+        : {
+            command: launch.command,
+            args: [...launch.args],
+            ...(launch.warning ? { warning: launch.warning } : {}),
+          };
 
     if (options.dryRun) {
       results.push({
-        target,
-        configPath,
+        target: plan.target,
+        configPath: plan.configPath,
         action: 'dry-run',
-        format,
+        format: plan.format,
+        ...commandMeta,
       });
       continue;
     }
 
-    ensureNoSymlinkSubdirs(rootDir, configPath);
-    if (exists) {
-      fs.accessSync(configPath, fs.constants.W_OK);
-      fs.accessSync(path.dirname(configPath), fs.constants.W_OK);
+    ensureNoSymlinkSubdirs(plan.rootDir, plan.configPath);
+    if (plan.exists) {
+      fs.accessSync(plan.configPath, fs.constants.W_OK);
+      fs.accessSync(path.dirname(plan.configPath), fs.constants.W_OK);
     }
-    const backupPath = backupIfExists(configPath);
-    atomicWrite(configPath, nextContent, 0o600);
+    const backupPath = backupIfExists(plan.configPath);
+    atomicWrite(plan.configPath, plan.nextContent, 0o600);
     results.push({
-      target,
-      configPath,
+      target: plan.target,
+      configPath: plan.configPath,
       backupPath,
-      action: exists ? 'updated' : 'created',
-      format,
+      action: plan.exists ? 'updated' : 'created',
+      format: plan.format,
+      ...commandMeta,
     });
   }
 
   return results;
+}
+
+/** Resolve `.git/config` path cleanly for standard repos as well as Git worktrees/submodules (`gitdir:` file). */
+function resolveGitConfigPath(repoDir: string): string | null {
+  const dotGit = path.join(repoDir, '.git');
+  if (!fs.existsSync(dotGit)) return null;
+  const st = fs.lstatSync(dotGit);
+  if (st.isSymbolicLink()) return null;
+  if (st.isDirectory()) {
+    const cfg = path.join(dotGit, 'config');
+    return fs.existsSync(cfg) ? cfg : null;
+  }
+  if (st.isFile()) {
+    const content = fs.readFileSync(dotGit, 'utf8').trim();
+    const match = /^gitdir:\s*(.+)$/i.exec(content);
+    if (!match) return null;
+    const gitDir = path.resolve(repoDir, match[1].trim());
+    const directCfg = path.join(gitDir, 'config');
+    if (fs.existsSync(directCfg)) return directCfg;
+    const commondirFile = path.join(gitDir, 'commondir');
+    if (fs.existsSync(commondirFile)) {
+      const commonDir = path.resolve(gitDir, fs.readFileSync(commondirFile, 'utf8').trim());
+      const commonCfg = path.join(commonDir, 'config');
+      if (fs.existsSync(commonCfg)) return commonCfg;
+    }
+  }
+  return null;
 }
 
 /** Configure `.gitattributes` and local `.git/config` semantic diff drivers for `.fcs` and `.flowcyto.json`. */
@@ -698,6 +943,7 @@ export function runGitInit(targetDir: string): {
     '*.fcs diff=flowcyto-fcs',
     '*.lmd diff=flowcyto-fcs',
     '*.flowcyto.json diff=flowcyto-workspace',
+    '*.flowcyto diff=flowcyto-workspace',
   ];
   const lines = existingAttr
     ? existingAttr.split(/\r?\n/)
@@ -707,9 +953,9 @@ export function runGitInit(targetDir: string): {
   }
   atomicWrite(attrPath, lines.join('\n').trimEnd() + '\n', 0o644);
 
-  const gitConfigPath = path.join(dir, '.git', 'config');
+  const gitConfigPath = resolveGitConfigPath(dir);
   let gitConfigUpdated = false;
-  if (fs.existsSync(gitConfigPath)) {
+  if (gitConfigPath && fs.existsSync(gitConfigPath)) {
     ensureNoSymlinkSubdirs(dir, gitConfigPath);
     assertNotSymlink(gitConfigPath);
     const existingCfg = fs.readFileSync(gitConfigPath, 'utf8');
@@ -736,24 +982,50 @@ export function runGitInit(targetDir: string): {
   return { dir, gitattributesPath: attrPath, gitConfigUpdated };
 }
 
-/** Generate domain-tailored `SKILL.md` and `AGENTS.md` for AI cytometry workflows. */
-export function runInitAgent(targetDir: string): {
+function mergeDelimitedMarkdown(
+  existingContent: string | null,
+  fullFreshContent: string,
+  managedSectionBody: string,
+): string {
+  const startMarker = '<!-- flowcyto:start -->';
+  const endMarker = '<!-- flowcyto:end -->';
+  const managedBlock = `${startMarker}\n${managedSectionBody.trim()}\n${endMarker}`;
+
+  if (!existingContent || existingContent.trim().length === 0) {
+    return fullFreshContent.trimEnd() + '\n';
+  }
+  const regex = new RegExp(`${startMarker}[\\s\\S]*?${endMarker}`, 'm');
+  if (regex.test(existingContent)) {
+    return existingContent.replace(regex, managedBlock).trimEnd() + '\n';
+  }
+  return existingContent.trimEnd() + '\n\n' + managedBlock + '\n';
+}
+
+/**
+ * Non-destructively generate or update `SKILL.md` and `AGENTS.md` for AI cytometry workflows.
+ * Existing files are backed up (`.bak`) and merged via delimited `<!-- flowcyto:start --> ... <!-- flowcyto:end -->` blocks.
+ */
+export function runInitAgent(
+  targetDir: string,
+  options: { dryRun?: boolean } = {},
+): {
   dir: string;
   skillPath: string;
   agentsPath: string;
+  skillAction: 'created' | 'updated' | 'dry-run';
+  agentsAction: 'created' | 'updated' | 'dry-run';
+  skillBackupPath?: string;
+  agentsBackupPath?: string;
 } {
   const dir = path.resolve(targetDir);
-  fs.mkdirSync(dir, { recursive: true });
+  if (!options.dryRun) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
 
   const skillPath = path.join(dir, 'SKILL.md');
   const agentsPath = path.join(dir, 'AGENTS.md');
 
-  const skillContent = `---
-name: flowcyto-cytometry
-description: Deterministic AI-native flow, spectral, and mass cytometry analysis via FlowCyto CLI and MCP tools.
----
-
-# FlowCyto Cytometry Skill
+  const skillBody = `# FlowCyto Cytometry Skill
 
 Use FlowCyto's deterministic tools (\`flowcyto\` CLI with \`--json\` or \`flowcyto-mcp\`) for all flow, spectral, and CyTOF analyses:
 
@@ -775,23 +1047,74 @@ Use FlowCyto's deterministic tools (\`flowcyto\` CLI with \`--json\` or \`flowcy
    - \`flowcyto notion export *.fcs --workspace study.flowcyto.json --out report.md\`
    - \`flowcyto notion publish *.fcs --workspace study.flowcyto.json --parent-page <id> --plots\`
    - \`flowcyto stats *.fcs --workspace study.flowcyto.json --format prism\`
-   - \`flowcyto plot <sample.fcs> --x FSC-A --y SSC-A --format png --out plot.png\` (MCP \`plot\` returns native multimodal PNG image blocks for visual gate review)
+   - \`flowcyto plot <sample.fcs> --x FSC-A --y SSC-A --format png --out plot.png\` (MCP \`plot\` returns native multimodal 512x512 PNG image blocks with axes and gate overlays)
    - \`flowcyto convert <sample.fcs> --to wsp|gatingml|anndata|r-script|acs\`
-   - \`flowcyto schema [tool]\` to inspect machine-readable JSON schemas before invoking any tool.
+   - \`flowcyto schema [tool]\` to inspect machine-readable JSON Schemas before invoking any tool.`;
+
+  const freshSkillContent = `---
+name: flowcyto-cytometry
+description: Deterministic AI-native flow, spectral, and mass cytometry analysis via FlowCyto CLI and MCP tools.
+---
+
+<!-- flowcyto:start -->
+${skillBody}
+<!-- flowcyto:end -->
 `;
 
-  const agentsContent = `# FlowCyto Repository Agent Instructions
+  const agentsBody = `# FlowCyto Repository Agent Instructions
 
 - Treat \`.fcs\` and \`.lmd\` raw acquisition files as immutable inputs.
 - Persist all gating hierarchies, transforms, compensation/unmixing matrices, and provenance in version-controlled \`.flowcyto.json\` workspace files.
 - Always run \`flowcyto qc --min-good 0.85 --json\` and \`flowcyto diagnose\` before downstream population statistics or clustering.
 - Validate positive gate boundaries against FMO controls whenever FMO tubes are present.
-- Use \`flowcyto schema <tool>\` when verifying parameter shapes and use \`--sync\` when Studio is open on \`ws://127.0.0.1:47831\`.
-- Export reproducible Electronic Lab Notebook records to Notion via \`flowcyto notion export\` or \`notion_publish\` (using \`NOTION_TOKEN\`).
+- Use \`flowcyto schema <tool>\` when verifying parameter shapes and use \`--sync\` when Desktop or local Web Studio (\`http://localhost:5173\`) is open on \`ws://127.0.0.1:47831\`.
+- Export reproducible Electronic Lab Notebook records to Notion via \`flowcyto notion export\` or \`notion_publish\` (using \`NOTION_TOKEN\`).`;
+
+  const freshAgentsContent = `<!-- flowcyto:start -->
+${agentsBody}
+<!-- flowcyto:end -->
 `;
 
-  atomicWrite(skillPath, skillContent, 0o644);
-  atomicWrite(agentsPath, agentsContent, 0o644);
+  // Pre-validate both files before mutating either
+  ensureNoSymlinkSubdirs(dir, skillPath);
+  ensureNoSymlinkSubdirs(dir, agentsPath);
+  const skillStat = assertNotSymlink(skillPath);
+  const agentsStat = assertNotSymlink(agentsPath);
+  if (skillStat && !skillStat.isFile()) {
+    throw new Error(`Target path is not a regular file: "${skillPath}"`);
+  }
+  if (agentsStat && !agentsStat.isFile()) {
+    throw new Error(`Target path is not a regular file: "${agentsPath}"`);
+  }
 
-  return { dir, skillPath, agentsPath };
+  const existingSkill = skillStat ? fs.readFileSync(skillPath, 'utf8') : null;
+  const existingAgents = agentsStat ? fs.readFileSync(agentsPath, 'utf8') : null;
+
+  const nextSkill = mergeDelimitedMarkdown(existingSkill, freshSkillContent, skillBody);
+  const nextAgents = mergeDelimitedMarkdown(existingAgents, freshAgentsContent, agentsBody);
+
+  if (options.dryRun) {
+    return {
+      dir,
+      skillPath,
+      agentsPath,
+      skillAction: 'dry-run',
+      agentsAction: 'dry-run',
+    };
+  }
+
+  const skillBackupPath = backupIfExists(skillPath);
+  const agentsBackupPath = backupIfExists(agentsPath);
+  atomicWrite(skillPath, nextSkill, 0o644);
+  atomicWrite(agentsPath, nextAgents, 0o644);
+
+  return {
+    dir,
+    skillPath,
+    agentsPath,
+    skillAction: skillStat ? 'updated' : 'created',
+    agentsAction: agentsStat ? 'updated' : 'created',
+    skillBackupPath,
+    agentsBackupPath,
+  };
 }

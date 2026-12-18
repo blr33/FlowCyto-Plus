@@ -6,10 +6,11 @@ import {
   defaultTransformForChannel,
   resolveChannelIndex,
 } from '@flowcyto/cyto-core';
+import { getState } from '../store/windowManager';
 import { useStudio } from '../store/workspaceStore';
 import { run, useResult } from '../store/compute';
+import { HelpTip, num } from './UI';
 import type { jobs } from '../workers/engine';
-import { num } from './UI';
 
 export function CompensationEditor() {
   const s = useStudio(),
@@ -32,7 +33,9 @@ export function CompensationEditor() {
   );
   const update = (action: Parameters<typeof jobs.correct>[1]) =>
     s.task(async () => {
-      const next = await run('correct', study, action);
+      const origin = study;
+      const next = await run('correct', origin, action);
+      if (getState().study !== origin) return;
       s.setStudy(next);
       s.notify('Recomputed from raw events');
     });
@@ -78,7 +81,25 @@ export function CompensationEditor() {
   return (
     <div className="page">
       <div className="row spread">
-        <h1>{model ? 'Spectral unmixing' : 'Compensation'}</h1>
+        <div>
+          <div className="row" style={{ gap: 6 }}>
+            <h1>{model ? 'Spectral unmixing' : 'Compensation'}</h1>
+            <HelpTip
+              align="left"
+              label={model ? 'Spectral unmixing' : 'Spillover & SSM'}
+              text={
+                model
+                  ? 'Compare OLS, WLS, and NNLS spectral unmixing solvers with optional Autofluorescence (AF) extraction.'
+                  : 'Edit spillover coefficients directly, auto-compute from single-stain + unstained controls, and inspect the Spillover Spreading Matrix (SSM).'
+              }
+            />
+          </div>
+          <p className="tabSubtitle">
+            {model
+              ? 'Switch OLS/WLS/NNLS spectral solvers, toggle Autofluorescence extraction, or inspect detector signatures.'
+              : 'Review or edit fluorescence spillover, auto-compute from single-stain controls, and inspect spreading error (SSM).'}
+          </p>
+        </div>
         {rows && (
           <button className="primary" data-testid="auto-compensate" onClick={() => update('auto')}>
             Auto-Compute from Controls

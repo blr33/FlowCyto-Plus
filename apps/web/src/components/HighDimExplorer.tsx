@@ -32,6 +32,8 @@ export function HighDimExplorer() {
   );
   const canvas = useRef<HTMLCanvasElement>(null),
     points = useRef<number[][]>([]);
+  const activeIndexRef = useRef(s.index);
+  activeIndexRef.current = s.index;
   useEffect(() => {
     const ctx = canvas.current?.getContext('2d');
     if (!ctx || !value) return;
@@ -69,9 +71,10 @@ export function HighDimExplorer() {
     const { clusterIds, sampleIndices, method } = value.clusters;
     const channel = 'Cluster_' + Date.now();
     const originStudy = s.study;
+    const originIndex = s.index;
     void s.task(async () => {
       const { derived, channel: ch, column } = await run('promote', data, sampleIndices, clusterIds, channel);
-      if (getState().study !== originStudy) return;
+      if (getState().study !== originStudy || activeIndexRef.current !== originIndex) return;
       const tx = { type: 'linear' as const, min: -0.5, max: value.clusters.clusterCount - 0.5 };
       const sampled = {
         id: channel + '_sample',
@@ -117,7 +120,12 @@ export function HighDimExplorer() {
   const c = value?.clusters;
   return (
     <div className="page">
-      <h1>High-Dim Explorer</h1>
+      <div>
+        <h1>High-Dim Explorer</h1>
+        <p className="tabSubtitle">
+          Run seeded PCA or UMAP with FlowSOM / Leiden clustering on the active population, inspect marker heatmaps, and promote clusters into gates.
+        </p>
+      </div>
       <div className="row wrap">
         {(['pca', 'umap'] as const).map((m) => (
           <button className={m === method ? 'active' : ''} key={m} onClick={() => setMethod(m)}>
@@ -224,6 +232,7 @@ export function HighDimExplorer() {
                         >
                           <button
                             className="flat"
+                            style={Math.abs(z) > 1.2 ? { color: '#ffffff' } : undefined}
                             title={'Median ' + num(c.heatmapMedians[i][j], 3)}
                             onClick={() => {
                               select(i);

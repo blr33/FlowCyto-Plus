@@ -3,14 +3,15 @@ pub mod agent_installer;
 pub mod vault;
 pub mod ws_bridge;
 
-use accel::{bin_2d_parallel, parse_fcs31_file, summarize_fcs31, Bin2DResult, FcsSummary};
-use agent_installer::{install_targets, AgentTarget, InstallReport};
+use accel::{bin_2d_parallel_with_options, summarize_fcs31_file, Bin2DResult, FcsSummary};
+use agent_installer::{install_targets_with_context, AgentTarget, InstallReport};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use vault::{VaultFileEntry, WorkspaceVault};
+use vault::{read_bounded_regular_file, VaultFileEntry, WorkspaceVault};
 use ws_bridge::{
     allowed_origin_patterns, WsBridgeHandle, WsBridgeStatus, DEFAULT_WS_HOST, DEFAULT_WS_PORT,
 };
@@ -30,9 +31,24 @@ pub struct OpenedFileEntry {
     pub name: String,
 }
 
+fn home_dir_os() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+    }
+}
+
 fn default_vault_root() -> PathBuf {
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        PathBuf::from(home).join(".flowcyto").join("vault")
+    if let Some(home) = home_dir_os() {
+        home.join(".flowcyto").join("vault")
     } else {
         std::env::temp_dir().join("flowcyto-vault")
     }
@@ -234,12 +250,33 @@ pub fn validate_vault_root(path: impl AsRef<Path>) -> Result<PathBuf, String> {
         ));
     }
 
-    if !raw.exists() {
-        return Err(format!("vault root does not exist: {}", raw.display()));
+    // Expand safe `~/subdir` paths after verifying they are not bare `~` or sensitive dotfiles.
+    let expanded: PathBuf = if let Some(rest) = raw_str
+        .strip_prefix("~/")
+        .or_else(|| raw_str.strip_prefix(r"~\"))
+    {
+        let home = home_dir_os().ok_or_else(|| "could not resolve home directory".to_string())?;
+        let candidate = home.join(rest);
+        if is_forbidden_vault_root_str(&candidate.to_string_lossy()) {
+            return Err(format!(
+                "refusing unsafe or system directory as vault root: {}",
+                candidate.display()
+            ));
+        }
+        candidate
+    } else {
+        raw.to_path_buf()
+    };
+
+    if !expanded.exists() {
+        return Err(format!(
+            "vault root does not exist: {}",
+            expanded.display()
+        ));
     }
 
-    let canon = fs::canonicalize(raw)
-        .map_err(|e| format!("failed to canonicalize vault root {}: {e}", raw.display()))?;
+    let canon = fs::canonicalize(&expanded)
+        .map_err(|e| format!("failed to canonicalize vault root {}: {e}", expanded.display()))?;
 
     if !canon.is_dir() {
         return Err(format!(
@@ -275,16 +312,22 @@ pub fn is_supported_cytometry_file(path: &Path) -> bool {
 
 pub struct DesktopState {
     ws_bridge: Mutex<Option<WsBridgeHandle>>,
+    ws_bridge_error: Mutex<Option<String>>,
     vault_root: Mutex<PathBuf>,
     opened_files: Mutex<Vec<PathBuf>>,
+    pending_opened_files: Mutex<Vec<PathBuf>>,
+    opened_files_drained: AtomicBool,
 }
 
 impl Default for DesktopState {
     fn default() -> Self {
         Self {
             ws_bridge: Mutex::new(None),
+            ws_bridge_error: Mutex::new(None),
             vault_root: Mutex::new(default_vault_root()),
             opened_files: Mutex::new(Vec::new()),
+            pending_opened_files: Mutex::new(Vec::new()),
+            opened_files_drained: AtomicBool::new(false),
         }
     }
 }
@@ -294,8 +337,11 @@ impl DesktopState {
         let valid = validate_vault_root(&root)?;
         Ok(Self {
             ws_bridge: Mutex::new(None),
+            ws_bridge_error: Mutex::new(None),
             vault_root: Mutex::new(valid),
             opened_files: Mutex::new(Vec::new()),
+            pending_opened_files: Mutex::new(Vec::new()),
+            opened_files_drained: AtomicBool::new(false),
         })
     }
 
@@ -304,7 +350,7 @@ impl DesktopState {
             .vault_root
             .lock()
             .map_err(|_| "failed to lock vault_root state".to_string())?;
-        Ok(guard.display().to_string())
+        Ok(strip_windows_verbatim_prefix(&guard.display().to_string()))
     }
 
     pub fn set_vault_root(&self, path: impl AsRef<Path>) -> Result<String, String> {
@@ -314,7 +360,7 @@ impl DesktopState {
             .lock()
             .map_err(|_| "failed to lock vault_root state".to_string())?;
         *guard = valid.clone();
-        Ok(valid.display().to_string())
+        Ok(strip_windows_verbatim_prefix(&valid.display().to_string()))
     }
 
     fn open_pinned_vault(&self, create_if_missing: bool) -> Result<WorkspaceVault, String> {
@@ -363,7 +409,7 @@ impl DesktopState {
         let written = vault
             .write_workspace(relative_path, workspace)
             .map_err(|e| e.to_string())?;
-        Ok(written.display().to_string())
+        Ok(strip_windows_verbatim_prefix(&written.display().to_string()))
     }
 
     pub fn list_fcs(&self) -> Result<Vec<VaultFileEntry>, String> {
@@ -371,13 +417,31 @@ impl DesktopState {
         vault.list_fcs_files().map_err(|e| e.to_string())
     }
 
+    pub fn resolve_vault_cytometry_file(&self, relative_path: &str) -> Result<PathBuf, String> {
+        let vault = self.open_pinned_vault(false)?;
+        let contained = vault
+            .resolve_contained(relative_path)
+            .map_err(|e| e.to_string())?;
+        if !is_supported_cytometry_file(&contained) {
+            return Err(format!(
+                "unsupported cytometry file type inside vault: {}",
+                contained.display()
+            ));
+        }
+        Ok(contained)
+    }
+
+    pub fn read_vault_cytometry_file(&self, relative_path: &str) -> Result<Vec<u8>, String> {
+        let contained = self.resolve_vault_cytometry_file(relative_path)?;
+        read_bounded_regular_file(&contained, MAX_OPENED_FILE_BYTES).map_err(|e| e.to_string())
+    }
+
     pub fn parse_fcs_summary(&self, relative_path: &str) -> Result<FcsSummary, String> {
         let vault = self.open_pinned_vault(false)?;
         let contained = vault
             .resolve_contained(relative_path)
             .map_err(|e| e.to_string())?;
-        let parsed = parse_fcs31_file(&contained).map_err(|e| e.to_string())?;
-        Ok(summarize_fcs31(&parsed))
+        summarize_fcs31_file(&contained).map_err(|e| e.to_string())
     }
 
     /// Allowlists a file opened via OS `RunEvent::Opened` or startup CLI arguments.
@@ -402,16 +466,27 @@ impl DesktopState {
             .unwrap_or("unknown")
             .to_string();
 
-        let mut guard = self
-            .opened_files
-            .lock()
-            .map_err(|_| "failed to lock opened_files state".to_string())?;
-        if !guard.contains(&canon) {
-            guard.push(canon.clone());
+        {
+            let mut guard = self
+                .opened_files
+                .lock()
+                .map_err(|_| "failed to lock opened_files state".to_string())?;
+            if !guard.contains(&canon) {
+                guard.push(canon.clone());
+            }
+        }
+        if !self.opened_files_drained.load(Ordering::SeqCst) {
+            let mut pending = self
+                .pending_opened_files
+                .lock()
+                .map_err(|_| "failed to lock pending_opened_files state".to_string())?;
+            if !pending.contains(&canon) {
+                pending.push(canon.clone());
+            }
         }
 
         Ok(OpenedFileEntry {
-            path: canon.display().to_string(),
+            path: strip_windows_verbatim_prefix(&canon.display().to_string()),
             name,
         })
     }
@@ -424,7 +499,7 @@ impl DesktopState {
         Ok(guard
             .iter()
             .map(|p| OpenedFileEntry {
-                path: p.display().to_string(),
+                path: strip_windows_verbatim_prefix(&p.display().to_string()),
                 name: p
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -434,18 +509,29 @@ impl DesktopState {
             .collect())
     }
 
-    /// Reads bytes of a file ONLY if it was explicitly allowlisted via OS open events or startup args.
-    /// Canonicalizes first, validates extension after canonicalization, opens once, and caps reads
-    /// at `MAX_OPENED_FILE_BYTES` (512 MiB) via `Read::take`.
-    pub fn read_opened_file(&self, path: &str) -> Result<Vec<u8>, String> {
-        self.read_opened_file_with_limit(path, MAX_OPENED_FILE_BYTES)
+    /// Drains unconsumed startup/pre-mount opened files once so WebView reloads do not re-import
+    /// previously opened files, while keeping all opened paths in the persistent read allowlist.
+    pub fn take_pending_opened_files(&self) -> Result<Vec<OpenedFileEntry>, String> {
+        self.opened_files_drained.store(true, Ordering::SeqCst);
+        let mut pending = self
+            .pending_opened_files
+            .lock()
+            .map_err(|_| "failed to lock pending_opened_files state".to_string())?;
+        let drained: Vec<PathBuf> = pending.drain(..).collect();
+        Ok(drained
+            .into_iter()
+            .map(|p| OpenedFileEntry {
+                path: strip_windows_verbatim_prefix(&p.display().to_string()),
+                name: p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("unknown")
+                    .to_string(),
+            })
+            .collect())
     }
 
-    pub(crate) fn read_opened_file_with_limit(
-        &self,
-        path: &str,
-        max_bytes: u64,
-    ) -> Result<Vec<u8>, String> {
+    pub(crate) fn verify_opened_file_allowed(&self, path: &str) -> Result<PathBuf, String> {
         let canon = fs::canonicalize(path)
             .map_err(|e| format!("opened file not accessible ({path}): {e}"))?;
         if !is_supported_cytometry_file(&canon) {
@@ -466,33 +552,87 @@ impl DesktopState {
                 "access denied: file was not opened via OS file association or startup args: {path}"
             ));
         }
+        Ok(canon)
+    }
 
-        let file = File::open(&canon).map_err(|e| format!("failed to open allowlisted file: {e}"))?;
-        let meta = file
-            .metadata()
-            .map_err(|e| format!("failed to inspect allowlisted file: {e}"))?;
-        if !meta.is_file() {
-            return Err(format!("opened path is not a regular file: {}", canon.display()));
-        }
-        if meta.len() > max_bytes {
-            return Err(format!(
-                "opened file exceeds maximum allowed size of {max_bytes} bytes (got {} bytes)",
-                meta.len()
-            ));
-        }
+    /// Reads bytes of a file ONLY if it was explicitly allowlisted via OS open events or startup args.
+    /// Canonicalizes first, validates extension after canonicalization, opens once, and caps reads
+    /// at `MAX_OPENED_FILE_BYTES` (512 MiB) via `Read::take`.
+    pub fn read_opened_file(&self, path: &str) -> Result<Vec<u8>, String> {
+        self.read_opened_file_with_limit(path, MAX_OPENED_FILE_BYTES)
+    }
 
-        let cap = usize::try_from(meta.len().min(max_bytes)).unwrap_or(0);
-        let mut buf = Vec::with_capacity(cap);
-        let mut limited = file.take(max_bytes.saturating_add(1));
-        limited
-            .read_to_end(&mut buf)
-            .map_err(|e| format!("failed to read opened file: {e}"))?;
-        if (buf.len() as u64) > max_bytes {
-            return Err(format!(
-                "opened file exceeds maximum allowed size of {max_bytes} bytes"
-            ));
-        }
-        Ok(buf)
+    pub(crate) fn read_opened_file_with_limit(
+        &self,
+        path: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, String> {
+        let canon = self.verify_opened_file_allowed(path)?;
+        read_allowlisted_regular_file(&canon, max_bytes)
+    }
+}
+
+fn read_allowlisted_regular_file(canon: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let file = File::open(canon).map_err(|e| format!("failed to open allowlisted file: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to inspect allowlisted file: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "opened path is not a regular file: {}",
+            canon.display()
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "opened file exceeds maximum allowed size of {max_bytes} bytes (got {} bytes)",
+            meta.len()
+        ));
+    }
+
+    let cap = usize::try_from(meta.len().min(max_bytes)).unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap);
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read opened file: {e}"))?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(format!(
+            "opened file exceeds maximum allowed size of {max_bytes} bytes"
+        ));
+    }
+    Ok(buf)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopSettings {
+    vault_root: Option<String>,
+}
+
+fn load_persisted_vault_root(app: &tauri::AppHandle) -> Option<PathBuf> {
+    use tauri::Manager;
+    let cfg_dir = app.path().app_config_dir().ok()?;
+    let settings_path = cfg_dir.join("settings.json");
+    let raw = fs::read_to_string(settings_path).ok()?;
+    let settings: DesktopSettings = serde_json::from_str(&raw).ok()?;
+    let candidate = settings.vault_root?;
+    validate_vault_root(candidate).ok()
+}
+
+fn save_persisted_vault_root(app: &tauri::AppHandle, root: &str) {
+    use tauri::Manager;
+    let Ok(cfg_dir) = app.path().app_config_dir() else {
+        return;
+    };
+    if fs::create_dir_all(&cfg_dir).is_err() {
+        return;
+    }
+    let settings = DesktopSettings {
+        vault_root: Some(root.to_string()),
+    };
+    if let Ok(serialized) = serde_json::to_string_pretty(&settings) {
+        let _ = fs::write(cfg_dir.join("settings.json"), format!("{serialized}\n"));
     }
 }
 
@@ -553,11 +693,14 @@ pub mod commands {
     #[tauri::command]
     pub fn vault_set_root(
         window: tauri::WebviewWindow,
+        app: tauri::AppHandle,
         state: tauri::State<'_, DesktopState>,
         path: String,
     ) -> Result<String, String> {
         require_main_window(&window)?;
-        state.set_vault_root(path)
+        let pinned = state.set_vault_root(path)?;
+        save_persisted_vault_root(&app, &pinned);
+        Ok(pinned)
     }
 
     #[tauri::command]
@@ -582,26 +725,56 @@ pub mod commands {
     }
 
     #[tauri::command]
-    pub fn vault_list_fcs(
+    pub async fn vault_list_fcs(
         window: tauri::WebviewWindow,
         state: tauri::State<'_, DesktopState>,
     ) -> Result<Vec<VaultFileEntry>, String> {
         require_main_window(&window)?;
-        state.list_fcs()
+        let vault = state.open_pinned_vault(false)?;
+        tauri::async_runtime::spawn_blocking(move || {
+            vault.list_fcs_files().map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("failed to join vault_list_fcs task: {e}"))?
     }
 
     #[tauri::command]
-    pub fn accel_parse_fcs_summary(
+    pub async fn vault_read_fcs(
+        window: tauri::WebviewWindow,
+        state: tauri::State<'_, DesktopState>,
+        relative_path: String,
+    ) -> Result<tauri::ipc::Response, String> {
+        require_main_window(&window)?;
+        let contained = state.resolve_vault_cytometry_file(&relative_path)?;
+        let bytes = tauri::async_runtime::spawn_blocking(move || {
+            read_bounded_regular_file(&contained, MAX_OPENED_FILE_BYTES)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("failed to join vault_read_fcs task: {e}"))??;
+        Ok(tauri::ipc::Response::new(bytes))
+    }
+
+    #[tauri::command]
+    pub async fn accel_parse_fcs_summary(
         window: tauri::WebviewWindow,
         state: tauri::State<'_, DesktopState>,
         relative_path: String,
     ) -> Result<FcsSummary, String> {
         require_main_window(&window)?;
-        state.parse_fcs_summary(&relative_path)
+        let vault = state.open_pinned_vault(false)?;
+        let contained = vault
+            .resolve_contained(&relative_path)
+            .map_err(|e| e.to_string())?;
+        tauri::async_runtime::spawn_blocking(move || {
+            summarize_fcs31_file(&contained).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("failed to join accel_parse_fcs_summary task: {e}"))?
     }
 
     #[tauri::command]
-    pub fn accel_bin_2d(
+    pub async fn accel_bin_2d(
         window: tauri::WebviewWindow,
         x: Vec<f32>,
         y: Vec<f32>,
@@ -609,10 +782,16 @@ pub mod commands {
         bins: usize,
         x_range: Option<(f32, f32)>,
         y_range: Option<(f32, f32)>,
+        clamp_out_of_range: Option<bool>,
     ) -> Result<Bin2DResult, String> {
         require_main_window(&window)?;
-        bin_2d_parallel(&x, &y, mask.as_deref(), bins, x_range, y_range)
-            .map_err(|e| e.to_string())
+        let clamp = clamp_out_of_range.unwrap_or(true);
+        tauri::async_runtime::spawn_blocking(move || {
+            bin_2d_parallel_with_options(&x, &y, mask.as_deref(), bins, x_range, y_range, clamp)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("failed to join accel_bin_2d task: {e}"))?
     }
 
     pub fn install_agent_configs_ipc(
@@ -620,21 +799,43 @@ pub mod commands {
         config_dir: Option<String>,
         dry_run: Option<bool>,
     ) -> Result<Vec<InstallReport>, String> {
+        install_agent_configs_ipc_with_context(targets, config_dir, dry_run, None, None)
+    }
+
+    pub fn install_agent_configs_ipc_with_context(
+        targets: Vec<AgentTarget>,
+        config_dir: Option<String>,
+        dry_run: Option<bool>,
+        resource_dir: Option<&Path>,
+        workspace_root: Option<&Path>,
+    ) -> Result<Vec<InstallReport>, String> {
         if config_dir.is_some() {
             return Err("custom config_dir override is not permitted over IPC".to_string());
         }
-        install_targets(&targets, dry_run.unwrap_or(false)).map_err(|e| e.to_string())
+        install_targets_with_context(&targets, resource_dir, workspace_root, dry_run.unwrap_or(false))
+            .map_err(|e| e.to_string())
     }
 
     #[tauri::command]
     pub fn install_agent_configs(
         window: tauri::WebviewWindow,
+        app: tauri::AppHandle,
+        state: tauri::State<'_, DesktopState>,
         targets: Vec<AgentTarget>,
         config_dir: Option<String>,
         dry_run: Option<bool>,
     ) -> Result<Vec<InstallReport>, String> {
+        use tauri::Manager;
         require_main_window(&window)?;
-        install_agent_configs_ipc(targets, config_dir, dry_run)
+        let resource_dir = app.path().resource_dir().ok();
+        let vault_root = state.get_vault_root().ok().map(PathBuf::from);
+        install_agent_configs_ipc_with_context(
+            targets,
+            config_dir,
+            dry_run,
+            resource_dir.as_deref(),
+            vault_root.as_deref(),
+        )
     }
 
     #[tauri::command]
@@ -650,6 +851,11 @@ pub mod commands {
         if let Some(handle) = guard.as_ref() {
             Ok(handle.status())
         } else {
+            let last_error = state
+                .ws_bridge_error
+                .lock()
+                .ok()
+                .and_then(|err| err.clone());
             Ok(WsBridgeStatus {
                 running: false,
                 host: DEFAULT_WS_HOST.to_string(),
@@ -657,6 +863,7 @@ pub mod commands {
                 url: format!("ws://{DEFAULT_WS_HOST}:{DEFAULT_WS_PORT}"),
                 connected_clients: 0,
                 allowed_origins: allowed_origin_patterns(),
+                last_error,
             })
         }
     }
@@ -713,17 +920,23 @@ pub mod commands {
         state: tauri::State<'_, DesktopState>,
     ) -> Result<Vec<OpenedFileEntry>, String> {
         require_main_window(&window)?;
-        state.get_opened_files()
+        state.take_pending_opened_files()
     }
 
     #[tauri::command]
-    pub fn read_opened_file(
+    pub async fn read_opened_file(
         window: tauri::WebviewWindow,
         state: tauri::State<'_, DesktopState>,
         path: String,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<tauri::ipc::Response, String> {
         require_main_window(&window)?;
-        state.read_opened_file(&path)
+        let canon = state.verify_opened_file_allowed(&path)?;
+        let bytes = tauri::async_runtime::spawn_blocking(move || {
+            read_allowlisted_regular_file(&canon, MAX_OPENED_FILE_BYTES)
+        })
+        .await
+        .map_err(|e| format!("failed to join read_opened_file task: {e}"))??;
+        Ok(tauri::ipc::Response::new(bytes))
     }
 
     pub fn validate_plot_window_label(label: &str) -> Result<(), String> {
@@ -819,8 +1032,10 @@ pub mod commands {
         Ok(PathBuf::from(format!("index.html?{trimmed}")))
     }
 
+    /// Must remain `async fn` so Tauri runs it off the main UI thread; synchronous window creation
+    /// deadlocks Windows WebView2 (see Tauri v2 `WebviewWindowBuilder::build` docs).
     #[tauri::command]
-    pub fn open_plot_window(
+    pub async fn open_plot_window(
         window: tauri::WebviewWindow,
         app: tauri::AppHandle,
         label: String,
@@ -868,6 +1083,7 @@ pub mod commands {
             .inner_size(w, h)
             .min_inner_size(520.0, 440.0)
             .resizable(true)
+            .disable_drag_drop_handler()
             .build()
             .map_err(|e| format!("failed to open plot window: {e}"))?;
 
@@ -897,19 +1113,30 @@ pub fn run() {
             .setup(|app| {
                 let state = app.state::<DesktopState>();
 
-                // Pin default vault root to app_data_dir/vault
-                if let Ok(app_data) = app.path().app_data_dir() {
+                // Restore persisted vault root if still valid, else pin default to app_data_dir/vault
+                if let Some(persisted) = load_persisted_vault_root(app.handle()) {
+                    let _ = state.set_vault_root(&persisted);
+                } else if let Ok(app_data) = app.path().app_data_dir() {
                     let vault_dir = app_data.join("vault");
                     let _ = fs::create_dir_all(&vault_dir);
                     let _ = state.set_vault_root(&vault_dir);
                 }
 
                 // Start embedded localhost WS bridge on :47831
-                let handle = tauri::async_runtime::block_on(WsBridgeHandle::start(DEFAULT_WS_PORT));
-                if let Ok(bridge) = handle {
-                    if let Ok(mut guard) = state.ws_bridge.lock() {
-                        *guard = Some(bridge);
-                    };
+                match tauri::async_runtime::block_on(WsBridgeHandle::start(DEFAULT_WS_PORT)) {
+                    Ok(bridge) => {
+                        if let Ok(mut guard) = state.ws_bridge.lock() {
+                            *guard = Some(bridge);
+                        }
+                        if let Ok(mut err_guard) = state.ws_bridge_error.lock() {
+                            *err_guard = None;
+                        }
+                    }
+                    Err(err) => {
+                        if let Ok(mut err_guard) = state.ws_bridge_error.lock() {
+                            *err_guard = Some(err.to_string());
+                        }
+                    }
                 }
 
                 // Allowlist and emit any cytometry files passed via OS startup args
@@ -920,12 +1147,27 @@ pub fn run() {
 
                 Ok(())
             })
+            .on_window_event(|window, event| {
+                if window.label() == "main"
+                    && matches!(
+                        event,
+                        tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
+                    )
+                {
+                    for (label, win) in window.app_handle().webview_windows() {
+                        if label.starts_with("plot-") {
+                            let _ = win.close();
+                        }
+                    }
+                }
+            })
             .invoke_handler(tauri::generate_handler![
                 commands::vault_get_root,
                 commands::vault_set_root,
                 commands::vault_read_workspace,
                 commands::vault_write_workspace,
                 commands::vault_list_fcs,
+                commands::vault_read_fcs,
                 commands::accel_parse_fcs_summary,
                 commands::accel_bin_2d,
                 commands::install_agent_configs,
@@ -980,6 +1222,24 @@ mod tests {
         assert_eq!(
             conf["build"]["frontendDist"].as_str().unwrap(),
             "../../web/dist"
+        );
+        let before_build = conf["build"]["beforeBuildCommand"].as_str().unwrap();
+        assert!(
+            before_build.contains("@flowcyto/mcp-server")
+                && before_build.contains("@flowcyto/cli")
+                && before_build.contains("bundle-resources"),
+            "beforeBuildCommand must build mcp-server, cli, and bundle desktop resources"
+        );
+
+        let resources: Vec<&str> = conf["bundle"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(
+            resources.contains(&"resources/*"),
+            "bundle.resources must package bundled CLI/MCP resources"
         );
 
         // Tightened CSP: script-src 'self' without 'unsafe-inline', plus defense-in-depth directives
@@ -1047,6 +1307,21 @@ mod tests {
             assert!(
                 !ext.contains('.'),
                 "file association extension '{ext}' must not contain dots"
+            );
+        }
+        // P1: Never hijack generic system MIME types (.xml / .zip / arbitrary binary)
+        for fa in conf["bundle"]["fileAssociations"].as_array().unwrap() {
+            let mime = fa["mimeType"].as_str().unwrap_or("");
+            assert!(
+                !matches!(
+                    mime,
+                    "application/xml" | "text/xml" | "application/zip" | "application/octet-stream"
+                ),
+                "file association must not hijack generic MIME type '{mime}'"
+            );
+            assert!(
+                fa["exportedType"]["identifier"].as_str().is_some(),
+                "file association should declare a custom exportedType UTI"
             );
         }
 
@@ -1195,7 +1470,7 @@ mod tests {
         // Traversal via parse_fcs_summary must also be blocked
         assert!(state.parse_fcs_summary("../secret.fcs").is_err());
 
-        let binned = bin_2d_parallel(
+        let binned = accel::bin_2d_parallel(
             &[0.0, 5.0, 10.0],
             &[0.0, 5.0, 10.0],
             None,
@@ -1205,6 +1480,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(binned.total_binned, 3);
+
+        // Vault cytometry read returns exact bytes for contained .fcs and blocks traversal / non-cytometry
+        let fcs_read = state.read_vault_cytometry_file("samples/demo.fcs").unwrap();
+        assert_eq!(fcs_read, fcs);
+        assert!(state.read_vault_cytometry_file("../secret.fcs").is_err());
 
         // C-6: IPC command must reject arbitrary config_dir overrides and empty targets
         let install_dir = tempfile::tempdir().unwrap();
@@ -1263,8 +1543,11 @@ mod tests {
         // Raw DesktopState (bypassing set_vault_root) must still reject canonical forbidden targets.
         let raw_etc_state = DesktopState {
             ws_bridge: Mutex::new(None),
+            ws_bridge_error: Mutex::new(None),
             vault_root: Mutex::new(etc_link),
             opened_files: Mutex::new(Vec::new()),
+            pending_opened_files: Mutex::new(Vec::new()),
+            opened_files_drained: AtomicBool::new(false),
         };
         assert!(raw_etc_state.open_pinned_vault(false).is_err());
         assert!(raw_etc_state.open_pinned_vault(true).is_err());
@@ -1272,8 +1555,11 @@ mod tests {
 
         let raw_root_state = DesktopState {
             ws_bridge: Mutex::new(None),
+            ws_bridge_error: Mutex::new(None),
             vault_root: Mutex::new(root_link),
             opened_files: Mutex::new(Vec::new()),
+            pending_opened_files: Mutex::new(Vec::new()),
+            opened_files_drained: AtomicBool::new(false),
         };
         assert!(raw_root_state.open_pinned_vault(false).is_err());
         assert!(raw_root_state.open_pinned_vault(true).is_err());
@@ -1364,6 +1650,14 @@ mod tests {
                 .unwrap(),
             b"FCS3.1_TEST_BYTES"
         );
+
+        // Draining pending startup files returns them once while keeping allowlist active
+        let pending_first = state.take_pending_opened_files().unwrap();
+        assert_eq!(pending_first.len(), 1);
+        assert_eq!(pending_first[0].name, "donor1.fcs");
+        let pending_second = state.take_pending_opened_files().unwrap();
+        assert!(pending_second.is_empty());
+        assert_eq!(state.read_opened_file(&list[0].path).unwrap(), b"FCS3.1_TEST_BYTES");
     }
 
     #[test]

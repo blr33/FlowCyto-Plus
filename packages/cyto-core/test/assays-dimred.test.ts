@@ -1,4 +1,6 @@
 import {
+  SeededRng,
+  encodeSimpleFcs31,
   generateCellCycleAndProliferationFixture,
   generateMultiplexBeadFixture,
   generatePbmcStarterBundle,
@@ -20,6 +22,7 @@ import {
   runLeidenClustering,
   runPca,
   runUmap,
+  subsampleIndices,
   type CytoToolContext,
 } from '../src/index.js';
 
@@ -69,6 +72,7 @@ describe('Specialized assays, high-dimensional analysis, and 16-tool registry', 
 
     const beads = analyzeMultiplexBeads(ds, {
       analyteCount: 6,
+      analyteNames: ['IL-2', 'IL-4', 'IL-6', 'IL-10', 'TNF-a', 'IFN-g'],
       standardCurves: { 'IL-6': curve, 'IFN-g': curve },
     });
     expect(beads.analytes).toHaveLength(6);
@@ -216,5 +220,149 @@ describe('Specialized assays, high-dimensional analysis, and 16-tool registry', 
 
     // Invalid Zod input throws cleanly
     expect(() => executeCytoTool('qc', { minGoodFraction: 5 }, ctx)).toThrow();
+  });
+
+  it('prevents assay fabrication (no FSC-A fallback, neutral bead names, 100% undivided CFSE, 2D overlapping-APC beads) and fixes UMAP Time bias & stratified subsampling', () => {
+    const rng = new SeededRng(202604);
+
+    // 1. analyzeCellCycle & analyzeProliferation MUST throw on PBMC (never silently model FSC-A!)
+    const pbmc = parseFcs(generatePbmcStarterBundle(1000).files['PBMC_Healthy_Donor1.fcs']);
+    expect(() => analyzeCellCycle(pbmc)).toThrow(/No DNA content channel/i);
+    expect(() => analyzeProliferation(pbmc)).toThrow(/No proliferation dye channel/i);
+
+    // 2. 100% undivided CFSE population reports G0 > 95%, divisionIndex < 0.1, percentDivided < 5%
+    const nUndiv = 2000;
+    const cfseUndiv = new Float32Array(nUndiv);
+    for (let i = 0; i < nUndiv; i++) {
+      cfseUndiv[i] = Math.pow(2, rng.normal(15.5, 0.2));
+    }
+    const undivDs = parseFcs(
+      encodeSimpleFcs31({
+        channels: [
+          { name: 'FSC-A', stain: '', range: 262144, display: 'LIN' },
+          { name: 'CFSE-A', stain: 'CFSE', range: 262144, display: 'LOG' },
+        ],
+        columns: [new Float32Array(nUndiv).fill(100000), cfseUndiv],
+      }),
+    );
+    const undivRes = analyzeProliferation(undivDs, { dyeChannel: 'CFSE-A', maxGenerations: 6 });
+    expect(undivRes.generations[0].fraction).toBeGreaterThan(0.95);
+    expect(undivRes.divisionIndex).toBeLessThan(0.1);
+    expect(undivRes.percentDivided).toBeLessThan(5);
+    expect(undivRes.rSquared).toBeGreaterThan(0.85);
+    expect(undivRes.warnings.some((w) => /undivided/i.test(w))).toBe(true);
+
+    // 3. analyzeMultiplexBeads without analyteNames emits neutral Bead_1..Bead_6 (never fabricated IL-2..IFN-g)
+    const beadFixture = parseFcs(generateMultiplexBeadFixture(1800).files['LEGENDplex_Cytokine_Beads.fcs']);
+    const unnamedBeads = analyzeMultiplexBeads(beadFixture, { analyteCount: 6 });
+    expect(unnamedBeads.analytes.map((a) => a.name)).toEqual([
+      'Bead_1',
+      'Bead_2',
+      'Bead_3',
+      'Bead_4',
+      'Bead_5',
+      'Bead_6',
+    ]);
+    expect(unnamedBeads.warnings.length).toBeGreaterThan(0);
+
+    // 4. 2D overlapping-APC multiplex bead clustering (Size A & Size B share identical APC intensities!)
+    const n2d = 1200;
+    const fsc2d = new Float32Array(n2d);
+    const apc2d = new Float32Array(n2d);
+    const pe2d = new Float32Array(n2d);
+    const specs = [
+      { fsc: 70000, apc: 2000, pe: 500 },   // Size A, low APC
+      { fsc: 70000, apc: 30000, pe: 4000 }, // Size A, high APC
+      { fsc: 150000, apc: 2000, pe: 12000 }, // Size B, SAME low APC!
+      { fsc: 150000, apc: 30000, pe: 35000 }, // Size B, SAME high APC!
+    ];
+    for (let i = 0; i < n2d; i++) {
+      const sp = specs[i % 4];
+      fsc2d[i] = Math.max(1000, rng.normal(sp.fsc, 4000));
+      apc2d[i] = Math.max(10, sp.apc * Math.pow(10, rng.normal(0, 0.06)));
+      pe2d[i] = Math.max(10, sp.pe * Math.pow(10, rng.normal(0, 0.06)));
+    }
+    const overlapDs = parseFcs(
+      encodeSimpleFcs31({
+        channels: [
+          { name: 'FSC-A', stain: '', range: 262144, display: 'LIN' },
+          { name: 'APC-A', stain: 'Bead APC', range: 262144, display: 'LOG' },
+          { name: 'PE-A', stain: 'Reporter PE', range: 262144, display: 'LOG' },
+        ],
+        columns: [fsc2d, apc2d, pe2d],
+      }),
+    );
+    const res2d = analyzeMultiplexBeads(overlapDs, { analyteCount: 4 });
+    expect(res2d.analytes.map((a) => a.sizeClass)).toEqual(['A', 'A', 'B', 'B']);
+    expect(res2d.analytes[0].peMedian).toBeCloseTo(500, -2);
+    expect(res2d.analytes[1].peMedian).toBeCloseTo(4000, -3);
+    expect(res2d.analytes[2].peMedian).toBeCloseTo(12000, -3);
+    expect(res2d.analytes[3].peMedian).toBeCloseTo(35000, -3);
+
+    // 5. UMAP symmetric repulsion eliminates acquisition-order / Time splitting bias
+    // Build 2 distinct biological clusters where Cluster 0 has 100 EARLY events (idx 0..99)
+    // and 100 LATE events (idx 200..299) drawn from the EXACT same distribution!
+    const nUmap = 300;
+    const chA = new Float32Array(nUmap);
+    const chB = new Float32Array(nUmap);
+    const chC = new Float32Array(nUmap);
+    for (let i = 0; i < nUmap; i++) {
+      const isCluster1 = i >= 100 && i < 200;
+      if (isCluster1) {
+        chA[i] = rng.logNormal(45000, 0.15);
+        chB[i] = rng.normal(80, 30);
+        chC[i] = rng.logNormal(35000, 0.15);
+      } else {
+        chA[i] = rng.normal(80, 30);
+        chB[i] = rng.logNormal(45000, 0.15);
+        chC[i] = rng.normal(80, 30);
+      }
+    }
+    const umapDs = parseFcs(
+      encodeSimpleFcs31({
+        channels: [
+          { name: 'FITC-A', stain: 'M1', range: 262144, display: 'LOG' },
+          { name: 'PE-A', stain: 'M2', range: 262144, display: 'LOG' },
+          { name: 'APC-A', stain: 'M3', range: 262144, display: 'LOG' },
+        ],
+        columns: [chA, chB, chC],
+      }),
+    );
+    const umapRes = runUmap(umapDs, { maxEvents: 300, nNeighbors: 15, nEpochs: 80, seed: 42 });
+    const centroid = (lo: number, hi: number): [number, number] => {
+      let sx = 0;
+      let sy = 0;
+      for (let i = lo; i < hi; i++) {
+        sx += umapRes.embedding[0][i];
+        sy += umapRes.embedding[1][i];
+      }
+      return [sx / (hi - lo), sy / (hi - lo)];
+    };
+    const c0Early = centroid(0, 100);
+    const c1Mid = centroid(100, 200);
+    const c0Late = centroid(200, 300);
+    const earlyLateDist = Math.hypot(c0Early[0] - c0Late[0], c0Early[1] - c0Late[1]);
+    const interClusterDist = Math.hypot(c0Early[0] - c1Mid[0], c0Early[1] - c1Mid[1]);
+    // Early and late events from identical Cluster 0 must stay co-localized vs distinct Cluster 1
+    expect(earlyLateDist).toBeLessThan(interClusterDist * 0.25);
+
+    // 6. Stratified subsampleIndices preserves late-occurring strata and full acquisition range
+    const total = 1000;
+    const strata = new Int32Array(total);
+    for (let i = 0; i < total; i++) strata[i] = Math.floor(i / 50); // 20 sequential time strata (0..19)
+    const sub = subsampleIndices(total, 100, { strata, seed: 7 });
+    expect(sub.length).toBe(100);
+    const representedStrata = new Set<number>();
+    for (let i = 0; i < sub.length; i++) representedStrata.add(strata[sub[i]]);
+    // All 20 strata including late strata 15..19 must be represented!
+    expect(representedStrata.size).toBe(20);
+    expect(sub[sub.length - 1]).toBeGreaterThanOrEqual(950);
+
+    // 7. FlowSOM (populated-node metaclustering) & multi-level Leiden have zero empty clusters
+    const somRes = runFlowSom(umapDs, { gridSize: 4, metaClusters: 2, maxEvents: 300, seed: 7 });
+    expect(somRes.clusterSizes.every((sz) => sz > 0)).toBe(true);
+    const leidenRes = runLeidenClustering(umapDs, { maxEvents: 300, nNeighbors: 15, seed: 7 });
+    expect(leidenRes.clusterCount).toBeGreaterThanOrEqual(2);
+    expect(leidenRes.clusterSizes.reduce((a, b) => a + b, 0)).toBe(300);
   });
 });

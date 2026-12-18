@@ -6,14 +6,17 @@ import {
   generateCytofFixture,
   generateMultiplexBeadFixture,
   generatePbmcStarterBundle,
+  generateSpectralAuroraBundle,
 } from '@flowcyto/cyto-data';
 import { describe, expect, it } from 'vitest';
 import {
   applyCompensation,
   applyGateTemplate,
   checkFmoBoundary,
+  computeChannelStats,
   computePopulationStats,
   computeStainIndex,
+  detectBimodalThreshold,
   evaluateGateDag,
   parseFcs,
   proposeGatingStrategy,
@@ -496,5 +499,300 @@ describe('Gating DAG, PeacoQC, AI Proposer, FMO Validator, and Statistics', () =
     // Because parent cleanup/lineage gates exclude debris on the FMO, cy stays realistic (< 0.75) instead of spiking > 0.90
     expect(naiveQuad.cy).toBeLessThan(0.75);
     expect(naiveQuad.cy).toBeGreaterThan(0.2);
+  });
+
+  it('preserves exact PBMC 12k e2e auto-gate & PeacoQC contracts while preventing fabrication on unstained / pure CAR-T / compensated negatives', () => {
+    // 1. Exact PBMC 12,000-event e2e contract
+    const bundle12k = generatePbmcStarterBundle(12000);
+    const rawHealthy12k = parseFcs(bundle12k.files['PBMC_Healthy_Donor1.fcs']);
+    const qc12k = runTimeSeriesQc(rawHealthy12k);
+    expect(qc12k.flaggedBinCount).toBe(6);
+    expect(qc12k.goodEvents).toBe(11100);
+    expect(qc12k.hasTimeChannel).toBe(true);
+    expect(qc12k.flowRateAssessed).toBe(true);
+    expect(qc12k.timeUnit).toBe('seconds');
+
+    const comp12k = applyCompensation(rawHealthy12k, rawHealthy12k.spillover!);
+    const props12k = proposeGatingStrategy(comp12k);
+    expect(props12k).toHaveLength(14);
+    const ev12k = evaluateGateDag(comp12k, props12k.map((p) => p.gate));
+    expect(ev12k.counts.get('ai_singlets')).toBe(10428);
+    expect(ev12k.counts.get('ai_t_cells')).toBe(5495);
+    expect(ev12k.counts.get('ai_cd4_t')).toBe(3370);
+    expect(ev12k.counts.get('ai_cd4_cm')).toBe(1061);
+
+    // 2. checkFmoBoundary returns passed: false on 0 events AND survives unrelated Cluster_* gates in allGates
+    const rawFmo = parseFcs(bundle12k.files['FMO_CCR7_BV605.fcs']);
+    const compFmo = applyCompensation(rawFmo, rawHealthy12k.spillover!);
+    const impossibleParent: GateNode = {
+      id: 'empty_parent',
+      name: 'Empty Parent',
+      parentId: null,
+      type: 'range',
+      xChannel: 'FSC-A',
+      min: 999999,
+      max: 1000000,
+      coordinateSpace: 'raw',
+    };
+    const childOnEmpty: GateNode = {
+      id: 'child_fmo',
+      name: 'Child CCR7+',
+      parentId: 'empty_parent',
+      type: 'range',
+      xChannel: 'BV605-A',
+      min: 0.5,
+      max: 1.0,
+      coordinateSpace: 'display',
+    };
+    const unrelatedClusterGate: GateNode = {
+      id: 'cluster_local',
+      name: 'FlowSOM C1',
+      parentId: null,
+      type: 'range',
+      xChannel: 'Cluster_FlowSOM_Sample1',
+      min: 0.5,
+      max: 1.5,
+      coordinateSpace: 'raw',
+    };
+    const zeroFmoRes = checkFmoBoundary({
+      fmoDataset: compFmo,
+      gate: childOnEmpty,
+      allGates: [impossibleParent, childOnEmpty, unrelatedClusterGate],
+      channel: 'BV605-A',
+    });
+    expect(zeroFmoRes.passed).toBe(false);
+    expect(zeroFmoRes.fmoTotalCount).toBe(0);
+    expect(Number.isNaN(zeroFmoRes.fmoLeakagePct)).toBe(true);
+
+    // 3. detectBimodalThreshold does NOT hallucinate bimodality on zero-mean compensated negative N(0, 300)
+    const rng = new SeededRng(31415);
+    const negComp = new Float32Array(4000);
+    for (let i = 0; i < negComp.length; i++) negComp[i] = rng.normal(0, 300);
+    const negSplit = detectBimodalThreshold(negComp, null, {
+      type: 'logicle',
+      T: 262144,
+      W: 0.5,
+      M: 4.5,
+      A: 0,
+    });
+    expect(negSplit.isBimodal).toBe(false);
+
+    // 4. proposeGatingStrategy does NOT fabricate T/B/NK/CD4/CD8 gates on Unstained_Control.fcs
+    const rawUnst = parseFcs(bundle12k.files['Unstained_Control.fcs']);
+    const compUnst = applyCompensation(rawUnst, rawHealthy12k.spillover!);
+    const unstProps = proposeGatingStrategy(compUnst);
+    expect(unstProps.some((p) => p.gate.id === 'ai_t_cells')).toBe(false);
+    expect(unstProps.some((p) => p.gate.id === 'ai_b_cells')).toBe(false);
+    expect(unstProps.some((p) => p.gate.id === 'ai_cd4_t')).toBe(false);
+    expect(unstProps.some((p) => p.gate.id === 'ai_cd8_t')).toBe(false);
+
+    // 5. Purified CD8+ CAR-T product: keeps CD3+/CD8+, does NOT fabricate B or CD4+, discovers bimodal CAR-GFP
+    const nCar = 2500;
+    const carChs = [
+      { name: 'FSC-A', stain: '', range: 262144, display: 'LIN' as const },
+      { name: 'FSC-H', stain: '', range: 262144, display: 'LIN' as const },
+      { name: 'SSC-A', stain: '', range: 262144, display: 'LIN' as const },
+      { name: 'FITC-A', stain: 'CD3', range: 262144, display: 'LOG' as const },
+      { name: 'BV421-A', stain: 'CD19', range: 262144, display: 'LOG' as const },
+      { name: 'PE-A', stain: 'CD4', range: 262144, display: 'LOG' as const },
+      { name: 'PerCP-Cy5-5-A', stain: 'CD8', range: 262144, display: 'LOG' as const },
+      { name: 'APC-A', stain: 'CAR-GFP', range: 262144, display: 'LOG' as const },
+    ];
+    const carCols = carChs.map(() => new Float32Array(nCar));
+    for (let i = 0; i < nCar; i++) {
+      const fsc = rng.normal(125000, 14000);
+      carCols[0][i] = fsc;
+      carCols[1][i] = fsc * rng.normal(0.95, 0.02);
+      carCols[2][i] = rng.normal(45000, 8000);
+      carCols[3][i] = rng.logNormal(28000, 0.25); // 100% CD3+
+      carCols[4][i] = rng.normal(0, 120); // 0% CD19
+      carCols[5][i] = rng.normal(0, 120); // 0% CD4
+      carCols[6][i] = rng.logNormal(32000, 0.25); // 100% CD8+
+      carCols[7][i] = rng.next() < 0.45 ? rng.logNormal(35000, 0.25) : rng.normal(0, 120); // 45% CAR-GFP+
+    }
+    const carDs = parseFcs(encodeSimpleFcs31({ channels: carChs, columns: carCols, keywords: { $FIL: 'Pure_CD8_CART.fcs' } }));
+    const carProps = proposeGatingStrategy(carDs);
+    expect(carProps.some((p) => p.gate.id === 'ai_t_cells')).toBe(true);
+    expect(carProps.some((p) => p.gate.id === 'ai_cd8_t')).toBe(true);
+    expect(carProps.some((p) => p.gate.id === 'ai_b_cells')).toBe(false);
+    expect(carProps.some((p) => p.gate.id === 'ai_cd4_t')).toBe(false);
+    expect(carProps.some((p) => p.gate.name.includes('CAR-GFP'))).toBe(true);
+
+    // 6. resolveChannelIndex ontology collision hardening
+    const collisionDs = parseFcs(
+      encodeSimpleFcs31({
+        channels: [
+          { name: 'PB450-A', stain: 'CD34', range: 262144, display: 'LOG' },
+          { name: 'B4-A', stain: 'CD44', range: 262144, display: 'LOG' },
+          { name: 'FITC-A', stain: 'CD86', range: 262144, display: 'LOG' },
+          { name: 'Gd156Di', stain: 'CXCR3', range: 10000, display: 'LIN' },
+        ],
+        columns: [
+          new Float32Array([100]),
+          new Float32Array([100]),
+          new Float32Array([100]),
+          new Float32Array([100]),
+        ],
+      }),
+    );
+    expect(resolveChannelIndex(collisionDs, 'CD19')).toBe(-1); // PB450-A / B4-A must NOT match CD19!
+    expect(resolveChannelIndex(collisionDs, 'CD3')).toBe(-1); // CD34 and Gd156Di(CXCR3) must NOT match CD3!
+    expect(resolveChannelIndex(collisionDs, 'CD4')).toBe(-1); // CD34 / CD44 must NOT match CD4!
+    expect(resolveChannelIndex(collisionDs, 'CD8')).toBe(-1); // CD86 must NOT match CD8!
+
+    // 7. BUILTIN_GATING_TEMPLATES fixes: cd8_t polarity, cell-cycle g0g1 vs g2m, cfse undiv vs div, beads A vs B, CyTOF
+    const pbmcPack = BUILTIN_GATING_TEMPLATES.find((t) => t.id === 'pbmc-10color-standard')!;
+    const pbmcApplied = applyGateTemplate(comp12k, pbmcPack);
+    const cd4Rect = pbmcApplied.gates.find((g) => g.id === 'cd4_t')!;
+    const cd8Rect = pbmcApplied.gates.find((g) => g.id === 'cd8_t')!;
+    expect(cd4Rect.type === 'rectangle' && cd4Rect.xMin).toBeGreaterThan(0.1);
+    expect(cd8Rect.type === 'rectangle' && cd8Rect.xMax).toBeLessThan(0.9);
+    expect(cd8Rect.type === 'rectangle' && cd8Rect.yMin).toBeGreaterThan(0.1);
+    expect(pbmcApplied.evaluation.counts.get('cd8_t')!).toBeGreaterThan(1000);
+
+    const ccDs = parseFcs(generateCellCycleAndProliferationFixture(3000).files['CellCycle_PI_CFSE.fcs']);
+    const ccApplied = applyGateTemplate(ccDs, BUILTIN_GATING_TEMPLATES.find((t) => t.id === 'cell-cycle-dna')!);
+    const g1Gate = ccApplied.gates.find((g) => g.id === 'g0g1')!;
+    const g2Gate = ccApplied.gates.find((g) => g.id === 'g2m')!;
+    expect(g1Gate.type === 'range' && g2Gate.type === 'range' && g1Gate.max < g2Gate.min).toBe(true);
+    expect(ccApplied.evaluation.counts.get('g0g1')!).toBeGreaterThan(500);
+    expect(ccApplied.evaluation.counts.get('g2m')!).toBeGreaterThan(200);
+
+    const ccDsWithFscH: FcsDataset = {
+      ...ccDs,
+      channels: [
+        ...ccDs.channels,
+        {
+          ...ccDs.channels[0],
+          index: ccDs.channels.length + 1,
+          name: 'FSC-H',
+          stain: 'FSC-H',
+          label: 'FSC-H',
+        },
+      ],
+      columns: [...ccDs.columns, Float32Array.from(ccDs.columns[0], (v) => v * 0.96)],
+    };
+    const cfseApplied = applyGateTemplate(
+      ccDsWithFscH,
+      BUILTIN_GATING_TEMPLATES.find((t) => t.id === 'cfse-proliferation-tracking')!,
+    );
+    const undivGate = cfseApplied.gates.find((g) => g.id === 'cfse_undivided')!;
+    const divGate = cfseApplied.gates.find((g) => g.id === 'cfse_divided')!;
+    expect(undivGate.type === 'range' && divGate.type === 'range' && divGate.max <= undivGate.min + 1e-6).toBe(true);
+
+    const beadDs = parseFcs(generateMultiplexBeadFixture(2400).files['LEGENDplex_Cytokine_Beads.fcs']);
+    const beadApplied = applyGateTemplate(beadDs, BUILTIN_GATING_TEMPLATES.find((t) => t.id === 'multiplex-bead-panel')!);
+    const bA = beadApplied.gates.find((g) => g.id === 'beads_a')!;
+    const bB = beadApplied.gates.find((g) => g.id === 'beads_b')!;
+    expect(bA.type === 'ellipse' && bB.type === 'ellipse' && bA.cx < bB.cx).toBe(true);
+
+    const cytofDs = parseFcs(generateCytofFixture(1500).files['CyTOF_Helios_PBMC.fcs']);
+    const cytofApplied = applyGateTemplate(cytofDs, BUILTIN_GATING_TEMPLATES.find((t) => t.id === 'cytof-helios-lineage')!);
+    expect(cytofApplied.skippedSteps).toEqual([]);
+    expect(cytofApplied.evaluation.counts.get('cytof_t')!).toBeGreaterThan(100);
+
+    // Spectral Aurora bundle preserves non-crashing auto-gate discovery
+    const specBundle = generateSpectralAuroraBundle(2000);
+    const specSample = parseFcs(specBundle.files['Spectral_Aurora_PBMC.fcs']);
+    expect(proposeGatingStrategy(specSample).length).toBeGreaterThan(0);
+  });
+
+  it('guards stats.ts gMFI/rSD/CV/StainIndex and qc.ts missing/constant/coarse/small-n Time edge cases', () => {
+    // 1. stats.ts: strict gMFI refuses to silently drop negative compensated events; positive_only opts in
+    const mixedCol = new Float32Array([-120, -40, 0, 50, 200, 500]);
+    const strictStats = computeChannelStats(mixedCol, null, { name: 'PE-A', stain: 'CD4' });
+    expect(Number.isNaN(strictStats.gMFI)).toBe(true);
+    expect(strictStats.nonPositiveCount).toBe(3);
+
+    const posOnlyStats = computeChannelStats(
+      mixedCol,
+      null,
+      { name: 'PE-A', stain: 'CD4' },
+      { gMfiMode: 'positive_only' },
+    );
+    expect(Number.isFinite(posOnlyStats.gMFI)).toBe(true);
+    expect(posOnlyStats.nonPositiveCount).toBe(3);
+
+    // Single-event gate: sd and rSD are NaN (not fake 0)
+    const singleStats = computeChannelStats(new Float32Array([4200]), null, { name: 'FITC-A', stain: 'CD3' });
+    expect(Number.isNaN(singleStats.sd)).toBe(true);
+    expect(Number.isNaN(singleStats.rSD)).toBe(true);
+
+    // Negative mean / median -> cv and rCV are NaN (not fake positive %)
+    const negMeanStats = computeChannelStats(new Float32Array([-100, -50, -20]), null, { name: 'APC-A', stain: '' });
+    expect(Number.isNaN(negMeanStats.cv)).toBe(true);
+    expect(Number.isNaN(negMeanStats.rCV)).toBe(true);
+
+    // Zero-inflated CyTOF negative population (65% zeros, 35% small counts): Maecker Stain Index stays finite!
+    const cytofCol = new Float32Array(200);
+    const negMask = new Uint8Array(200);
+    const posMask = new Uint8Array(200);
+    for (let i = 0; i < 100; i++) {
+      negMask[i] = 1;
+      cytofCol[i] = i < 65 ? 0 : (i - 64) * 0.4;
+    }
+    for (let i = 100; i < 200; i++) {
+      posMask[i] = 1;
+      cytofCol[i] = 150 + (i - 100);
+    }
+    const cytofSi = computeStainIndex(cytofCol, posMask, negMask);
+    expect(Number.isFinite(cytofSi)).toBe(true);
+    expect(cytofSi).toBeGreaterThan(5);
+
+    // 2. qc.ts: missing Time channel -> flowRateAssessed: false + warning, no fake flow-rate failure
+    const noTimeDs = parseFcs(
+      encodeSimpleFcs31({
+        channels: [
+          { name: 'FSC-A', stain: '', range: 262144, display: 'LIN' },
+          { name: 'FITC-A', stain: 'CD3', range: 262144, display: 'LOG' },
+        ],
+        columns: [
+          new Float32Array(500).fill(100000),
+          new Float32Array(500).fill(5000),
+        ],
+      }),
+    );
+    const qcNoTime = runTimeSeriesQc(noTimeDs);
+    expect(qcNoTime.hasTimeChannel).toBe(false);
+    expect(qcNoTime.flowRateAssessed).toBe(false);
+    expect(qcNoTime.passed).toBe(true);
+    expect(qcNoTime.warnings.length).toBeGreaterThan(0);
+
+    // Small file (n = 19, n = 31) with smooth Time -> zero false QC failures!
+    for (const smallN of [19, 31]) {
+      const tCol = Float32Array.from({ length: smallN }, (_, i) => i * 0.1);
+      const sCol = new Float32Array(smallN).fill(10000);
+      const smallDs = parseFcs(
+        encodeSimpleFcs31({
+          channels: [
+            { name: 'Time', stain: '', range: 262144, display: 'LIN' },
+            { name: 'FITC-A', stain: 'CD3', range: 262144, display: 'LOG' },
+          ],
+          columns: [tCol, sCol],
+        }),
+      );
+      const qcSmall = runTimeSeriesQc(smallDs);
+      expect(qcSmall.passed).toBe(true);
+      expect(qcSmall.flaggedBinCount).toBe(0);
+    }
+
+    // Coarse integer-second clock (many bins per integer tick) -> skips flow-rate instead of false-flagging
+    const coarseN = 2000;
+    const coarseTime = Float32Array.from({ length: coarseN }, (_, i) => Math.floor(i / 400)); // ticks 0..4
+    const coarseSig = new Float32Array(coarseN).fill(8000);
+    const coarseDs = parseFcs(
+      encodeSimpleFcs31({
+        channels: [
+          { name: 'Time', stain: '', range: 262144, display: 'LIN' },
+          { name: 'FITC-A', stain: 'CD3', range: 262144, display: 'LOG' },
+        ],
+        columns: [coarseTime, coarseSig],
+      }),
+    );
+    const qcCoarse = runTimeSeriesQc(coarseDs);
+    expect(qcCoarse.flowRateAssessed).toBe(false);
+    expect(qcCoarse.flaggedBinCount).toBe(0);
+    expect(qcCoarse.passed).toBe(true);
+    expect(qcCoarse.warnings.some((w) => /coarse/i.test(w))).toBe(true);
   });
 });

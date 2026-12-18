@@ -14,16 +14,23 @@ self.onmessage = ({ data: { id, key, args, ref, drop } }) => {
     const transfer: ArrayBuffer[] = [];
     if (
       key === 'plot' ||
+      key === 'backgate' ||
       key === 'dim' ||
       key === 'evaluate' ||
       key === 'preview' ||
       key === 'python' ||
       key === 'figure' ||
-      key === 'promote'
+      key === 'promote' ||
+      key === 'migrate' ||
+      key === 'correct' ||
+      key === 'fixture' ||
+      key === 'restore'
     ) {
       const collect = (v: unknown) => {
         if (ArrayBuffer.isView(v)) {
-          transfer.push(v.buffer as ArrayBuffer);
+          if (v.buffer instanceof ArrayBuffer && v.buffer.byteLength > 0) {
+            transfer.push(v.buffer);
+          }
           return;
         }
         if (v instanceof Map) v.forEach(collect);

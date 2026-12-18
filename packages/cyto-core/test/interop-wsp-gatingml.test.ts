@@ -375,7 +375,7 @@ describe('Interop codecs (FlowJo .wsp, Gating-ML 2.0, Matrices, Workspace, SVG/P
     if (fitcTx?.type === 'logicle' && peTx?.type === 'logicle') {
       expect(fitcTx.W).toBeGreaterThan(0.4);
       expect(fitcTx.W).toBeLessThan(0.7);
-      expect(peTx.W).toBeGreaterThanOrEqual(0.05);
+      expect(peTx.W).toBeCloseTo((4.5 - Math.log10(262144 / 10)) / 2, 5);
       expect(() => new LogicleScale(fitcTx)).not.toThrow();
       expect(() => new LogicleScale(peTx)).not.toThrow();
     }
@@ -481,5 +481,308 @@ describe('Interop codecs (FlowJo .wsp, Gating-ML 2.0, Matrices, Workspace, SVG/P
       expect(colXml).toContain('Subcolumns="3"');
       expect(colXml.match(/<Subcolumn>/g)?.length).toBe(3);
     }
+  });
+
+  it('converts display gates to raw FCS coordinates on writeWsp/writeGatingMl and preserves exact counts', () => {
+    const bundle = generatePbmcStarterBundle(1500);
+    const ds = parseFcs(bundle.files['PBMC_Healthy_Donor1.fcs']);
+    const transforms = {
+      'FSC-A': { type: 'linear' as const, min: 0, max: 262144 },
+      'SSC-A': { type: 'linear' as const, min: 0, max: 262144 },
+      'FITC-A': { type: 'logicle' as const, T: 262144, W: 0.5, M: 4.5, A: 0 },
+    };
+    const displayGates: GateNode[] = [
+      {
+        id: 'disp_poly',
+        name: 'Cells Display',
+        parentId: null,
+        type: 'polygon',
+        xChannel: 'FSC-A',
+        yChannel: 'SSC-A',
+        vertices: [
+          [0.15, 0.02],
+          [0.9, 0.02],
+          [0.9, 0.85],
+          [0.15, 0.85],
+        ],
+        coordinateSpace: 'display',
+      },
+      {
+        id: 'disp_rect',
+        name: 'CD3+ Display',
+        parentId: 'disp_poly',
+        type: 'rectangle',
+        xChannel: 'FITC-A',
+        yChannel: 'SSC-A',
+        xMin: 0.5,
+        xMax: 0.98,
+        yMin: 0.02,
+        yMax: 0.85,
+        coordinateSpace: 'display',
+      },
+    ];
+
+    const origEval = evaluateGateDag(ds, displayGates, { transforms });
+
+    // writeGatingMl converts display gates to raw coordinates when transforms exist
+    const gml = writeGatingMl(displayGates, transforms);
+    expect(gml).not.toContain('<transforms:transformations>');
+    expect(gml).toContain('<transforms:transformation');
+    // Raw FSC coordinate 0.15 * 262144 = 39321.6 (> 1000, NOT normalized 0.15!)
+    expect(gml).toContain('39321.6');
+    const parsedGml = parseGatingMl(gml);
+    expect(parsedGml.gates[0].coordinateSpace).toBe('raw');
+    expect(parsedGml.gates[1].coordinateSpace).toBe('raw');
+    const gmlEval = evaluateGateDag(ds, parsedGml.gates, { transforms: parsedGml.transforms });
+    expect(gmlEval.counts.get('disp_poly')).toBe(origEval.counts.get('disp_poly'));
+    expect(gmlEval.counts.get('disp_rect')).toBe(origEval.counts.get('disp_rect'));
+
+    // writeWsp also exports raw FCS coordinates
+    const wsp = writeWsp({
+      samples: [{ name: ds.sampleName, eventCount: ds.eventCount, gates: displayGates, transforms }],
+    });
+    expect(wsp).toContain('39321.6');
+    const parsedWsp = parseWsp(wsp);
+    const wspEval = evaluateGateDag(ds, parsedWsp.gates, { transforms: parsedWsp.transforms });
+    expect(wspEval.counts.get('disp_poly')).toBe(origEval.counts.get('disp_poly'));
+    expect(wspEval.counts.get('disp_rect')).toBe(origEval.counts.get('disp_rect'));
+  });
+
+  it('handles FlowJo EllipsoidGate, eventsInside="0" exclusion, nested BooleanGate, transformation-ref, flin/log/biex math, open +/-Infinity workspace roundtrip, labeled TSV matrices, and multi-sample WSP groups', () => {
+    const bundle = generatePbmcStarterBundle(1000);
+    const ds = parseFcs(bundle.files['PBMC_Healthy_Donor1.fcs']);
+
+    // 1. FlowJo v10 EllipsoidGate + eventsInside="0" + multi-sample WSP with Groups and empty Sample 0
+    const fjV10Wsp = `<?xml version="1.0" encoding="UTF-8"?>
+<Workspace version="20.0" xmlns:gating="http://www.isac-net.org/std/Gating-ML/v2.0/gating" xmlns:data-type="http://www.isac-net.org/std/Gating-ML/v2.0/datatypes" xmlns:transforms="http://www.isac-net.org/std/Gating-ML/v2.0/transformations">
+  <Groups>
+    <GroupNode name="All Samples" owningGroup="All Samples">
+      <Group name="All Samples">
+        <SampleRefs>
+          <SampleRef sampleID="s_empty"/>
+          <SampleRef sampleID="s_pop"/>
+        </SampleRefs>
+      </Group>
+    </GroupNode>
+  </Groups>
+  <SampleList>
+    <Sample>
+      <DataSet uri="Empty.fcs" sampleID="s_empty"/>
+      <transforms:spilloverMatrix id="wsp_comp" name="MatA">
+        <transforms:spillover data-type:parameter="FITC-A">
+          <transforms:coefficient data-type:parameter="FITC-A" transforms:value="1"/>
+          <transforms:coefficient data-type:parameter="PE-A" transforms:value="0.05"/>
+        </transforms:spillover>
+        <transforms:spillover data-type:parameter="PE-A">
+          <transforms:coefficient data-type:parameter="FITC-A" transforms:value="0.01"/>
+          <transforms:coefficient data-type:parameter="PE-A" transforms:value="1"/>
+        </transforms:spillover>
+      </transforms:spilloverMatrix>
+      <SampleNode name="Empty.fcs" count="0"/>
+    </Sample>
+    <Sample>
+      <DataSet uri="PBMC_Healthy_Donor1.fcs" sampleID="s_pop"/>
+      <transforms:spilloverMatrix id="wsp_comp" name="MatB">
+        <transforms:spillover data-type:parameter="FITC-A">
+          <transforms:coefficient data-type:parameter="FITC-A" transforms:value="1"/>
+          <transforms:coefficient data-type:parameter="PE-A" transforms:value="0.22"/>
+        </transforms:spillover>
+        <transforms:spillover data-type:parameter="PE-A">
+          <transforms:coefficient data-type:parameter="FITC-A" transforms:value="0.03"/>
+          <transforms:coefficient data-type:parameter="PE-A" transforms:value="1"/>
+        </transforms:spillover>
+      </transforms:spilloverMatrix>
+      <Transformations>
+        <transforms:flin transforms:T="262144" transforms:A="-1000">
+          <data-type:parameter data-type:name="FSC-A"/>
+        </transforms:flin>
+        <transforms:log transforms:offset="100" transforms:decades="4.5">
+          <data-type:parameter data-type:name="PE-A"/>
+        </transforms:log>
+      </Transformations>
+      <SampleNode name="PBMC_Healthy_Donor1.fcs" count="1000">
+        <Subpopulations>
+          <Population name="EllipsoidCells">
+            <Gate gating:id="fj_ell" eventsInside="1">
+              <gating:EllipsoidGate gating:id="fj_ell" gating:distance="1">
+                <gating:dimension><data-type:fcs-dimension data-type:name="FSC-A"/></gating:dimension>
+                <gating:dimension><data-type:fcs-dimension data-type:name="SSC-A"/></gating:dimension>
+                <gating:mean>
+                  <data-type:coordinate data-type:value="120000"/>
+                  <data-type:coordinate data-type:value="70000"/>
+                </gating:mean>
+                <gating:foci>
+                  <gating:vertex>
+                    <data-type:coordinate data-type:value="160000"/>
+                    <data-type:coordinate data-type:value="70000"/>
+                  </gating:vertex>
+                  <gating:vertex>
+                    <data-type:coordinate data-type:value="80000"/>
+                    <data-type:coordinate data-type:value="70000"/>
+                  </gating:vertex>
+                </gating:foci>
+                <gating:edge>
+                  <gating:vertex>
+                    <data-type:coordinate data-type:value="170000"/>
+                    <data-type:coordinate data-type:value="70000"/>
+                  </gating:vertex>
+                  <gating:vertex>
+                    <data-type:coordinate data-type:value="120000"/>
+                    <data-type:coordinate data-type:value="100000"/>
+                  </gating:vertex>
+                </gating:edge>
+              </gating:EllipsoidGate>
+            </Gate>
+          </Population>
+          <Population name="NotHighFitc">
+            <Gate gating:id="fj_excl" eventsInside="0">
+              <gating:RectangleGate gating:id="fj_excl">
+                <gating:dimension gating:min="5000">
+                  <data-type:fcs-dimension data-type:name="FITC-A"/>
+                </gating:dimension>
+              </gating:RectangleGate>
+            </Gate>
+          </Population>
+        </Subpopulations>
+      </SampleNode>
+    </Sample>
+  </SampleList>
+</Workspace>`;
+
+    const parsedWsp = parseWsp(fjV10Wsp);
+    // Selects populated Sample 1 gates instead of empty Sample 0
+    expect(parsedWsp.gates.some((g) => g.id === 'fj_ell')).toBe(true);
+    expect(parsedWsp.groups?.length).toBe(1);
+    // Distinct spillover matrices with same XML id are disambiguated rather than overwritten
+    expect(parsedWsp.spilloverMatrices.length).toBe(2);
+    expect(parsedWsp.spilloverMatrices[0].spillover.matrix[0][1]).toBeCloseTo(0.05, 5);
+    expect(parsedWsp.spilloverMatrices[1].spillover.matrix[0][1]).toBeCloseTo(0.22, 5);
+    // Exact flin A = -min -> min = 1000, log offset=100 -> minDecade = 2
+    expect(parsedWsp.transforms['FSC-A']).toEqual({ type: 'linear', min: 1000, max: 262144 });
+    expect(parsedWsp.transforms['PE-A']).toEqual({ type: 'log10', minDecade: 2, maxDecade: 6.5 });
+
+    const evWsp = evaluateGateDag(ds, parsedWsp.gates);
+    // Verify FlowJo v10 <foci>/<edge> EllipsoidGate matches exact analytical ellipse ((x-120k)/50k)^2 + ((y-70k)/30k)^2 <= 1
+    const fscCol = ds.columns[ds.channels.findIndex((c) => c.name === 'FSC-A')];
+    const sscCol = ds.columns[ds.channels.findIndex((c) => c.name === 'SSC-A')];
+    let exactEll = 0;
+    for (let i = 0; i < ds.eventCount; i++) {
+      const nx = (fscCol[i] - 120000) / 50000;
+      const ny = (sscCol[i] - 70000) / 30000;
+      if (nx * nx + ny * ny <= 1) exactEll++;
+    }
+    expect(exactEll).toBeGreaterThan(50);
+    expect(evWsp.counts.get('fj_ell')).toBe(exactEll);
+    // eventsInside="0" gate equals exact complement of FITC-A >= 5000
+    let fitcGe5k = 0;
+    const fitcCol = ds.columns[ds.channels.findIndex((c) => c.name === 'FITC-A')];
+    for (let i = 0; i < ds.eventCount; i++) if (fitcCol[i] >= 5000) fitcGe5k++;
+    expect(evWsp.counts.get('fj_excl')).toBe(ds.eventCount - fitcGe5k);
+
+    // 2. Gating-ML 2.0 gating:transformation-ref + nested BooleanGate (A AND (NOT B))
+    const gmlRefXml = `<?xml version="1.0" encoding="UTF-8"?>
+<gating:Gating-ML xmlns:gating="http://www.isac-net.org/std/Gating-ML/v2.0/gating" xmlns:data-type="http://www.isac-net.org/std/Gating-ML/v2.0/datatypes" xmlns:transforms="http://www.isac-net.org/std/Gating-ML/v2.0/transformations">
+  <transforms:transformation transforms:id="tx_asinh5">
+    <transforms:fasinh transforms:T="10000" transforms:M="3.6001" transforms:A="0"/>
+  </transforms:transformation>
+  <gating:RectangleGate gating:id="g_a">
+    <gating:dimension gating:min="0.5" gating:transformation-ref="tx_asinh5">
+      <data-type:fcs-dimension data-type:name="FITC-A"/>
+    </gating:dimension>
+  </gating:RectangleGate>
+  <gating:RectangleGate gating:id="g_b">
+    <gating:dimension gating:min="5000">
+      <data-type:fcs-dimension data-type:name="PE-A"/>
+    </gating:dimension>
+  </gating:RectangleGate>
+  <gating:BooleanGate gating:id="g_nested">
+    <gating:and>
+      <gating:gateReference gating:ref="g_a"/>
+      <gating:not>
+        <gating:gateReference gating:ref="g_b"/>
+      </gating:not>
+    </gating:and>
+  </gating:BooleanGate>
+</gating:Gating-ML>`;
+    const parsedRef = parseGatingMl(gmlRefXml);
+    const ga = parsedRef.gates.find((g) => g.id === 'g_a')!;
+    expect(ga.coordinateSpace).toBe('display');
+    expect(ga.type === 'range' && ga.xTransform?.type).toBe('arcsinh');
+    const evRef = evaluateGateDag(ds, parsedRef.gates);
+    const nA = evRef.counts.get('g_a')!;
+    const nNested = evRef.counts.get('g_nested')!;
+    expect(nA).toBeGreaterThan(100);
+    expect(nNested).toBeLessThanOrEqual(nA);
+    expect(nNested).toBeGreaterThan(0);
+
+    // 3. Open-bounded +/-Infinity gates & Infinity conditionNumber roundtrip through .flowcyto.json
+    const ws = createEmptyWorkspace('Open Bounds Test');
+    ws.gates = [
+      {
+        id: 'open_rect',
+        name: 'Open Rect',
+        parentId: null,
+        type: 'rectangle',
+        xChannel: 'FITC-A',
+        yChannel: 'PE-A',
+        xMin: 2000,
+        xMax: Infinity,
+        yMin: -Infinity,
+        yMax: 50000,
+        coordinateSpace: 'raw',
+      },
+      {
+        id: 'open_range',
+        name: 'Open Range',
+        parentId: null,
+        type: 'range',
+        xChannel: 'FITC-A',
+        min: -Infinity,
+        max: 5000,
+        coordinateSpace: 'raw',
+      },
+    ];
+    ws.compensationMatrices = [
+      {
+        id: 'c_inf',
+        name: 'Ill-conditioned',
+        channels: ['FITC-A', 'PE-A'],
+        spillover: [
+          [1, 0.1],
+          [0.1, 1],
+        ],
+        inverse: [
+          [1.01, -0.101],
+          [-0.101, 1.01],
+        ],
+        conditionNumber: Infinity,
+        source: 'embedded',
+      },
+    ];
+    const wsJson = serializeWorkspaceJson(ws);
+    const reloaded = parseWorkspaceJson(wsJson);
+    const r0 = reloaded.gates[0];
+    const r1 = reloaded.gates[1];
+    expect(r0.type === 'rectangle' && r0.xMax).toBe(Infinity);
+    expect(r0.type === 'rectangle' && r0.yMin).toBe(-Infinity);
+    expect(r1.type === 'range' && r1.min).toBe(-Infinity);
+    expect(Number.isFinite(reloaded.compensationMatrices[0].conditionNumber)).toBe(true);
+    // Legacy JSON with `null` bounds also reloads cleanly into +/-Infinity
+    const legacyNullJson = wsJson.replace(/"Infinity"/g, 'null').replace(/"-Infinity"/g, 'null');
+    const reloadedLegacy = parseWorkspaceJson(legacyNullJson);
+    expect(reloadedLegacy.gates[0].type === 'rectangle' && reloadedLegacy.gates[0].xMax).toBe(Infinity);
+    expect(reloadedLegacy.gates[0].type === 'rectangle' && reloadedLegacy.gates[0].yMin).toBe(-Infinity);
+
+    // 4. Labeled TSV with empty corner cell & R-style CSV do NOT drop Channel 0
+    const tsvEmptyCorner = `\tFITC-A\tPE-A\tAPC-A\nFITC-A\t1\t0.15\t0.02\nPE-A\t0.04\t1\t0.08\nAPC-A\t0.01\t0.03\t1`;
+    const parsedTsv = parseCompensationMatrixText(tsvEmptyCorner);
+    expect(parsedTsv.channels).toEqual(['FITC-A', 'PE-A', 'APC-A']);
+    expect(parsedTsv.matrix).toHaveLength(3);
+    expect(parsedTsv.matrix[0]).toEqual([1, 0.15, 0.02]);
+
+    const rStyleCsv = `FITC-A,PE-A\nFITC-A,1,0.12\nPE-A,0.03,1`;
+    const parsedRCsv = parseCompensationMatrixText(rStyleCsv);
+    expect(parsedRCsv.channels).toEqual(['FITC-A', 'PE-A']);
+    expect(parsedRCsv.matrix[0]).toEqual([1, 0.12]);
   });
 });

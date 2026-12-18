@@ -21,11 +21,28 @@ export interface QcOptions {
   channels?: string[];
 }
 
+export type DetailedQcResult = QcResult & {
+  /** Whether a Time / HDR-T channel with finite values was present. */
+  hasTimeChannel: boolean;
+  /** Whether flow-rate stability was actually evaluated (false if Time is missing, constant, coarse, or n < 50). */
+  flowRateAssessed: boolean;
+  /** Physical unit of flowRate denominator ('seconds' when $TIMESTEP > 0, 'raw_ticks', or 'event_index'). */
+  timeUnit: 'seconds' | 'raw_ticks' | 'event_index';
+  /** $TIMESTEP seconds-per-tick keyword value when present and > 0. */
+  timestep?: number;
+  /** True if Time values were out of chronological order and had to be sorted. */
+  nonMonotonicTime: boolean;
+  /** Diagnostic warnings (missing/constant/coarse Time, low event count, etc.). */
+  warnings: string[];
+};
+
+const TIME_CHANNEL_RE = /^(?:time|hdr-?t)$/i;
+
 const ACQUISITION_COUNTER_RE =
-  /^(time|event[\s_-]*#|event[\s_-]*num(?:ber)?|event[\s_-]*id|index|sample[\s_-]*id)$/i;
+  /^(time|hdr-?t|event[\s_-]*#|event[\s_-]*num(?:ber)?|event[\s_-]*id|index|sample[\s_-]*id)$/i;
 
 const NON_SIGNAL_QC_RE =
-  /^(time|fsc|ssc|fs|ss|event[\s_-]*length|event[\s_-]*#|event[\s_-]*num(?:ber)?|event[\s_-]*id|index|sample[\s_-]*id|center|offset|width|residual)/i;
+  /^(time|hdr-?t|fsc|ssc|fs|ss|event[\s_-]*length|event[\s_-]*#|event[\s_-]*num(?:ber)?|event[\s_-]*id|index|sample[\s_-]*id|center|offset|width|residual|cluster_)/i;
 
 /**
  * Detect strictly or near-monotonically increasing acquisition counter columns
@@ -84,17 +101,19 @@ function mad(arr: Float64Array, med: number): number {
  * 3. Signal stability across channels via bin upper-quantile/median MAD drift detection
  * 4. Per-event margin saturation detection
  */
-export function runTimeSeriesQc(dataset: FcsDataset, options: QcOptions = {}): QcResult {
+export function runTimeSeriesQc(dataset: FcsDataset, options: QcOptions = {}): DetailedQcResult {
   const n = dataset.eventCount;
   const minGoodFraction = options.minGoodFraction ?? 0.85;
   const flowRateZThreshold = options.flowRateZThreshold ?? 3.5;
   const signalDriftZThreshold = options.signalDriftZThreshold ?? 4.0;
   const checkMargins = options.checkMargins ?? true;
+  const warnings: string[] = [];
 
   const mask = new Uint8Array(n);
   mask.fill(1);
 
   if (n === 0) {
+    warnings.push('Dataset contains 0 events; time-series QC was not assessed.');
     return {
       sampleName: dataset.sampleName,
       totalEvents: 0,
@@ -109,16 +128,30 @@ export function runTimeSeriesQc(dataset: FcsDataset, options: QcOptions = {}): Q
       anomalousIntervals: [],
       bins: [],
       flaggedChannels: [],
+      hasTimeChannel: false,
+      flowRateAssessed: false,
+      timeUnit: 'event_index',
+      nonMonotonicTime: false,
+      warnings,
     };
   }
 
-  // Locate Time channel or synthesize monotonic acquisition time
-  const timeIdx = dataset.channels.findIndex((c) => /^time$/i.test(c.name));
+  // Locate Time / HDR-T channel or synthesize monotonic acquisition index
+  const timeIdx = dataset.channels.findIndex((c) => TIME_CHANNEL_RE.test(c.name.trim()));
+  const hasTimeChannel = timeIdx >= 0;
+  const hasValidTimestep =
+    hasTimeChannel &&
+    typeof dataset.timestep === 'number' &&
+    Number.isFinite(dataset.timestep) &&
+    dataset.timestep > 0;
+  const timestep = hasValidTimestep ? dataset.timestep : undefined;
   let timeCol: Float32Array;
   let globalTMin = Infinity;
   let globalTMax = -Infinity;
   let hasFiniteTime = false;
   let isTimeSorted = true;
+  let nonMonotonicTime = false;
+  let nonFiniteTimeCount = 0;
 
   if (timeIdx >= 0) {
     const rawTime = dataset.columns[timeIdx];
@@ -130,16 +163,28 @@ export function runTimeSeriesQc(dataset: FcsDataset, options: QcOptions = {}): Q
         hasFiniteTime = true;
         if (t < globalTMin) globalTMin = t;
         if (t > globalTMax) globalTMax = t;
-        if (sawNonFinite || t < prevFinite) isTimeSorted = false;
+        if (t < prevFinite) {
+          isTimeSorted = false;
+          nonMonotonicTime = true;
+        } else if (sawNonFinite) {
+          isTimeSorted = false;
+        }
         prevFinite = t;
       } else {
         sawNonFinite = true;
+        nonFiniteTimeCount++;
       }
     }
     if (hasFiniteTime) {
       timeCol = rawTime;
+      if (nonMonotonicTime) {
+        warnings.push('Time channel is non-monotonic; events were sorted chronologically by Time before binning.');
+      }
+      if (nonFiniteTimeCount > 0) {
+        warnings.push(`Time channel contains ${nonFiniteTimeCount} non-finite timestamp(s); excluded from flow-rate estimation.`);
+      }
     } else {
-      // All-NaN / non-finite Time channel: fall back to synthetic monotonic index
+      warnings.push('Time channel contains no finite timestamps; flow-rate stability was not assessed.');
       timeCol = new Float32Array(n);
       for (let i = 0; i < n; i++) timeCol[i] = i;
       globalTMin = 0;
@@ -147,11 +192,11 @@ export function runTimeSeriesQc(dataset: FcsDataset, options: QcOptions = {}): Q
       isTimeSorted = true;
     }
   } else {
+    warnings.push('No Time channel present; flow-rate stability was not assessed (signal stability evaluated along event order).');
     timeCol = new Float32Array(n);
     for (let i = 0; i < n; i++) timeCol[i] = i;
     globalTMin = 0;
     globalTMax = Math.max(0, n - 1);
-    hasFiniteTime = true;
     isTimeSorted = true;
   }
 
@@ -170,7 +215,33 @@ export function runTimeSeriesQc(dataset: FcsDataset, options: QcOptions = {}): Q
       return a - b;
     });
   }
-  const hasVaryingTime = Number.isFinite(globalTMin) && Number.isFinite(globalTMax) && globalTMax > globalTMin;
+  const hasRealVaryingTime =
+    hasTimeChannel &&
+    hasFiniteTime &&
+    Number.isFinite(globalTMin) &&
+    Number.isFinite(globalTMax) &&
+    globalTMax > globalTMin;
+
+  if (hasTimeChannel && hasFiniteTime && !hasRealVaryingTime) {
+    warnings.push('Time channel is constant (zero elapsed duration); flow-rate stability was not assessed.');
+  }
+
+  // Estimate smallest positive Time clock step (tick quantum) to detect coarse integer-second clocks
+  let tickQuantum = 0;
+  if (hasRealVaryingTime && n >= 2) {
+    let minPosDelta = Infinity;
+    const stride = n > 5000 ? Math.floor(n / 5000) : 1;
+    let prevT = timeCol[order[0]];
+    for (let i = stride; i < n; i += stride) {
+      const curT = timeCol[order[i]];
+      if (Number.isFinite(curT) && Number.isFinite(prevT)) {
+        const delta = curT - prevT;
+        if (delta > 0 && delta < minPosDelta) minPosDelta = delta;
+      }
+      if (Number.isFinite(curT)) prevT = curT;
+    }
+    if (Number.isFinite(minPosDelta)) tickQuantum = minPosDelta;
+  }
 
   // Pre-detect monotonic acquisition counter columns so they are excluded from both signal-drift & margin QC
   const monotonicFlags = dataset.channels.map((ch, i) =>
@@ -194,15 +265,16 @@ export function runTimeSeriesQc(dataset: FcsDataset, options: QcOptions = {}): Q
     }
   }
 
-  // 1. Margin event check (events pegged at upper ceiling or negative scatter)
+  // 1. Margin event check (events pegged at upper ADC ceiling or negative scatter; skip upper ADC ceiling on CyTOF)
   const marginMask = new Uint8Array(n);
   let marginEvents = 0;
+  const checkUpperMargin = dataset.modality !== 'cytof';
   if (checkMargins) {
     for (let c = 0; c < dataset.channels.length; c++) {
       const ch = dataset.channels[c];
-      if (/^time$/i.test(ch.name) || monotonicFlags[c]) continue;
+      if (TIME_CHANNEL_RE.test(ch.name.trim()) || monotonicFlags[c]) continue;
       const col = dataset.columns[c];
-      const hasValidRange = Number.isFinite(ch.range) && ch.range > 0;
+      const hasValidRange = checkUpperMargin && Number.isFinite(ch.range) && ch.range > 0;
       const upperMargin = hasValidRange ? ch.range * 0.999 : Infinity;
       const isScatter = /^(FSC|SSC|FS|SS)/i.test(ch.name);
       for (let e = 0; e < n; e++) {
@@ -218,16 +290,28 @@ export function runTimeSeriesQc(dataset: FcsDataset, options: QcOptions = {}): Q
     }
   }
 
-  // 2. Partition acquisition into equal-event bins (guarantee >= 1 event per bin even for n < 10)
-  const defaultBins = n < 10 ? 1 : Math.max(10, Math.min(80, Math.floor(n / 150)));
+  // 2. Partition acquisition into equal-event bins without over-fragmenting small files
+  const defaultBins =
+    n < 50
+      ? 1
+      : n < 500
+        ? Math.max(2, Math.min(10, Math.floor(n / 50)))
+        : n < 1500
+          ? Math.max(5, Math.min(10, Math.floor(n / 100)))
+          : Math.max(10, Math.min(80, Math.floor(n / 150)));
+  if (n < 50 && options.numBins === undefined) {
+    warnings.push(`Too few events (${n} < 50) for multi-bin time-series drift/flow-rate QC.`);
+  }
   const requestedBins = options.numBins ?? defaultBins;
   const numBins = Math.max(1, Math.min(n, Math.floor(Number.isFinite(requestedBins) ? requestedBins : defaultBins)));
   const binStarts = new Int32Array(numBins);
   const binEnds = new Int32Array(numBins);
   const binFlowRates = new Float64Array(numBins);
+  const binSpans = new Float64Array(numBins);
   const binStartTimes = new Float64Array(numBins);
   const binEndTimes = new Float64Array(numBins);
   const binMarginFracs = new Float64Array(numBins);
+  const timeScaleSec = timestep ?? 1;
 
   for (let b = 0; b < numBins; b++) {
     const start = Math.floor((b * n) / numBins);
@@ -253,34 +337,58 @@ export function runTimeSeriesQc(dataset: FcsDataset, options: QcOptions = {}): Q
     if (finiteTimeCount > 0) {
       binStartTimes[b] = tMin;
       binEndTimes[b] = tMax;
-      if (hasVaryingTime) {
-        const dt = Math.max(1e-6, tMax - tMin);
-        binFlowRates[b] = count / dt;
+      const rawSpan = tMax - tMin;
+      binSpans[b] = finiteTimeCount >= 2 ? rawSpan : Number.NaN;
+      if (hasRealVaryingTime && finiteTimeCount >= 2 && rawSpan > 0) {
+        // Correct k/(k-1) inter-event interval bias so unequal bin sizes do not distort flow rate
+        const unbiasedDt = ((rawSpan * finiteTimeCount) / (finiteTimeCount - 1)) * timeScaleSec;
+        binFlowRates[b] = finiteTimeCount / Math.max(1e-9, unbiasedDt);
       } else {
-        binFlowRates[b] = 0;
+        binFlowRates[b] = Number.NaN;
       }
     } else {
       binStartTimes[b] = start;
       binEndTimes[b] = Math.max(start, end - 1);
+      binSpans[b] = Number.NaN;
       binFlowRates[b] = Number.NaN;
     }
     binMarginFracs[b] = mCount / count;
   }
 
-  // Robust flow-rate MAD z-score (skip when Time is constant or single-bin)
+  // Check if Time clock is coarsely quantized relative to bin span (e.g., integer seconds with many bins per second)
+  const medBinSpan = median(binSpans);
+  const isCoarseClock =
+    hasRealVaryingTime &&
+    numBins >= 2 &&
+    tickQuantum > 0 &&
+    medBinSpan < 2 * tickQuantum;
+  if (isCoarseClock) {
+    warnings.push(
+      `Time channel resolution (step ≈ ${tickQuantum}) is too coarse for bin duration (median span ${medBinSpan.toFixed(2)}); flow-rate stability was skipped.`,
+    );
+  }
+
+  // Robust flow-rate MAD z-score (skip when Time is missing, constant, coarse-quantized, or single-bin)
+  const flowRateAssessed = hasRealVaryingTime && !isCoarseClock && numBins >= 2 && n >= 10;
   const flowRateZs = new Float64Array(numBins);
-  if (hasVaryingTime && numBins >= 2) {
-    const medRate = median(binFlowRates);
-    const madRate = mad(binFlowRates, medRate);
-    // Floor scale to 2% of median rate so perfectly uniform synthetic time doesn't divide by 0
-    const rateScale = Math.max(1.4826 * madRate, Math.abs(medRate) * 0.02, 1e-9);
+  if (flowRateAssessed) {
+    let finiteRateBins = 0;
     for (let b = 0; b < numBins; b++) {
-      const rate = binFlowRates[b];
-      flowRateZs[b] = Number.isFinite(rate) ? Math.abs(rate - medRate) / rateScale : 0;
+      if (Number.isFinite(binFlowRates[b])) finiteRateBins++;
+    }
+    if (finiteRateBins >= 2) {
+      const medRate = median(binFlowRates);
+      const madRate = mad(binFlowRates, medRate);
+      // Floor scale to 2% of median rate so perfectly uniform synthetic time doesn't divide by 0
+      const rateScale = Math.max(1.4826 * madRate, Math.abs(medRate) * 0.02, 1e-9);
+      for (let b = 0; b < numBins; b++) {
+        const rate = binFlowRates[b];
+        flowRateZs[b] = Number.isFinite(rate) ? Math.abs(rate - medRate) / rateScale : 0;
+      }
     }
   }
   for (let b = 0; b < numBins; b++) {
-    if (!Number.isFinite(binFlowRates[b])) binFlowRates[b] = 0;
+    if (!flowRateAssessed || !Number.isFinite(binFlowRates[b])) binFlowRates[b] = 0;
   }
 
   // 3. Per-channel signal drift in stabilized display space (Logicle/Arcsinh/Linear).
@@ -289,36 +397,38 @@ export function runTimeSeriesQc(dataset: FcsDataset, options: QcOptions = {}): Q
   const maxSignalZs = new Float64Array(numBins);
   const flaggedChannelSet = new Set<string>();
 
-  for (const chIdx of monitoredIndices) {
-    const ch = dataset.channels[chIdx];
-    const tx = defaultTransformForChannel(ch, dataset.modality);
-    const col = transformColumn(dataset.columns[chIdx], tx);
+  if (numBins >= 2) {
+    for (const chIdx of monitoredIndices) {
+      const ch = dataset.channels[chIdx];
+      const tx = defaultTransformForChannel(ch, dataset.modality);
+      const col = transformColumn(dataset.columns[chIdx], tx);
 
-    const binMean = new Float64Array(numBins);
-    for (let b = 0; b < numBins; b++) {
-      const start = binStarts[b];
-      const end = binEnds[b];
-      let sum = 0;
-      let valid = 0;
-      for (let e = start; e < end; e++) {
-        const v = col[order[e]];
-        if (Number.isFinite(v)) {
-          sum += v;
-          valid++;
+      const binMean = new Float64Array(numBins);
+      for (let b = 0; b < numBins; b++) {
+        const start = binStarts[b];
+        const end = binEnds[b];
+        let sum = 0;
+        let valid = 0;
+        for (let e = start; e < end; e++) {
+          const v = col[order[e]];
+          if (Number.isFinite(v)) {
+            sum += v;
+            valid++;
+          }
         }
+        binMean[b] = valid > 0 ? sum / valid : Number.NaN;
       }
-      binMean[b] = valid > 0 ? sum / valid : Number.NaN;
-    }
 
-    const medMean = median(binMean);
-    const scaleMean = Math.max(1.4826 * mad(binMean, medMean), 0.015);
+      const medMean = median(binMean);
+      const scaleMean = Math.max(1.4826 * mad(binMean, medMean), 0.015);
 
-    for (let b = 0; b < numBins; b++) {
-      if (!Number.isFinite(binMean[b])) continue;
-      const z = Math.abs(binMean[b] - medMean) / scaleMean;
-      if (z > maxSignalZs[b]) maxSignalZs[b] = z;
-      if (z > signalDriftZThreshold) {
-        flaggedChannelSet.add(ch.name);
+      for (let b = 0; b < numBins; b++) {
+        if (!Number.isFinite(binMean[b])) continue;
+        const z = Math.abs(binMean[b] - medMean) / scaleMean;
+        if (z > maxSignalZs[b]) maxSignalZs[b] = z;
+        if (z > signalDriftZThreshold) {
+          flaggedChannelSet.add(ch.name);
+        }
       }
     }
   }
@@ -412,5 +522,11 @@ export function runTimeSeriesQc(dataset: FcsDataset, options: QcOptions = {}): Q
     anomalousIntervals,
     bins,
     flaggedChannels: [...flaggedChannelSet],
+    hasTimeChannel: hasTimeChannel && hasFiniteTime,
+    flowRateAssessed,
+    timeUnit: hasValidTimestep ? 'seconds' : hasTimeChannel && hasFiniteTime ? 'raw_ticks' : 'event_index',
+    timestep,
+    nonMonotonicTime,
+    warnings,
   };
 }

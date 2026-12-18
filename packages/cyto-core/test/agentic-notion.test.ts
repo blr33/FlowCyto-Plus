@@ -265,4 +265,163 @@ describe('Notion integration & Agentic scientific tools', () => {
     expect(toolNotion.markdown).toContain('# Study Export');
     expect(toolNotion.blocks.length).toBeGreaterThan(3);
   });
+
+  it('prevents double-compensation, propagates QC rootMask into compareSamples, refuses arbitrary 50/50 cohort splits, skips sample-local Cluster_* gates cleanly, aggregates FMO quadrants, and blocks fabricated SSM', () => {
+    const pbmc = generatePbmcStarterBundle(1200);
+    const rawHealthy = parseFcs(pbmc.files['PBMC_Healthy_Donor1.fcs']);
+    const rawStim = parseFcs(pbmc.files['PBMC_Stimulated_Donor1.fcs']);
+    const rawFmo = parseFcs(pbmc.files['FMO_CCR7_BV605.fcs']);
+    const matrix = buildCompensationMatrix(rawHealthy.spillover!);
+    const preCompHealthy = applyCompensation(rawHealthy, matrix);
+    const preCompStim = applyCompensation(rawStim, matrix);
+
+    // 1. Double-compensation prevention: pre-compensated dataset + active workspace matrix must NOT compensate twice!
+    const wsRaw = createEmptyWorkspace('Raw Study');
+    const resRaw = analyzeStudy({
+      datasets: new Map([['healthy_1', rawHealthy]]),
+      workspace: wsRaw,
+      runComparison: false,
+      excludeQc: false,
+    });
+
+    const wsPre = createEmptyWorkspace('Pre-Comp Study');
+    wsPre.compensationMatrices = [matrix];
+    wsPre.gates = wsRaw.gates;
+    const resPre = analyzeStudy({
+      datasets: new Map([['healthy_1', preCompHealthy]]),
+      workspace: wsPre,
+      runComparison: false,
+      excludeQc: false,
+    });
+    const rawT = resRaw.populationStats.find((s) => s.gateId === 'ai_t_cells')!;
+    const preT = resPre.populationStats.find((s) => s.gateId === 'ai_t_cells')!;
+    expect(preT.count).toBe(rawT.count);
+    expect(preT.channels['FITC-A'].mean).toBeCloseTo(rawT.channels['FITC-A'].mean, 2);
+    expect(resPre.warnings?.some((w) => /double-compensation/i.test(w))).toBe(true);
+
+    // 2. QC rootMask propagation parity between analyzeStudy hierarchy stats and compareSamples cohort means
+    const wsParity = createEmptyWorkspace('QC Parity');
+    const resParity = analyzeStudy({
+      datasets: new Map([
+        ['healthy_1', rawHealthy],
+        ['stim_1', rawStim],
+        ['fmo_ccr7', rawFmo],
+      ]),
+      workspace: wsParity,
+      excludeQc: true,
+    });
+    expect(resParity.comparison).toBeDefined();
+    expect(resParity.comparison?.qcExcluded).toBe(true);
+    const primaryTStats = resParity.populationStats.find((s) => s.gateId === 'ai_t_cells')!;
+    const cmpTRow = resParity.comparison!.populations.find((p) => p.gateId === 'ai_t_cells')!;
+    expect(cmpTRow.baselineMeanPct).toBeCloseTo(primaryTStats.pctParent, 1);
+
+    // FMO check on CCR7 (BV605-A) aggregates both positive quadrants Q1 U Q2
+    expect(resParity.fmoChecks).toHaveLength(1);
+    expect(resParity.fmoChecks[0].gateId).toBe('__fmo_pos_BV605-A');
+
+    // 3. NEVER silently fall back to an arbitrary 50/50 split on unlabeled replicates or zero-match patterns
+    const wsUnlabeled = createEmptyWorkspace('Replicates Only');
+    const rep1 = { ...rawHealthy, sampleName: 'Donor1_TubeA.fcs', keywords: { ...rawHealthy.keywords, $SRC: 'Donor 1' } };
+    const rep2 = { ...rawHealthy, sampleName: 'Donor2_TubeA.fcs', keywords: { ...rawHealthy.keywords, $SRC: 'Donor 2' } };
+    const rep3 = { ...rawHealthy, sampleName: 'Donor3_TubeA.fcs', keywords: { ...rawHealthy.keywords, $SRC: 'Donor 3' } };
+    const rep4 = { ...rawHealthy, sampleName: 'Donor4_TubeA.fcs', keywords: { ...rawHealthy.keywords, $SRC: 'Donor 4' } };
+    const resUnlabeled = analyzeStudy({
+      datasets: new Map([
+        ['donor_1', rep1],
+        ['donor_2', rep2],
+        ['donor_3', rep3],
+        ['donor_4', rep4],
+      ]),
+      workspace: wsUnlabeled,
+    });
+    expect(resUnlabeled.comparison).toBeUndefined();
+    expect(resUnlabeled.comparisonSkippedReason).toMatch(/50\/50/i);
+
+    const wsZeroMatch = createEmptyWorkspace('Zero Match Pattern');
+    const resZeroMatch = analyzeStudy({
+      datasets: new Map([
+        ['healthy_1', rawHealthy],
+        ['stim_1', rawStim],
+      ]),
+      workspace: wsZeroMatch,
+      baselinePattern: 'NON_EXISTENT_ARM',
+      treatmentPattern: 'stim',
+    });
+    expect(resZeroMatch.comparison).toBeUndefined();
+    expect(resZeroMatch.comparisonSkippedReason).toMatch(/matched 0 baseline/i);
+
+    expect(() =>
+      compareSamples({
+        samples: [
+          { id: 'healthy_1', dataset: preCompHealthy },
+          { id: 'stim_1', dataset: preCompStim },
+        ],
+        baselinePattern: 'NON_EXISTENT_ARM',
+        treatmentPattern: 'stim',
+        gates: wsParity.gates,
+      }),
+    ).toThrow(/refusing to fall back to an arbitrary 50\/50 split/i);
+
+    // 4. compareSamples gracefully skips promoted sample-local Cluster_* gates absent from other samples
+    const sample1WithCluster = {
+      ...preCompHealthy,
+      channels: [
+        ...preCompHealthy.channels,
+        {
+          index: preCompHealthy.channels.length + 1,
+          name: 'Cluster_FlowSOM_1',
+          stain: 'FlowSOM Cluster',
+          label: 'Cluster_FlowSOM_1',
+          range: 10,
+          bits: 32,
+          amplification: [0, 0] as [number, number],
+          gain: 1,
+          isScatterOrTime: false,
+        },
+      ],
+      columns: [...preCompHealthy.columns, new Float32Array(preCompHealthy.eventCount).fill(1)],
+    };
+    const gatesWithCluster = [
+      ...wsParity.gates,
+      {
+        id: 'promoted_cluster_1',
+        name: 'FlowSOM Cluster 1',
+        parentId: 'ai_singlets',
+        type: 'range' as const,
+        xChannel: 'Cluster_FlowSOM_1',
+        min: 0.5,
+        max: 1.5,
+        coordinateSpace: 'raw' as const,
+      },
+    ];
+    const cmpWithCluster = compareSamples({
+      baseline: [{ id: 'healthy_1', dataset: sample1WithCluster }],
+      treatment: [{ id: 'stim_1', dataset: preCompStim }],
+      gates: gatesWithCluster,
+      excludeQc: true,
+    });
+    expect(cmpWithCluster.skippedGateIds).toEqual(['promoted_cluster_1']);
+    expect(cmpWithCluster.populations.length).toBeGreaterThan(0);
+    expect(cmpWithCluster.warnings?.some((w) => w.includes('promoted_cluster_1'))).toBe(true);
+
+    // 5. diagnosePanel does NOT fabricate SSM from multicolor samples without single-stain controls, and integrates QC failures
+    const compNoSsm = { ...matrix, ssm: undefined };
+    const diagNoControls = diagnosePanel(preCompHealthy, {
+      comp: compNoSsm,
+      qc: {
+        passed: false,
+        goodEvents: 600,
+        totalEvents: 1200,
+        goodEventFraction: 0.5,
+        flaggedBinCount: 4,
+        totalBins: 8,
+        flaggedChannels: ['FITC-A'],
+      },
+    });
+    expect(diagNoControls.ssmHotspots).toEqual([]);
+    expect(diagNoControls.issues.some((i) => i.category === 'spreading')).toBe(false);
+    expect(diagNoControls.issues.some((i) => i.category === 'qc')).toBe(true);
+    expect(diagNoControls.status).toBe('fail');
+  });
 });

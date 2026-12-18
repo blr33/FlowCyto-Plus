@@ -1,12 +1,12 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { BUILTIN_GATING_TEMPLATES } from '@flowcyto/cyto-data';
-import type { MigrationSourceType } from '@flowcyto/cyto-core';
+import { resolveChannelIndex, type MigrationSourceType } from '@flowcyto/cyto-core';
 import { DesktopActions } from './DesktopActions';
 import { NotionModal } from './NotionModal';
 import { AgentHubModal } from './AgentHubModal';
-import { popout } from '../store/windowManager';
+import { getState, popout } from '../store/windowManager';
 import { fixtures, type Fixture } from '../store/model';
-import { FONT_PRESETS, tabs, useStudio, type Tab } from '../store/workspaceStore';
+import { FONT_PRESETS, MOD_KEY, tabs, useStudio, viewFor, type Tab } from '../store/workspaceStore';
 import { mergeGates } from '../store/gates';
 import { run } from '../store/compute';
 import { Icon, Modal, num } from './UI';
@@ -16,10 +16,15 @@ export function Overlays() {
     [query, set] = useState(''),
     [position, pick] = useState(0);
   const [source, setSource] = useState<MigrationSourceType>();
+  const isLocal = s.study.fixture === 'local';
+  useEffect(() => {
+    if (s.dialog !== 'migration') setSource(undefined);
+  }, [s.dialog]);
   const close = () => {
     s.setDialog(null);
     set('');
     pick(0);
+    setSource(undefined);
   };
   const actions: Array<{ section: string; label: string; hint?: string; run: () => void }> = [
     ...Object.entries(tabs).map(([k, v]) => ({
@@ -27,9 +32,17 @@ export function Overlays() {
       label: 'Go to ' + v,
       run: () => s.setTab(k as Tab),
     })),
-    { section: 'Actions', label: 'New Workspace / Open FCS Files', hint: '⌘O', run: () => s.openImport('replace') },
-    { section: 'Actions', label: 'Add Samples to Current Workspace', run: () => s.openImport('append') },
-    { section: 'Actions', label: 'Save Workspace (.flowcyto.json)', hint: '⌘S', run: s.saveWorkspaceFile },
+    { section: 'Actions', label: 'Quick Guide & Shortcuts', hint: '?', run: () => s.setDialog('guide') },
+    {
+      section: 'Actions',
+      label: 'New Workspace / Open FCS Files',
+      hint: MOD_KEY + 'O',
+      run: () => s.openImport('replace'),
+    },
+    ...(isLocal
+      ? [{ section: 'Actions', label: 'Add Samples to Current Workspace', run: () => s.openImport('append') }]
+      : []),
+    { section: 'Actions', label: 'Save Workspace (.flowcyto.json)', hint: MOD_KEY + 'S', run: s.saveWorkspaceFile },
     { section: 'Actions', label: 'Auto-Gate', run: s.propose },
     { section: 'Actions', label: 'Import / Migrate', run: () => s.openImport('replace') },
     { section: 'Actions', label: 'Swap X and Y axes', hint: 'X', run: s.swapAxes },
@@ -40,7 +53,7 @@ export function Overlays() {
             label: s.drilled ? 'Exit subset view' : 'Enter subset · ' + s.gate.name,
             run: () =>
               s.drilled
-                ? s.select(s.gate!.id, s.gates, s.view, false)
+                ? s.select(s.gate!.id, s.gates, viewFor(s.data, s.gate!), false)
                 : s.drillGate(s.gate!.id, true),
           },
         ]
@@ -54,7 +67,7 @@ export function Overlays() {
     {
       section: 'Actions',
       label: s.sidebarCollapsed ? 'Show Sidebar' : 'Hide Sidebar',
-      hint: '⌘\\',
+      hint: MOD_KEY + '\\',
       run: () => s.setSidebarCollapsed(!s.sidebarCollapsed),
     },
     { section: 'Actions', label: 'Apply gates to group', run: s.batch },
@@ -108,6 +121,7 @@ export function Overlays() {
         <input
           autoFocus
           type="search"
+          aria-label="Search commands"
           placeholder="Search actions, fonts, samples, gates, templates…"
           value={query}
           onChange={(e) => {
@@ -130,23 +144,29 @@ export function Overlays() {
             }
           }}
         />
-        <div className="list">
-          {filtered.map((item, i) => {
-            const showSection = i === 0 || filtered[i - 1].section !== item.section;
-            return (
-              <div key={item.section + ':' + item.label + ':' + i}>
-                {showSection && <div className="cmdSection">{item.section}</div>}
-                <button
-                  className={'flat ' + (position === i ? 'active' : '')}
-                  id={'cmd' + i}
-                  onClick={() => choose(i)}
-                >
-                  <span className="truncate">{item.label}</span>
-                  {item.hint && <kbd className="ml-auto">{item.hint}</kbd>}
-                </button>
-              </div>
-            );
-          })}
+        <div className="list" role="listbox" aria-label="Matching commands">
+          {filtered.length === 0 ? (
+            <p className="emptyState">No matching commands.</p>
+          ) : (
+            filtered.map((item, i) => {
+              const showSection = i === 0 || filtered[i - 1].section !== item.section;
+              return (
+                <div key={item.section + ':' + item.label + ':' + i}>
+                  {showSection && <div className="cmdSection">{item.section}</div>}
+                  <button
+                    className={'flat ' + (position === i ? 'active' : '')}
+                    id={'cmd' + i}
+                    role="option"
+                    aria-selected={position === i}
+                    onClick={() => choose(i)}
+                  >
+                    <span className="truncate">{item.label}</span>
+                    {item.hint && <kbd className="ml-auto">{item.hint}</kbd>}
+                  </button>
+                </div>
+              );
+            })
+          )}
         </div>
         <div className="cmdShortcuts muted">
           <span>V Select</span>
@@ -161,6 +181,7 @@ export function Overlays() {
       </Modal>
     );
   if (s.dialog === 'migration') {
+    const effectiveMode: 'replace' | 'append' = isLocal ? s.importMode : 'replace';
     const demoMeta: Record<Fixture, string> = {
       pbmc: '12 tubes · Compensation, FMO & full T/B/NK hierarchy',
       spectral: '16 detectors · OLS / WLS / NNLS spectral unmixing + AF',
@@ -170,13 +191,23 @@ export function Overlays() {
     };
     return (
       <Modal id="migration-modal" title="New Workspace & Open Data" close={close}>
-        <div className="importModeBar" role="tablist" aria-label="Import mode">
+        <div
+          className="importModeBar"
+          role="tablist"
+          aria-label="Import mode"
+          onKeyDown={(e) => {
+            if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && isLocal) {
+              e.preventDefault();
+              s.setImportMode(effectiveMode === 'replace' ? 'append' : 'replace');
+            }
+          }}
+        >
           <button
             type="button"
             role="tab"
-            aria-selected={s.importMode === 'replace'}
+            aria-selected={effectiveMode === 'replace'}
             data-testid="import-mode-replace"
-            className={s.importMode === 'replace' ? 'active' : ''}
+            className={effectiveMode === 'replace' ? 'active' : ''}
             onClick={() => s.setImportMode('replace')}
           >
             Start New Workspace
@@ -184,30 +215,49 @@ export function Overlays() {
           <button
             type="button"
             role="tab"
-            aria-selected={s.importMode === 'append'}
+            disabled={!isLocal}
+            aria-selected={effectiveMode === 'append'}
             data-testid="import-mode-append"
-            className={s.importMode === 'append' ? 'active' : ''}
-            onClick={() => s.setImportMode('append')}
+            title={
+              isLocal
+                ? 'Append more .fcs/.lmd files to your current local project'
+                : 'Switch to your own files first — starts a fresh local project'
+            }
+            className={effectiveMode === 'append' ? 'active' : ''}
+            onClick={() => {
+              if (isLocal) s.setImportMode('append');
+            }}
           >
             Add Samples to Current
           </button>
         </div>
+        {!isLocal && (
+          <p className="smallText">
+            Switch to your own files first — uploading below starts a fresh local project separate from demo data.
+          </p>
+        )}
         <p className="importLead">
-          {s.importMode === 'replace'
-            ? 'Load your own FCS/LMD/ACS files or open a saved FlowCyto (.flowcyto.json) or FlowJo (.wsp) workspace. Importing only a .wsp or matrix applies it to the current sample.'
-            : 'Append additional .fcs or .lmd files to your current study without losing existing samples or gates.'}
+          {effectiveMode === 'replace'
+            ? 'Load your own FCS/LMD/ACS files, or select a saved FlowCyto (.flowcyto.json) or FlowJo (.wsp) file together with its original .fcs files.'
+            : 'Append additional .fcs or .lmd files to your current local project without losing existing samples or gates.'}
         </p>
         <label
           className="drop"
+          onDragOver={(e) => {
+            if (e.dataTransfer?.types?.includes('Files')) {
+              e.preventDefault();
+              e.stopPropagation();
+            }
+          }}
           onDrop={(e) => {
             e.preventDefault();
             e.stopPropagation();
-            s.upload(e.dataTransfer.files, source, s.importMode);
+            if (e.dataTransfer.files.length) s.upload(e.dataTransfer.files, source, effectiveMode);
           }}
         >
           <Icon name="import" size={28} />
           <strong>
-            {s.importMode === 'replace'
+            {effectiveMode === 'replace'
               ? 'Drop files here or click to choose from computer'
               : 'Drop additional FCS/LMD files or click to browse'}
           </strong>
@@ -221,7 +271,7 @@ export function Overlays() {
             multiple
             accept=".fcs,.lmd,.acs,.wsp,.xml,.csv,.tsv,.mtx,.json,.flowcyto"
             onChange={(e) => {
-              if (e.target.files?.length) s.upload(e.target.files, source, s.importMode);
+              if (e.target.files?.length) s.upload(e.target.files, source, effectiveMode);
               e.target.value = '';
             }}
           />
@@ -272,30 +322,40 @@ export function Overlays() {
   }
   if (s.dialog === 'ai' && s.proposal) {
     const { proposals, check } = s.proposal;
+    const fmoChMeta = check
+      ? s.data.channels[resolveChannelIndex(s.data, check.channel)]
+      : undefined;
+    const fmoLabel = (fmoChMeta?.stain?.trim() || check?.channel || 'FMO') + ' FMO';
     return (
       <Modal id="proposal-modal" title="Proposed gates" close={close}>
         <p>Review core heuristic scores and estimated counts. Confidence is not a calibrated probability.</p>
         {check ? (
           <p className={check.passed && check.fmoTotalCount ? 'good' : 'warn'}>
-            CCR7 FMO · {check.fmoTotalCount ? (check.passed ? 'PASS' : 'WARN') : 'insufficient events'} ·{' '}
-            {check.fmoPositiveCount}/{check.fmoTotalCount} Q2 ({check.fmoLeakagePct}%) · limit{' '}
+            {fmoLabel} · {check.fmoTotalCount ? (check.passed ? 'PASS' : 'WARN') : 'insufficient events'} ·{' '}
+            {check.fmoPositiveCount}/{check.fmoTotalCount} ({check.fmoLeakagePct}%) · limit{' '}
             {check.maxAllowedPct}%
           </p>
         ) : (
           <p>FMO check unavailable for these proposals.</p>
         )}
         <div className="list">
-          {proposals.map((p) => (
-            <div className="proposal" key={p.gate.id}>
-              <div className="row spread">
-                <strong>{p.gate.name}</strong>
-                <code>
-                  {num(p.estimatedCount)} events · {num(p.confidence * 100)}% confidence
-                </code>
+          {proposals.length === 0 ? (
+            <p className="emptyState">
+              No automatic gate proposals matched this panel&apos;s channels. You can draw gates directly on the canvas.
+            </p>
+          ) : (
+            proposals.map((p) => (
+              <div className="proposal" key={p.gate.id}>
+                <div className="row spread">
+                  <strong>{p.gate.name}</strong>
+                  <code>
+                    {num(p.estimatedCount)} events · {num(p.confidence * 100)}% confidence
+                  </code>
+                </div>
+                <p>{p.rationale}</p>
               </div>
-              <p>{p.rationale}</p>
-            </div>
-          ))}
+            ))
+          )}
         </div>
         <button
           className="primary"
@@ -303,11 +363,13 @@ export function Overlays() {
           data-testid="accept-proposals"
           onClick={() =>
             s.task(async () => {
+              const originStudy = s.study;
               const merged = mergeGates(
                 s.gates,
                 proposals.map((p) => p.gate),
               );
               await run('validate', s.data, merged);
+              if (getState().study !== originStudy) return;
               s.commit(merged);
               s.select(s.gateId, merged);
               close();
@@ -322,6 +384,110 @@ export function Overlays() {
   }
   if (s.dialog === 'notion') return <NotionModal close={close} />;
   if (s.dialog === 'agent') return <AgentHubModal close={close} />;
+  if (s.dialog === 'guide') {
+    const mod = MOD_KEY;
+    return (
+      <Modal id="guide-modal" title="Quick Guide & Workflows" close={close}>
+        <p className="importLead">
+          Everything runs 100% locally on your computer — zero FCS data is ever uploaded. Here is where every core workflow lives:
+        </p>
+        <div className="guideGrid">
+          <div className="guideCard">
+            <strong>1. Load Data &amp; Workspaces</strong>
+            <span>
+              Click <b>Open / New</b> ({mod}O) or drag <code>.fcs</code>, <code>.lmd</code>, <code>.acs</code>, FlowJo <code>.wsp</code>, or <code>.flowcyto.json</code> anywhere. Use <b>+ Add</b> in Samples to append tubes, and <b>Save</b> ({mod}S) anytime.
+            </span>
+            <button
+              type="button"
+              className="flat guideJump"
+              onClick={() => s.openImport('replace')}
+            >
+              Open Workspace &amp; Data →
+            </button>
+          </div>
+          <div className="guideCard">
+            <strong>2. Gate, Drag &amp; Drill Down</strong>
+            <span>
+              Pick a tool (<code>P</code> Poly, <code>R</code> Rect, <code>E</code> Ellipse, <code>Q</code> Quad, <code>G</code> Range). Drag any gate by its body to move it, draw sibling gates on one plot, and <b>double-click</b> a gate (or click <b>Enter Subset</b>) to inspect its child population. Use <b>Inspect</b> to rename, recolor, tune Logicle/Arcsinh axes, or build Boolean gates.
+            </span>
+          </div>
+          <div className="guideCard">
+            <strong>3. Batch &amp; Compensation</strong>
+            <span>
+              Click <b>Apply Gates to Group</b> in the left sidebar to copy your gating tree to all biological samples. Open <b>Compensation</b> to edit spillover, auto-compute from single-stain controls, inspect SSM, or run spectral unmixing.
+            </span>
+            <button
+              type="button"
+              className="flat guideJump"
+              onClick={() => {
+                close();
+                s.setTab('compensation');
+              }}
+            >
+              Go to Compensation →
+            </button>
+          </div>
+          <div className="guideCard">
+            <strong>4. Publication Figures, Stats &amp; UMAP</strong>
+            <span>
+              Open <b>Layout</b> for multi-panel Illustrator-clean SVG, Vector PDF, or 300 DPI PNG at exact journal widths. Open <b>Stats &amp; Assays</b> for Prism <code>.pzfx</code>, FlowJo <code>.wsp</code>, R/Python scripts, and Notion ELN. Open <b>High-Dim</b> for PCA, UMAP, and FlowSOM.
+            </span>
+            <div className="row wrap" style={{ gap: 6 }}>
+              <button
+                type="button"
+                className="flat guideJump"
+                onClick={() => {
+                  close();
+                  s.setTab('layout');
+                }}
+              >
+                Open Layout →
+              </button>
+              <button
+                type="button"
+                className="flat guideJump"
+                onClick={() => {
+                  close();
+                  s.setTab('stats');
+                }}
+              >
+                Open Stats →
+              </button>
+            </div>
+          </div>
+          <div className="guideCard guideCardWide">
+            <strong>5. Offline Auto-Gate vs. Connect Your AI Subscription (MCP)</strong>
+            <span>
+              <b>Auto-Gate</b> runs 100% offline local heuristics (no cloud LLM) suited to standard immune panels. To use your existing Claude, Codex, or Cursor subscription on any custom panel, open <b>AI Agents · Bridge</b> in the bottom-right footer to configure the built-in 25-tool MCP server and live canvas sync.
+            </span>
+            <button
+              type="button"
+              className="flat guideJump"
+              onClick={() => s.setDialog('agent')}
+            >
+              Open AI Agent Hub (MCP) →
+            </button>
+          </div>
+        </div>
+        <div className="guideShortcuts">
+          <span><kbd>V</kbd> Select/Drag</span>
+          <span><kbd>P</kbd> Poly</span>
+          <span><kbd>R</kbd> Rect</span>
+          <span><kbd>E</kbd> Ellipse</span>
+          <span><kbd>Q</kbd> Quad</span>
+          <span><kbd>G</kbd> Range</span>
+          <span><kbd>X</kbd> Swap axes</span>
+          <span><kbd>Space</kbd> Peek parent</span>
+          <span><kbd>[</kbd> <kbd>]</kbd> Flip sample</span>
+          <span><kbd>{mod}Z</kbd> Undo</span>
+          <span><kbd>{mod}O</kbd> Open</span>
+          <span><kbd>{mod}S</kbd> Save</span>
+          <span><kbd>{mod}K</kbd> Commands</span>
+          <span><kbd>Z</kbd> Zen</span>
+        </div>
+      </Modal>
+    );
+  }
   return null;
 }
 function ResultTable({ rows }: { rows: Record<string, unknown>[] }) {
@@ -392,7 +558,7 @@ export function AiConsoleDrawer() {
         </button>
         <div className="row muted">
           <span>
-            {s.study.comp
+            {s.study.comp && s.data !== s.sample.raw
               ? 'Compensation applied'
               : s.study.model
                 ? s.study.model.method.toUpperCase() + ' unmixed'
@@ -410,7 +576,7 @@ export function AiConsoleDrawer() {
             onClick={() => s.setDialog('agent')}
           >
             <i className={s.connected ? 'online' : ''} />
-            Bridge {s.connected ? 'connected' : 'offline'}
+            AI Agents · Bridge {s.connected ? 'connected' : 'offline'}
           </button>
         </div>
       </div>
@@ -471,6 +637,7 @@ export function AiConsoleDrawer() {
             <Icon name="console" />
             <input
               autoFocus
+              aria-label="Bio/Cyto console command"
               data-testid="repl-input"
               onKeyDown={(e) => {
                 if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;

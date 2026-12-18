@@ -16,6 +16,7 @@ export function invertMatrix(matrix: readonly (readonly number[])[]): number[][]
   if (n === 0) {
     throw new Error('Cannot invert an empty matrix');
   }
+  let maxEntry = 0;
   const a: Float64Array[] = Array.from({ length: n }, (_, i) => {
     const srcRow = matrix[i];
     if (!srcRow || srcRow.length !== n) {
@@ -29,11 +30,18 @@ export function invertMatrix(matrix: readonly (readonly number[])[]): number[][]
       if (!Number.isFinite(val)) {
         throw new Error(`Matrix contains non-finite value (${val}) at [${i}, ${j}]`);
       }
+      const absV = Math.abs(val);
+      if (absV > maxEntry) maxEntry = absV;
       row[j] = val;
     }
     row[n + i] = 1;
     return row;
   });
+
+  if (maxEntry === 0) {
+    throw new Error('Matrix is singular (all entries are zero)');
+  }
+  const pivTol = 1e-12 * maxEntry;
 
   for (let col = 0; col < n; col++) {
     let pivotRow = col;
@@ -45,7 +53,7 @@ export function invertMatrix(matrix: readonly (readonly number[])[]): number[][]
         pivotRow = r;
       }
     }
-    if (!Number.isFinite(maxAbs) || maxAbs < 1e-12) {
+    if (!Number.isFinite(maxAbs) || maxAbs < pivTol) {
       throw new Error(`Matrix is singular or nearly singular at pivot column ${col}`);
     }
     if (pivotRow !== col) {
@@ -139,28 +147,83 @@ export function symmetricEigenvalues(mat: readonly (readonly number[])[]): numbe
   return Array.from({ length: n }, (_, i) => A[i][i]);
 }
 
-/** Compute exact 2-norm condition number sqrt(lambda_max(M^T M) / lambda_min(M^T M)). */
+/**
+ * Compute exact 2-norm condition number sigma_max(M) / sigma_min(M) via one-sided Hestenes Jacobi SVD
+ * directly on M (avoids squaring condition number in M^T M and handles arbitrary matrix scales cleanly).
+ */
 export function matrixConditionNumber(M: readonly (readonly number[])[]): number {
   const rows = M.length;
   const cols = M[0]?.length ?? 0;
   if (rows === 0 || cols === 0) return 1;
-  // Gram matrix G = M^T M (cols x cols)
-  const G: number[][] = Array.from({ length: cols }, () => new Array<number>(cols).fill(0));
-  for (let i = 0; i < cols; i++) {
-    for (let j = i; j < cols; j++) {
-      let sum = 0;
-      for (let r = 0; r < rows; r++) {
-        sum += M[r][i] * M[r][j];
-      }
-      G[i][j] = sum;
-      G[j][i] = sum;
+  if (rows < cols) return Infinity; // Underdetermined matrix cannot have full column rank
+
+  // Copy columns of M into V[0..cols-1] and validate shape & finiteness
+  const V: Float64Array[] = Array.from({ length: cols }, () => new Float64Array(rows));
+  for (let r = 0; r < rows; r++) {
+    const row = M[r];
+    if (!row || row.length !== cols) return Infinity;
+    for (let c = 0; c < cols; c++) {
+      const val = row[c];
+      if (!Number.isFinite(val)) return Infinity;
+      V[c][r] = val;
     }
   }
-  const eigs = symmetricEigenvalues(G);
-  const maxEig = Math.max(...eigs);
-  const minEig = Math.min(...eigs);
-  if (minEig <= 1e-15) return Infinity;
-  return Math.sqrt(maxEig / minEig);
+
+  if (cols === 1) {
+    let normSq = 0;
+    const v0 = V[0];
+    for (let r = 0; r < rows; r++) normSq += v0[r] * v0[r];
+    return normSq > 0 ? 1 : Infinity;
+  }
+
+  // One-sided Hestenes Jacobi orthogonalization of columns
+  for (let sweep = 0; sweep < 50; sweep++) {
+    let rotated = false;
+    for (let p = 0; p < cols - 1; p++) {
+      const vp = V[p];
+      for (let q = p + 1; q < cols; q++) {
+        const vq = V[q];
+        let a = 0;
+        let b = 0;
+        let cDot = 0;
+        for (let r = 0; r < rows; r++) {
+          const x = vp[r];
+          const y = vq[r];
+          a += x * x;
+          b += y * y;
+          cDot += x * y;
+        }
+        const denomScale = Math.sqrt(a * b);
+        if (!(denomScale > 0) || Math.abs(cDot) <= 1e-15 * denomScale) continue;
+
+        rotated = true;
+        const tau = (b - a) / (2 * cDot);
+        const t = tau >= 0 ? 1 / (tau + Math.hypot(1, tau)) : -1 / (-tau + Math.hypot(1, tau));
+        const cs = 1 / Math.hypot(1, t);
+        const sn = t * cs;
+        for (let r = 0; r < rows; r++) {
+          const x = vp[r];
+          const y = vq[r];
+          vp[r] = cs * x - sn * y;
+          vq[r] = sn * x + cs * y;
+        }
+      }
+    }
+    if (!rotated) break;
+  }
+
+  let maxSigma = 0;
+  let minSigma = Infinity;
+  for (let c = 0; c < cols; c++) {
+    let normSq = 0;
+    const vc = V[c];
+    for (let r = 0; r < rows; r++) normSq += vc[r] * vc[r];
+    const sigma = Math.sqrt(normSq);
+    if (sigma > maxSigma) maxSigma = sigma;
+    if (sigma < minSigma) minSigma = sigma;
+  }
+  if (!(maxSigma > 0) || minSigma <= 1e-14 * maxSigma) return Infinity;
+  return maxSigma / minSigma;
 }
 
 /** Build a CompensationMatrix object with precomputed inverse and condition number. */
@@ -169,6 +232,14 @@ export function buildCompensationMatrix(
   id = 'comp_matrix',
   name = 'Compensation Matrix',
 ): CompensationMatrix {
+  if (spill.channels.length !== spill.matrix.length) {
+    throw new Error(
+      `Spillover matrix dimension (${spill.matrix.length}) does not match channel count (${spill.channels.length})`,
+    );
+  }
+  if (new Set(spill.channels).size !== spill.channels.length) {
+    throw new Error('Spillover matrix contains duplicate channel names');
+  }
   const inverse = invertMatrix(spill.matrix);
   const conditionNumber = matrixConditionNumber(spill.matrix);
   return {
@@ -255,51 +326,115 @@ function trimmedOtsuThreshold(values: Float32Array): number {
 
 /**
  * Robustly split positive vs negative populations in single-stain / spectral controls
- * using Logicle display-space bimodal valley detection (immune to bright aggregate outliers).
+ * using Logicle display-space bimodal valley detection (immune to bright aggregate outliers
+ * and saturated margin spikes). Exposes `isBimodal` and `allValidIndices` so unimodal
+ * positive-only controls can cleanly pair with a universal unstained control.
  */
 function splitControlPositiveNegative(
   values: Float32Array,
   ch?: ChannelMeta,
   modality = 'conventional',
-): { posIndices: number[]; negIndices: number[] } {
-  const n = values.length;
+  mask?: Uint8Array | null,
+): {
+  posIndices: number[];
+  negIndices: number[];
+  allValidIndices: number[];
+  isBimodal: boolean;
+} {
+  const n = mask ? Math.min(values.length, mask.length) : values.length;
   const posIndices: number[] = [];
   const negIndices: number[] = [];
-  if (n === 0) return { posIndices, negIndices };
+  const allValidIndices: number[] = [];
+  if (n === 0) return { posIndices, negIndices, allValidIndices, isBimodal: false };
 
-  const p995 = quantileOf(values, 0.995);
-  const safeTop = Math.max(
-    ch && ch.range > 1000 ? ch.range : 262144,
-    Math.min(1e7, Number.isFinite(p995) && p995 > 0 ? p995 * 1.15 : 262144),
-  );
-  let tx: TransformSpec;
-  if (ch) {
-    const baseTx = defaultTransformForChannel(ch, modality);
-    tx = baseTx.type === 'logicle' ? { ...baseTx, T: safeTop } : { type: 'logicle', T: safeTop, W: 0.5, M: 4.5, A: 0 };
-  } else {
-    tx = { type: 'logicle', T: safeTop, W: 0.5, M: 4.5, A: 0 };
+  // Collect finite indices and optionally exclude saturated margin events (>= 0.999 * range)
+  // when sufficient unsaturated events remain.
+  const satLimit =
+    ch && Number.isFinite(ch.range) && ch.range > 0 ? ch.range * 0.999 : Infinity;
+  const finiteIndices: number[] = [];
+  const unsatIndices: number[] = [];
+  for (let e = 0; e < n; e++) {
+    if (mask && !mask[e]) continue;
+    const raw = values[e];
+    if (!Number.isFinite(raw)) continue;
+    finiteIndices.push(e);
+    if (raw < satLimit) unsatIndices.push(e);
+  }
+  const useUnsat = unsatIndices.length >= Math.max(20, Math.floor(finiteIndices.length * 0.2));
+  const chosen = useUnsat ? unsatIndices : finiteIndices;
+  for (let i = 0; i < chosen.length; i++) allValidIndices.push(chosen[i]);
+  if (allValidIndices.length === 0) {
+    return { posIndices, negIndices, allValidIndices, isBimodal: false };
   }
 
-  const txVals = transformColumn(values, tx);
-  const split = detectBimodalThreshold(values, null, tx);
-  const thresh = split.isBimodal ? split.threshold : trimmedOtsuThreshold(txVals);
+  const validMask = new Uint8Array(values.length);
+  const validValues = new Float32Array(allValidIndices.length);
+  for (let i = 0; i < allValidIndices.length; i++) {
+    const idx = allValidIndices[i];
+    validMask[idx] = 1;
+    validValues[i] = values[idx];
+  }
 
-  for (let e = 0; e < n; e++) {
-    const raw = values[e];
+  const p995 = quantileOf(validValues, 0.995);
+  const baseRange = ch && Number.isFinite(ch.range) && ch.range > 1000 ? ch.range : 262144;
+  const safeTop = Math.max(
+    baseRange,
+    Math.min(1e7, Number.isFinite(p995) && p995 > 0 ? p995 * 1.15 : baseRange),
+  );
+  const txBase = defaultTransformForChannel(
+    {
+      name: ch?.name ?? 'FL',
+      range: safeTop,
+      isScatterOrTime: false,
+      display: ch?.display,
+      amplification: ch?.amplification,
+    },
+    modality === 'cytof' ? 'conventional' : modality,
+  );
+  const tx: TransformSpec =
+    txBase.type === 'logicle' ? txBase : { type: 'logicle', T: safeTop, W: 0.5, M: 4.5, A: 0 };
+
+  const txVals = transformColumn(values, tx);
+  const split = detectBimodalThreshold(values, validMask, tx);
+  let thresh = split.threshold;
+  if (!split.isBimodal) {
+    const validTx = new Float32Array(allValidIndices.length);
+    for (let i = 0; i < allValidIndices.length; i++) {
+      validTx[i] = txVals[allValidIndices[i]];
+    }
+    thresh = trimmedOtsuThreshold(validTx);
+  }
+
+  for (let i = 0; i < allValidIndices.length; i++) {
+    const e = allValidIndices[i];
     const txVal = txVals[e];
-    if (!Number.isFinite(raw) || !Number.isFinite(txVal)) continue;
+    if (!Number.isFinite(txVal)) continue;
     if (txVal >= thresh) posIndices.push(e);
     else negIndices.push(e);
   }
-  return { posIndices, negIndices };
+  return { posIndices, negIndices, allValidIndices, isBimodal: split.isBimodal };
 }
 
 function getChannelIdx(ds: FcsDataset, name: string): number {
-  const idx = ds.channels.findIndex((c) => c.name === name);
-  if (idx < 0) {
-    throw new Error(`Channel "${name}" not found in "${ds.sampleName}"`);
+  let idx = ds.channels.findIndex((c) => c.name === name);
+  if (idx >= 0) return idx;
+  const stripped = name.replace(/^(?:FJ)?Comp-/i, '');
+  if (stripped !== name) {
+    idx = ds.channels.findIndex((c) => c.name === stripped);
+    if (idx >= 0) return idx;
   }
-  return idx;
+  const trimmed = name.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const oneBased = Number.parseInt(trimmed, 10) - 1;
+    if (oneBased >= 0 && oneBased < ds.channels.length) return oneBased;
+  }
+  throw new Error(`Channel "${name}" not found in "${ds.sampleName}"`);
+}
+
+function medianAtIndices(col: Float32Array, indices: readonly number[]): number {
+  const buf = new Float32Array(indices.length);
+  for (let i = 0; i < indices.length; i++) buf[i] = col[indices[i]];
+  return medianOf(buf);
 }
 
 /**
@@ -312,11 +447,21 @@ export function computeSpilloverFromControls(options: {
   channels?: string[];
   id?: string;
   name?: string;
+  negativeMode?: 'auto' | 'internal' | 'universal';
+  eventMasks?: Record<string, Uint8Array>;
 }): CompensationMatrix {
   const channels = options.channels ?? Object.keys(options.singleStains);
   const k = channels.length;
   if (k === 0) {
     throw new Error('computeSpilloverFromControls requires at least one channel');
+  }
+  if (new Set(channels).size !== k) {
+    throw new Error('computeSpilloverFromControls received duplicate channel names');
+  }
+
+  const negativeMode = options.negativeMode ?? 'auto';
+  if (negativeMode === 'universal' && !options.unstained) {
+    throw new Error('negativeMode "universal" requires an unstained control dataset');
   }
 
   // Optional unstained baseline medians per channel
@@ -340,40 +485,78 @@ export function computeSpilloverFromControls(options: {
     }
     const primaryIdx = getChannelIdx(ctrl, chName);
     const primaryCol = ctrl.columns[primaryIdx];
-    const { posIndices, negIndices } = splitControlPositiveNegative(
+    const splitRes = splitControlPositiveNegative(
       primaryCol,
       ctrl.channels[primaryIdx],
       ctrl.modality,
+      options.eventMasks?.[chName],
     );
 
-    // Fallback to upper/lower quartiles if control has poor split
-    if (posIndices.length < 10) {
-      const q75 = quantileOf(primaryCol, 0.75);
-      posIndices.length = 0;
-      for (let e = 0; e < ctrl.eventCount; e++) {
-        const v = primaryCol[e];
-        if (Number.isFinite(v) && v >= q75) posIndices.push(e);
+    let posIndices = splitRes.posIndices;
+    let negIndices = splitRes.negIndices;
+    const { allValidIndices, isBimodal } = splitRes;
+    const minNegCount = Math.max(20, Math.floor(allValidIndices.length * 0.02));
+
+    let useInternalNeg = false;
+    if (negativeMode === 'universal') {
+      useInternalNeg = false;
+      posIndices = allValidIndices;
+    } else if (negativeMode === 'internal') {
+      useInternalNeg = negIndices.length >= minNegCount;
+    } else {
+      // 'auto': trust internal negative only when control is genuinely bimodal and not shifted far above unstained
+      useInternalNeg = isBimodal && negIndices.length >= minNegCount;
+      if (useInternalNeg && options.unstained && posIndices.length >= 10) {
+        const internalNegMed = medianAtIndices(primaryCol, negIndices);
+        const internalPosMed = medianAtIndices(primaryCol, posIndices);
+        const unMed = unstainedMeds[i];
+        if (
+          internalPosMed > unMed + 500 &&
+          internalNegMed > unMed + 500 &&
+          internalNegMed - unMed > 0.25 * (internalPosMed - unMed)
+        ) {
+          useInternalNeg = false;
+        }
+      }
+      if (!useInternalNeg && options.unstained && allValidIndices.length > 0) {
+        // Unimodal positive-only control paired with universal unstained control: use all valid control events!
+        posIndices = allValidIndices;
       }
     }
 
-    const useInternalNeg = negIndices.length >= Math.max(20, ctrl.eventCount * 0.1);
-    const colIndices = channels.map((c) => getChannelIdx(ctrl, c));
+    // Disjoint upper/lower quartile fallback only when we don't have a valid positive set
+    if (posIndices.length < 10 && allValidIndices.length > 0) {
+      const validPrimary = new Float32Array(allValidIndices.length);
+      for (let u = 0; u < allValidIndices.length; u++) validPrimary[u] = primaryCol[allValidIndices[u]];
+      const q75 = quantileOf(validPrimary, 0.75);
+      const q25 = quantileOf(validPrimary, 0.25);
+      posIndices = [];
+      negIndices = [];
+      for (let u = 0; u < allValidIndices.length; u++) {
+        const e = allValidIndices[u];
+        const v = primaryCol[e];
+        if (v >= q75) posIndices.push(e);
+        else if (v <= q25) negIndices.push(e);
+      }
+      if (!options.unstained && negIndices.length >= 10) {
+        useInternalNeg = true;
+      }
+    }
 
+    const colIndices = channels.map((c) => getChannelIdx(ctrl, c));
     const posMed = new Float64Array(k);
     const negMed = new Float64Array(k);
 
     for (let j = 0; j < k; j++) {
       const col = ctrl.columns[colIndices[j]];
-      const posVals = new Float32Array(posIndices.length);
-      for (let p = 0; p < posIndices.length; p++) posVals[p] = col[posIndices[p]];
-      posMed[j] = medianOf(posVals);
+      posMed[j] = medianAtIndices(col, posIndices);
 
       if (useInternalNeg) {
-        const negVals = new Float32Array(negIndices.length);
-        for (let q = 0; q < negIndices.length; q++) negVals[q] = col[negIndices[q]];
-        negMed[j] = medianOf(negVals);
+        negMed[j] = medianAtIndices(col, negIndices);
       } else if (options.unstained) {
         negMed[j] = unstainedMeds[j];
+      } else if (negIndices.length >= 10) {
+        negMed[j] = medianAtIndices(col, negIndices);
       } else {
         negMed[j] = quantileOf(col, 0.1);
       }
@@ -396,7 +579,7 @@ export function computeSpilloverFromControls(options: {
             `Single-stain control for "${chName}" produced non-finite spillover ratio into "${channels[j]}"`,
           );
         }
-        spillover[i][j] = Math.max(-0.05, Math.min(5.0, rawRatio));
+        spillover[i][j] = Math.max(0, Math.min(5.0, rawRatio));
       }
     }
   }
@@ -408,6 +591,40 @@ export function computeSpilloverFromControls(options: {
   );
 }
 
+function isConsistentInverse(
+  S: readonly (readonly number[])[],
+  inv: readonly (readonly number[])[],
+): boolean {
+  const k = S.length;
+  if (inv.length !== k) return false;
+  let normS = 0;
+  let normInv = 0;
+  for (let i = 0; i < k; i++) {
+    if (!S[i] || S[i].length !== k || !inv[i] || inv[i].length !== k) return false;
+    let rS = 0;
+    let rI = 0;
+    for (let j = 0; j < k; j++) {
+      const sv = S[i][j];
+      const iv = inv[i][j];
+      if (!Number.isFinite(sv) || !Number.isFinite(iv)) return false;
+      rS += Math.abs(sv);
+      rI += Math.abs(iv);
+    }
+    if (rS > normS) normS = rS;
+    if (rI > normInv) normInv = rI;
+  }
+  const tol = 1e-3 * Math.max(1, normS * normInv);
+  for (let i = 0; i < k; i++) {
+    for (let j = 0; j < k; j++) {
+      let sum = 0;
+      for (let m = 0; m < k; m++) sum += S[i][m] * inv[m][j];
+      const target = i === j ? 1 : 0;
+      if (Math.abs(sum - target) > tol) return false;
+    }
+  }
+  return true;
+}
+
 /**
  * Apply fluorescence compensation (x = (S^{-1})^T y) across all events in an FcsDataset.
  * Operates strictly on columnar Float32Array buffers without mutating the input dataset.
@@ -417,11 +634,25 @@ export function applyCompensation(
   comp: CompensationMatrix | SpilloverMatrixData,
 ): FcsDataset {
   const channels = comp.channels;
-  const inv = 'inverse' in comp ? comp.inverse : invertMatrix(comp.matrix);
   const spillover = 'spillover' in comp ? comp.spillover : comp.matrix;
   const k = channels.length;
+  if (k === 0 || spillover.length !== k) {
+    throw new Error(
+      `Compensation matrix dimension (${spillover.length}) does not match channel count (${k})`,
+    );
+  }
+  if (new Set(channels).size !== k) {
+    throw new Error('Compensation matrix contains duplicate channel names');
+  }
+  const inv =
+    'inverse' in comp && isConsistentInverse(spillover, comp.inverse)
+      ? comp.inverse
+      : invertMatrix(spillover);
 
   const colIdx = channels.map((c) => getChannelIdx(dataset, c));
+  if (new Set(colIdx).size !== k) {
+    throw new Error('Compensation channels map to duplicate dataset columns');
+  }
   const n = dataset.eventCount;
 
   // Clone columns array; allocate fresh Float32Arrays for compensated channels
@@ -478,46 +709,90 @@ export function applyCompensation(
 }
 
 /**
- * Compute Roederer's Spillover Spreading Matrix (SSM) on compensated single-stain controls
+ * Compute Nguyen/Roederer (2013) Spillover Spreading Matrix (SSM) on compensated single-stain controls
  * or a compensated dataset: SSM[i][j] = sqrt(max(0, σ_pos(j)^2 - σ_neg(j)^2)) / sqrt(ΔF_i).
+ * Uses bimodal positive/negative separation (with optional universal unstained control) and leaves
+ * rows at 0 whenever ΔF_i <= 0 instead of clamping ΔF_i to 1.
  */
 export function computeSpilloverSpreadingMatrix(
   datasetOrControls: FcsDataset | Record<string, FcsDataset>,
   comp: CompensationMatrix,
+  options?: { unstained?: FcsDataset; negativeMode?: 'auto' | 'internal' | 'universal' },
 ): number[][] {
   const channels = comp.channels;
   const k = channels.length;
   const ssm: number[][] = Array.from({ length: k }, () => new Array<number>(k).fill(0));
   const isSingleDataset = 'columns' in datasetOrControls;
+  const expectedSpillStr = formatSpilloverKeyword({
+    channels: [...channels],
+    matrix: comp.spillover.map((r) => [...r]),
+    sourceKeyword: '$SPILLOVER',
+  });
+
+  const ensureCompensated = (rawDs: FcsDataset): FcsDataset => {
+    const flagged = rawDs.keywords?.FLOWCYTO_COMPENSATED?.toLowerCase() === 'true';
+    const applied = rawDs.keywords?.FLOWCYTO_APPLIED_SPILLOVER;
+    if (flagged && (!applied || applied === expectedSpillStr)) {
+      return rawDs;
+    }
+    return applyCompensation(rawDs, comp);
+  };
+
+  // Hoist single-dataset compensation outside the channel loop (avoids k redundant passes)
+  const sharedCompDs = isSingleDataset ? ensureCompensated(datasetOrControls as FcsDataset) : null;
+  const compUnstained = options?.unstained ? ensureCompensated(options.unstained) : null;
+  const negativeMode = options?.negativeMode ?? 'auto';
 
   for (let i = 0; i < k; i++) {
-    const rawDs = isSingleDataset
-      ? (datasetOrControls as FcsDataset)
-      : (datasetOrControls as Record<string, FcsDataset>)[channels[i]];
-    if (!rawDs) continue;
-    const alreadyCompensated =
-      rawDs.keywords?.FLOWCYTO_COMPENSATED?.toLowerCase() === 'true';
-    const ds = alreadyCompensated ? rawDs : applyCompensation(rawDs, comp);
+    const ds = sharedCompDs
+      ? sharedCompDs
+      : (() => {
+          const rawDs = (datasetOrControls as Record<string, FcsDataset>)[channels[i]];
+          return rawDs ? ensureCompensated(rawDs) : null;
+        })();
+    if (!ds) continue;
+
     const pIdx = getChannelIdx(ds, channels[i]);
     const pCol = ds.columns[pIdx];
-    const q80 = quantileOf(pCol, 0.8);
-    const q20 = quantileOf(pCol, 0.2);
+    const split = splitControlPositiveNegative(pCol, ds.channels[pIdx], ds.modality);
 
-    const posIdx: number[] = [];
-    const negIdx: number[] = [];
-    for (let e = 0; e < ds.eventCount; e++) {
-      const v = pCol[e];
-      if (!Number.isFinite(v)) continue;
-      if (v >= q80) posIdx.push(e);
-      else if (v <= q20) negIdx.push(e);
+    let useUnstainedNeg = false;
+    let posIdx = split.posIndices;
+    let negIdx = split.negIndices;
+
+    if (compUnstained && (negativeMode === 'universal' || (!split.isBimodal && negativeMode !== 'internal'))) {
+      useUnstainedNeg = true;
+      posIdx = split.allValidIndices;
+    } else if (split.isBimodal && posIdx.length >= 10 && negIdx.length >= 10) {
+      // Exact bimodal separation per Nguyen et al. (2013)
+    } else if (posIdx.length < 10 || negIdx.length < 10) {
+      // Disjoint quartile fallback if Otsu split was too skewed
+      const validP = new Float32Array(split.allValidIndices.length);
+      for (let u = 0; u < split.allValidIndices.length; u++) validP[u] = pCol[split.allValidIndices[u]];
+      const q75 = quantileOf(validP, 0.75);
+      const q25 = quantileOf(validP, 0.25);
+      posIdx = [];
+      negIdx = [];
+      for (let u = 0; u < split.allValidIndices.length; u++) {
+        const e = split.allValidIndices[u];
+        const v = pCol[e];
+        if (v >= q75) posIdx.push(e);
+        else if (v <= q25) negIdx.push(e);
+      }
     }
-    if (posIdx.length < 10 || negIdx.length < 10) continue;
 
-    const pPos = new Float32Array(posIdx.length);
-    const pNeg = new Float32Array(negIdx.length);
-    for (let u = 0; u < posIdx.length; u++) pPos[u] = pCol[posIdx[u]];
-    for (let u = 0; u < negIdx.length; u++) pNeg[u] = pCol[negIdx[u]];
-    const deltaF = Math.max(1, medianOf(pPos) - medianOf(pNeg));
+    if (posIdx.length < 10) continue;
+    if (!useUnstainedNeg && negIdx.length < 10) continue;
+
+    const pPosMed = medianAtIndices(pCol, posIdx);
+    const pNegMed = useUnstainedNeg
+      ? medianOf(compUnstained!.columns[getChannelIdx(compUnstained!, channels[i])])
+      : medianAtIndices(pCol, negIdx);
+    const deltaF = pPosMed - pNegMed;
+    if (!Number.isFinite(deltaF) || deltaF <= 1e-6) {
+      // Never clamp deltaF <= 0 to 1 (avoids fabricating huge bogus SSM spikes on dim/failed controls)
+      continue;
+    }
     const sqrtDeltaF = Math.sqrt(deltaF);
 
     for (let j = 0; j < k; j++) {
@@ -527,14 +802,20 @@ export function computeSpilloverSpreadingMatrix(
       }
       const sCol = ds.columns[getChannelIdx(ds, channels[j])];
       const sPos: number[] = [];
-      const sNeg: number[] = [];
       for (let u = 0; u < posIdx.length; u++) {
         const v = sCol[posIdx[u]];
         if (Number.isFinite(v)) sPos.push(v);
       }
-      for (let u = 0; u < negIdx.length; u++) {
-        const v = sCol[negIdx[u]];
-        if (Number.isFinite(v)) sNeg.push(v);
+      let sNeg: number[] | Float32Array;
+      if (useUnstainedNeg) {
+        sNeg = compUnstained!.columns[getChannelIdx(compUnstained!, channels[j])];
+      } else {
+        const arr: number[] = [];
+        for (let u = 0; u < negIdx.length; u++) {
+          const v = sCol[negIdx[u]];
+          if (Number.isFinite(v)) arr.push(v);
+        }
+        sNeg = arr;
       }
       if (sPos.length === 0 || sNeg.length === 0) continue;
 
@@ -560,6 +841,8 @@ export function extractSpectralSignatures(options: {
   id?: string;
   name?: string;
   method?: 'ols' | 'wls' | 'nnls';
+  negativeMode?: 'auto' | 'internal' | 'universal';
+  eventMasks?: Record<string, Uint8Array>;
 }): SpectralUnmixingModel {
   const { detectors, singleStains, unstained } = options;
   const includeAutofluorescence = options.includeAutofluorescence ?? Boolean(unstained);
@@ -576,6 +859,22 @@ export function extractSpectralSignatures(options: {
   if (fluorNames.length === 0) {
     throw new Error('extractSpectralSignatures requires at least one single-stain control');
   }
+  if (new Set(detectors).size !== D) {
+    throw new Error('extractSpectralSignatures received duplicate detector names');
+  }
+  if (new Set(endmembers).size !== F) {
+    throw new Error('extractSpectralSignatures received duplicate endmember names');
+  }
+  if (F > D) {
+    throw new Error(
+      `Spectral unmixing model is underdetermined: ${F} endmembers exceed ${D} detectors`,
+    );
+  }
+  const negativeMode = options.negativeMode ?? 'auto';
+  if (negativeMode === 'universal' && !unstained) {
+    throw new Error('negativeMode "universal" requires an unstained control dataset');
+  }
+
   const signatures: number[][] = Array.from({ length: D }, () => new Array<number>(F).fill(0));
 
   // Unstained median spectrum (used as AF endmember and fallback background)
@@ -586,49 +885,105 @@ export function extractSpectralSignatures(options: {
     }
   }
 
-  // Extract each fluorophore signature by subtracting negative population from positive population
+  // Extract each fluorophore signature by splitting on its peak emission detector (immune to broadband AF/noise)
   for (let f = 0; f < fluorNames.length; f++) {
     const fName = fluorNames[f];
     const ctrl = singleStains[fName];
-    const detCols = detectors.map((det) => ctrl.columns[getChannelIdx(ctrl, det)]);
+    const detChannelIndices = detectors.map((det) => getChannelIdx(ctrl, det));
+    const detCols = detChannelIndices.map((idx) => ctrl.columns[idx]);
 
-    // Rank events by total L2 spectral energy to robustly split positive vs negative beads/cells
-    const energy = new Float32Array(ctrl.eventCount);
-    for (let e = 0; e < ctrl.eventCount; e++) {
-      let s = 0;
-      for (let d = 0; d < D; d++) {
-        const v = detCols[d][e];
-        s += v * v;
+    // Identify peak emission detector d* = argmax_d (q95(y_d) - baseline_d)
+    let peakD = 0;
+    let bestPeakSignal = -Infinity;
+    let fallbackD = 0;
+    let bestQ95 = -Infinity;
+    for (let d = 0; d < D; d++) {
+      const q95 = quantileOf(detCols[d], 0.95);
+      const bg = unstained ? unstainedVec[d] : quantileOf(detCols[d], 0.1);
+      const sig = q95 - bg;
+      if (Number.isFinite(sig) && sig > bestPeakSignal) {
+        bestPeakSignal = sig;
+        peakD = d;
       }
-      energy[e] = Math.sqrt(s);
+      if (Number.isFinite(q95) && q95 > bestQ95) {
+        bestQ95 = q95;
+        fallbackD = d;
+      }
+    }
+    if (!(bestPeakSignal > 0)) peakD = fallbackD;
+
+    const peakCol = detCols[peakD];
+    const splitRes = splitControlPositiveNegative(
+      peakCol,
+      ctrl.channels[detChannelIndices[peakD]],
+      ctrl.modality,
+      options.eventMasks?.[fName],
+    );
+
+    let posIdx = splitRes.posIndices;
+    let negIdx = splitRes.negIndices;
+    const { allValidIndices, isBimodal } = splitRes;
+    const minNegCount = Math.max(20, Math.floor(allValidIndices.length * 0.02));
+
+    let useInternalNeg = false;
+    if (negativeMode === 'universal') {
+      useInternalNeg = false;
+      posIdx = allValidIndices;
+    } else if (negativeMode === 'internal') {
+      useInternalNeg = negIdx.length >= minNegCount;
+    } else {
+      useInternalNeg = isBimodal && negIdx.length >= minNegCount;
+      if (useInternalNeg && unstained && posIdx.length >= 10) {
+        const internalNegMed = medianAtIndices(peakCol, negIdx);
+        const internalPosMed = medianAtIndices(peakCol, posIdx);
+        const unMed = unstainedVec[peakD];
+        if (
+          internalPosMed > unMed + 500 &&
+          internalNegMed > unMed + 500 &&
+          internalNegMed - unMed > 0.25 * (internalPosMed - unMed)
+        ) {
+          useInternalNeg = false;
+        }
+      }
+      if (!useInternalNeg && unstained && allValidIndices.length > 0) {
+        posIdx = allValidIndices;
+      }
     }
 
-    const { posIndices: posIdx, negIndices: negIdx } = splitControlPositiveNegative(energy);
-    if (posIdx.length < 10) {
-      const q75 = quantileOf(energy, 0.75);
-      posIdx.length = 0;
-      for (let e = 0; e < ctrl.eventCount; e++) {
-        const v = energy[e];
-        if (Number.isFinite(v) && v >= q75) posIdx.push(e);
+    // Disjoint upper/lower quartile fallback if needed
+    if (posIdx.length < 10 && allValidIndices.length > 0) {
+      const validPeak = new Float32Array(allValidIndices.length);
+      for (let u = 0; u < allValidIndices.length; u++) validPeak[u] = peakCol[allValidIndices[u]];
+      const q75 = quantileOf(validPeak, 0.75);
+      const q25 = quantileOf(validPeak, 0.25);
+      posIdx = [];
+      negIdx = [];
+      for (let u = 0; u < allValidIndices.length; u++) {
+        const e = allValidIndices[u];
+        const v = peakCol[e];
+        if (v >= q75) posIdx.push(e);
+        else if (v <= q25) negIdx.push(e);
+      }
+      if (!unstained && negIdx.length >= 10) {
+        useInternalNeg = true;
       }
     }
 
-    const useInternalNeg = negIdx.length >= Math.max(20, ctrl.eventCount * 0.1);
     const rawSig = new Float64Array(D);
     let maxVal = 0;
     for (let d = 0; d < D; d++) {
       const col = detCols[d];
-      const posVals = new Float32Array(posIdx.length);
-      for (let u = 0; u < posIdx.length; u++) posVals[u] = col[posIdx[u]];
-      const pMed = medianOf(posVals);
+      const pMed = medianAtIndices(col, posIdx);
 
       let nMed: number;
       if (useInternalNeg) {
-        const negVals = new Float32Array(negIdx.length);
-        for (let u = 0; u < negIdx.length; u++) negVals[u] = col[negIdx[u]];
-        nMed = medianOf(negVals);
-      } else {
+        nMed = medianAtIndices(col, negIdx);
+      } else if (unstained) {
         nMed = unstainedVec[d];
+      } else if (negIdx.length >= 10) {
+        nMed = medianAtIndices(col, negIdx);
+      } else {
+        nMed = quantileOf(col, 0.1);
       }
       const diff = Math.max(0, pMed - nMed);
       rawSig[d] = diff;
@@ -684,6 +1039,7 @@ export interface NnlsScratch {
   s: Float64Array;
   aug: Float64Array;
   sSub: Float64Array;
+  blocked?: Uint8Array;
 }
 
 export function createNnlsScratch(F: number): NnlsScratch {
@@ -693,6 +1049,7 @@ export function createNnlsScratch(F: number): NnlsScratch {
     s: new Float64Array(F),
     aug: new Float64Array(F * (F + 1)),
     sSub: new Float64Array(F),
+    blocked: new Uint8Array(F),
   };
 }
 
@@ -723,7 +1080,7 @@ function solveSmallLinearSystemFlat(
     }
     aug[rowOff + m] = c[passive[i]];
   }
-  const scale = Math.max(1, maxDiag);
+  const scale = maxDiag > 0 ? maxDiag : 1;
   const pivTol = 1e-14 * scale;
   const reg = 1e-10 * scale;
 
@@ -791,7 +1148,7 @@ function solveFlatSystemInPlace(
     }
     aug[rowOff + F] = b[i];
   }
-  const scale = Math.max(1, maxDiag);
+  const scale = maxDiag > 0 ? maxDiag : 1;
   const pivTol = 1e-14 * scale;
   const reg = 1e-10 * scale;
 
@@ -860,17 +1217,30 @@ export function solveNnlsFromGram(
 
   const buf = scratch ?? createNnlsScratch(F);
   const { inPassive, passive, s, aug, sSub } = buf;
+  const blocked = buf.blocked && buf.blocked.length >= F ? buf.blocked : new Uint8Array(F);
   inPassive.fill(0);
+  blocked.fill(0);
+
+  let maxAbsC = 0;
+  let maxDiagG = 0;
+  for (let j = 0; j < F; j++) {
+    const ac = Math.abs(c[j]);
+    if (ac > maxAbsC) maxAbsC = ac;
+    const dg = G[j][j];
+    if (dg > maxDiagG) maxDiagG = dg;
+  }
+  const gradTol = 1e-12 * Math.max(1, maxAbsC);
+  const diagTol = 1e-15 * Math.max(1, maxDiagG);
   const maxIter = 5 * F;
 
   for (let iter = 0; iter < maxIter; iter++) {
     // Compute negative gradient w = c - G * x
     let bestJ = -1;
-    let maxW = 1e-11;
+    let maxW = gradTol;
     for (let j = 0; j < F; j++) {
-      if (inPassive[j]) continue;
+      if (inPassive[j] || blocked[j]) continue;
       // Skip degenerate zero/non-positive diagonal variables
-      if (!(G[j][j] > 1e-15)) continue;
+      if (!(G[j][j] > diagTol)) continue;
       let gx = 0;
       const gj = G[j];
       for (let k = 0; k < F; k++) gx += gj[k] * xOut[k];
@@ -907,32 +1277,54 @@ export function solveNnlsFromGram(
       }
       if (!allFinite) {
         inPassive[bestJ] = 0;
+        blocked[bestJ] = 1;
         break;
       }
 
       if (minS > 0) {
         for (let j = 0; j < F; j++) xOut[j] = s[j];
+        blocked.fill(0);
         break;
       }
 
-      // Interpolate to boundary
+      // Interpolate to boundary, tracking exact blocking index to eliminate cancellation stalls
       let alpha = Infinity;
+      let blockingIdx = -1;
       for (let idx = 0; idx < m; idx++) {
         const j = passive[idx];
         if (s[j] <= 0) {
           const denom = xOut[j] - s[j];
           if (denom > 0) {
             const ratio = xOut[j] / denom;
-            if (ratio < alpha) alpha = ratio;
+            if (ratio < alpha) {
+              alpha = ratio;
+              blockingIdx = j;
+            }
           }
         }
       }
-      if (!Number.isFinite(alpha)) alpha = 0;
+      if (!Number.isFinite(alpha) || alpha <= 0) {
+        // Anti-cycling guard: eject and block bestJ if it cannot strictly enter the passive set
+        inPassive[bestJ] = 0;
+        blocked[bestJ] = 1;
+        break;
+      }
 
+      blocked.fill(0);
+      let maxX = 0;
       for (let idx = 0; idx < m; idx++) {
         const j = passive[idx];
         xOut[j] += alpha * (s[j] - xOut[j]);
-        if (xOut[j] <= 1e-12) {
+        if (xOut[j] > maxX) maxX = xOut[j];
+      }
+      const zeroTol = 1e-12 * Math.max(1, maxX);
+      if (blockingIdx >= 0) {
+        xOut[blockingIdx] = 0;
+        inPassive[blockingIdx] = 0;
+      }
+      for (let idx = 0; idx < m; idx++) {
+        const j = passive[idx];
+        if (xOut[j] <= zeroTol) {
           xOut[j] = 0;
           inPassive[j] = 0;
         }
@@ -950,14 +1342,98 @@ export interface SpectralUnmixResult {
 }
 
 /**
- * Unmix a full-spectrum FcsDataset using OLS ((M^T M)^{-1} M^T y),
- * Poisson-weighted WLS ((M^T W M)^{-1} M^T W y), or
- * Lawson-Hanson active-set NNLS (min_{x >= 0} ||M x - y||_2).
+ * Compute full-precision pseudoinverse P = R^{-1} Q^T (F x D) of tall matrix M (D x F, D >= F)
+ * via Householder QR decomposition without forming normal equations M^T M.
+ */
+function computeQrPseudoinverse(Mflat: Float64Array, D: number, F: number): Float64Array {
+  const R = Float64Array.from(Mflat); // D x F
+  // Apply Householder reflections simultaneously to R and to Q^T (initialized to I_D)
+  const Qt = new Float64Array(D * D);
+  for (let d = 0; d < D; d++) Qt[d * D + d] = 1;
+  const v = new Float64Array(D);
+
+  for (let k = 0; k < F; k++) {
+    let normSq = 0;
+    for (let i = k; i < D; i++) {
+      const val = R[i * F + k];
+      normSq += val * val;
+    }
+    const norm = Math.sqrt(normSq);
+    if (!(norm > 0)) continue;
+    const x0 = R[k * F + k];
+    const alpha = x0 >= 0 ? -norm : norm;
+    const v0 = x0 - alpha;
+    v[k] = v0;
+    let vNormSq = v0 * v0;
+    for (let i = k + 1; i < D; i++) {
+      const vi = R[i * F + k];
+      v[i] = vi;
+      vNormSq += vi * vi;
+    }
+    if (!(vNormSq > 0)) continue;
+    const beta = 2 / vNormSq;
+
+    // Apply H = I - beta v v^T to remaining columns of R
+    R[k * F + k] = alpha;
+    for (let i = k + 1; i < D; i++) R[i * F + k] = 0;
+    for (let j = k + 1; j < F; j++) {
+      let dot = 0;
+      for (let i = k; i < D; i++) dot += v[i] * R[i * F + j];
+      const scale = beta * dot;
+      for (let i = k; i < D; i++) R[i * F + j] -= scale * v[i];
+    }
+    // Apply H to Qt (rows k..D-1)
+    for (let j = 0; j < D; j++) {
+      let dot = 0;
+      for (let i = k; i < D; i++) dot += v[i] * Qt[i * D + j];
+      const scale = beta * dot;
+      for (let i = k; i < D; i++) Qt[i * D + j] -= scale * v[i];
+    }
+  }
+
+  let maxDiag = 0;
+  for (let k = 0; k < F; k++) {
+    const ad = Math.abs(R[k * F + k]);
+    if (ad > maxDiag) maxDiag = ad;
+  }
+  if (!(maxDiag > 0)) {
+    throw new Error('Spectral signature matrix is singular (rank 0)');
+  }
+  const tol = 1e-12 * maxDiag;
+  for (let k = 0; k < F; k++) {
+    const rk = R[k * F + k];
+    if (!Number.isFinite(rk) || Math.abs(rk) < tol) {
+      throw new Error(`Spectral signature matrix is singular or rank-deficient at column ${k}`);
+    }
+  }
+
+  // Back-substitute R (F x F upper triangular) * P (F x D) = Qt[0..F-1, :]
+  const P = new Float64Array(F * D);
+  for (let col = 0; col < D; col++) {
+    for (let i = F - 1; i >= 0; i--) {
+      let sum = Qt[i * D + col];
+      for (let j = i + 1; j < F; j++) {
+        sum -= R[i * F + j] * P[j * D + col];
+      }
+      P[i * D + col] = sum / R[i * F + i];
+    }
+  }
+  return P;
+}
+
+/**
+ * Unmix a full-spectrum FcsDataset using QR-based OLS,
+ * two-step Poisson-Gaussian WLS (fitted-intensity variance weights, eliminating Neyman bias),
+ * or Lawson-Hanson active-set NNLS (min_{x >= 0} ||M x - y||_2).
  */
 export function unmixSpectral(
   dataset: FcsDataset,
   model: SpectralUnmixingModel,
   method: 'ols' | 'wls' | 'nnls' = model.method ?? 'ols',
+  options?: {
+    detectorNoiseVariance?: readonly number[];
+    detectorGains?: readonly number[];
+  },
 ): SpectralUnmixResult {
   const { detectors, endmembers, signatures } = model;
   const D = detectors.length;
@@ -970,6 +1446,17 @@ export function unmixSpectral(
   if (F === 0) {
     throw new Error('unmixSpectral requires at least one endmember in the spectral model');
   }
+  if (new Set(detectors).size !== D) {
+    throw new Error('Spectral model contains duplicate detector names');
+  }
+  if (new Set(endmembers).size !== F) {
+    throw new Error('Spectral model contains duplicate endmember names');
+  }
+  if (F > D) {
+    throw new Error(
+      `Spectral unmixing model is underdetermined: ${F} endmembers exceed ${D} detectors`,
+    );
+  }
   if (signatures.length !== D || signatures.some((row) => !row || row.length !== F)) {
     throw new Error(
       `Spectral signature matrix dimensions do not match ${D} detectors x ${F} endmembers`,
@@ -977,18 +1464,25 @@ export function unmixSpectral(
   }
 
   const detIdxSet = new Set<number>();
-  const detCols = detectors.map((det) => {
+  const detChannelIndices = detectors.map((det) => {
     const idx = getChannelIdx(dataset, det);
     detIdxSet.add(idx);
-    return dataset.columns[idx];
+    return idx;
   });
+  const detCols = detChannelIndices.map((idx) => dataset.columns[idx]);
 
   // Flat signature matrix Mflat[d * F + f] for cache-friendly inner loops
   const Mflat = new Float64Array(D * F);
   for (let d = 0; d < D; d++) {
     const row = signatures[d];
     const off = d * F;
-    for (let f = 0; f < F; f++) Mflat[off + f] = row[f];
+    for (let f = 0; f < F; f++) {
+      const val = row[f];
+      if (!Number.isFinite(val)) {
+        throw new Error(`Spectral signature matrix contains non-finite value at [${d}, ${f}]`);
+      }
+      Mflat[off + f] = val;
+    }
   }
 
   // Precompute Gram matrix G = M^T M (F x F)
@@ -1010,16 +1504,7 @@ export function unmixSpectral(
   let validRmsCount = 0;
 
   if (method === 'ols') {
-    const Ginv = invertMatrix(G.map((r) => Array.from(r)));
-    // Pseudoinverse P = G^{-1} M^T (F x D)
-    const P = new Float64Array(F * D);
-    for (let f = 0; f < F; f++) {
-      for (let d = 0; d < D; d++) {
-        let s = 0;
-        for (let k = 0; k < F; k++) s += Ginv[f][k] * Mflat[d * F + k];
-        P[f * D + d] = s;
-      }
-    }
+    const P = computeQrPseudoinverse(Mflat, D, F);
 
     const y = new Float64Array(D);
     const x = new Float64Array(F);
@@ -1048,24 +1533,88 @@ export function unmixSpectral(
       }
     }
   } else if (method === 'wls') {
-    // Poisson-inspired Weighted Least Squares: w_d = 1 / (max(|y_d|, 50) + sigma0^2)
-    const sigma0Sq = 400; // electronic noise floor variance (sigma0 = 20)
+    // Two-step Poisson-Gaussian WLS:
+    // 1) Initial regularized OLS fit x0 = P_init * y -> fitted intensity mu_d = max(0, (M * x0)_d)
+    // 2) Variance-based weights w_d = 1 / (sigma0_d^2 + g_d * mu_d), normalized by max(w) per event
+    const sigma0Sq = new Float64Array(D);
+    const gains = new Float64Array(D);
+    for (let d = 0; d < D; d++) {
+      const optVar = options?.detectorNoiseVariance?.[d];
+      sigma0Sq[d] = optVar !== undefined && Number.isFinite(optVar) && optVar > 0 ? optVar : 400;
+      const optGain = options?.detectorGains?.[d];
+      gains[d] = optGain !== undefined && Number.isFinite(optGain) && optGain > 0 ? optGain : 1;
+    }
+
+    const Gflat = new Float64Array(F * F);
+    for (let i = 0; i < F; i++) {
+      for (let j = 0; j < F; j++) Gflat[i * F + j] = G[i][j];
+    }
+    const aug = new Float64Array(F * (F + 1));
+    const colRhs = new Float64Array(F);
+    const colSol = new Float64Array(F);
+    // Precompute regularized OLS projection P_init (F x D) so even rank-deficient models remain finite
+    const Pinit = new Float64Array(F * D);
+    for (let d = 0; d < D; d++) {
+      const mOff = d * F;
+      for (let f = 0; f < F; f++) colRhs[f] = Mflat[mOff + f];
+      solveFlatSystemInPlace(Gflat, colRhs, F, aug, colSol);
+      for (let f = 0; f < F; f++) Pinit[f * D + d] = colSol[f];
+    }
+
     const y = new Float64Array(D);
     const w = new Float64Array(D);
     const Gw = new Float64Array(F * F);
     const cw = new Float64Array(F);
+    const x0 = new Float64Array(F);
     const x = new Float64Array(F);
-    const aug = new Float64Array(F * (F + 1));
 
     for (let e = 0; e < n; e++) {
+      let allFiniteY = true;
       for (let d = 0; d < D; d++) {
         const yd = detCols[d][e];
         y[d] = yd;
-        if (!Number.isFinite(yd)) {
-          w[d] = 0;
-        } else {
-          const absY = yd >= 0 ? yd : -yd;
-          w[d] = 1 / ((absY > 50 ? absY : 50) + sigma0Sq);
+        if (!Number.isFinite(yd)) allFiniteY = false;
+      }
+
+      if (allFiniteY) {
+        // Step 1: initial OLS abundance estimate x0 = P_init * y
+        for (let f = 0; f < F; f++) {
+          let s = 0;
+          const off = f * D;
+          for (let d = 0; d < D; d++) s += Pinit[off + d] * y[d];
+          x0[f] = Number.isFinite(s) ? s : 0;
+        }
+        // Step 2: compute unbiased fitted-intensity Poisson-Gaussian weights w_d = 1 / (sigma0^2 + g * mu_d)
+        let maxW = 0;
+        for (let d = 0; d < D; d++) {
+          let mu = 0;
+          const mOff = d * F;
+          for (let f = 0; f < F; f++) mu += Mflat[mOff + f] * x0[f];
+          const muPos = mu > 0 ? mu : 0;
+          const wd = 1 / (sigma0Sq[d] + gains[d] * muPos);
+          w[d] = wd;
+          if (wd > maxW) maxW = wd;
+        }
+        // Normalize weights by maxW (mathematically invariant for WLS; keeps Gw well-scaled O(||M||^2))
+        if (maxW > 0) {
+          const invMaxW = 1 / maxW;
+          for (let d = 0; d < D; d++) w[d] *= invMaxW;
+        }
+      } else {
+        // Non-finite detector guard: zero non-finite detector weights, use inverse baseline variance on finite detectors
+        let maxW = 0;
+        for (let d = 0; d < D; d++) {
+          if (!Number.isFinite(y[d])) {
+            w[d] = 0;
+          } else {
+            const wd = 1 / sigma0Sq[d];
+            w[d] = wd;
+            if (wd > maxW) maxW = wd;
+          }
+        }
+        if (maxW > 0) {
+          const invMaxW = 1 / maxW;
+          for (let d = 0; d < D; d++) w[d] *= invMaxW;
         }
       }
 
@@ -1155,7 +1704,12 @@ export function unmixSpectral(
       outColumns.push(dataset.columns[i]);
     }
   }
-  const refRange = dataset.channels[getChannelIdx(dataset, detectors[0])]?.range ?? 262144;
+  let refRange = 0;
+  for (let d = 0; d < detChannelIndices.length; d++) {
+    const chRange = dataset.channels[detChannelIndices[d]]?.range;
+    if (Number.isFinite(chRange) && chRange > refRange) refRange = chRange;
+  }
+  if (!(refRange > 0)) refRange = 262144;
   for (let f = 0; f < F; f++) {
     const name = endmembers[f];
     outChannels.push({
@@ -1190,6 +1744,7 @@ export function unmixSpectral(
     outKeywords[key] = val;
   }
   outKeywords.$PAR = String(outChannels.length);
+  outKeywords.FLOWCYTO_UNMIXED = 'true';
   outKeywords.FLOWCYTO_UNMIX_METHOD = method;
   outKeywords.FLOWCYTO_UNMIX_AF = String(model.includeAutofluorescence);
 
