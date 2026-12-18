@@ -263,6 +263,17 @@ function Studio() {
                   </button>
                   <button
                     type="button"
+                    className="headerAiBtn"
+                    data-testid="header-connect-ai"
+                    title="Connect Claude, ChatGPT, Codex, Cursor, or Gemini — no API key needed"
+                    onClick={() => s.setDialog('agent')}
+                  >
+                    <Icon name="ai" size={14} />
+                    <span>Connect AI</span>
+                    {s.connected && <span className="aiLiveDot" aria-hidden />}
+                  </button>
+                  <button
+                    type="button"
                     className="cmdTrigger"
                     aria-label="Command palette"
                     onClick={() => s.setDialog('palette')}

@@ -2283,6 +2283,128 @@ input[type='number'],
   background: var(--elev);
   border-color: var(--edge);
 }
+.headerAiBtn {
+  height: 26px;
+  min-height: 26px;
+  padding: 2px 9px;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--ink);
+  border-color: var(--soft);
+  white-space: nowrap;
+}
+.headerAiBtn:hover:not(:disabled) {
+  border-color: var(--ink);
+  background: var(--hover-bg);
+}
+.aiLiveDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--success);
+  flex-shrink: 0;
+}
+.aiHero {
+  display: grid;
+  gap: 5px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+}
+.aiAppGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+  gap: 6px;
+}
+.aiAppBtn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  padding: 6px 9px;
+  min-height: 0;
+  text-align: left;
+}
+.aiAppBtn small {
+  font-size: 10.5px;
+  color: var(--mute);
+  font-weight: 400;
+}
+.aiAppBtn.active {
+  border-color: var(--ink);
+  background: var(--active);
+}
+.aiPromptGrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.aiPromptChip {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 6px 9px;
+  min-height: 0;
+  font-size: 11.5px;
+}
+.aiPromptChip small {
+  font-size: 10px;
+  color: var(--mute);
+  font-weight: 400;
+}
+.aiWebGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.aiDownloadLink {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 5px 10px;
+  min-height: 28px;
+  border-radius: 6px;
+  border: 1px solid var(--edge);
+  background: var(--elev);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 500;
+  text-decoration: none;
+}
+.aiDownloadLink:hover {
+  border-color: var(--ink);
+  background: var(--hover-bg);
+}
+.nodePill {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+}
+.nodePill.ok {
+  color: var(--success);
+  border-color: color-mix(in srgb, var(--success) 35%, transparent);
+  background: color-mix(in srgb, var(--success) 10%, transparent);
+}
+.nodePill.missing {
+  color: var(--amber);
+  border-color: var(--warning-line);
+  background: color-mix(in srgb, var(--amber) 12%, transparent);
+}
+@media (max-width: 1360px) {
+  .cmdTrigger span {
+    display: none;
+  }
+}
+@media (max-width: 680px) {
+  .aiWebGrid,
+  .aiPromptGrid {
+    grid-template-columns: 1fr;
+  }
+}
 .wsActionRow {
   display: grid;
   grid-template-columns: 1fr auto;

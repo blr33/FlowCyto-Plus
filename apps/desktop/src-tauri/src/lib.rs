@@ -875,6 +875,8 @@ pub mod commands {
         pub arch: String,
         pub version: String,
         pub display_server: String,
+        pub node_available: bool,
+        pub node_path: Option<String>,
     }
 
     pub fn detect_display_server() -> String {
@@ -906,11 +908,16 @@ pub mod commands {
 
     #[tauri::command]
     pub fn get_platform_info() -> PlatformInfo {
+        let node_bin = crate::agent_installer::find_node_binary();
+        let node_path_obj = Path::new(&node_bin);
+        let node_available = node_path_obj.is_absolute() && node_path_obj.is_file();
         PlatformInfo {
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             display_server: detect_display_server(),
+            node_available,
+            node_path: if node_available { Some(node_bin) } else { None },
         }
     }
 

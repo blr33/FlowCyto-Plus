@@ -685,6 +685,7 @@ test('native file startup and Finder events, vault round trip and installer prev
             if (command === 'vault_write_workspace') saved = args.workspace;
             if (command === 'vault_read_workspace') return saved;
             if (command === 'install_agent_configs') return [{ configPath: '/preview' }];
+            if (command === 'get_platform_info') return { os: 'macos', nodeAvailable: true, nodePath: '/opt/homebrew/bin/node' };
             if (command === 'check_latest_release') return 'v9.9.9';
             if (command === 'open_download_page') return null;
           },
@@ -704,6 +705,14 @@ test('native file startup and Finder events, vault round trip and installer prev
   expect(
     await page.evaluate(() => (window as unknown as { calls: string[] }).calls.includes('open_download_page')),
   ).toBe(true);
+  await id('header-connect-ai').click();
+  await expect(id('desktop-ai-wizard')).toBeVisible();
+  await id('ai-app-cursor').click();
+  await id('wizard-preview-connect').click();
+  await expect(id('wizard-connect-preview')).toBeVisible();
+  await id('wizard-confirm-connect').click();
+  await expect(id('wizard-connect-done')).toContainText('Connected to Cursor!');
+  await page.keyboard.press('Escape');
   await expect(id('fixture-switcher')).toHaveValue('local');
   await expect(id('gate-count')).toHaveText('240');
   await expect(page.getByLabel('X channel')).toHaveValue('FSC-A');
