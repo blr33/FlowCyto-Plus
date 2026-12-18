@@ -507,10 +507,34 @@ function createColumnAccessor(
       transforms?.[ch.name] ??
       transforms?.[channelName] ??
       defaultTransformForChannel(ch, dataset.modality);
-    const cacheKey = `${idx}:${JSON.stringify(tx)}`;
+    // Gating-ML 2.0 Time transforms (e.g. FlowKit flin T=72s) operate in $TIMESTEP-scaled seconds
+    let sourceCol = rawCol;
+    let timeScaled = false;
+    if (
+      /^(?:time|hdr-?t)$/i.test(ch.name.trim()) &&
+      typeof dataset.timestep === 'number' &&
+      Number.isFinite(dataset.timestep) &&
+      dataset.timestep > 0 &&
+      dataset.timestep !== 1 &&
+      explicitTransform?.type === 'linear' &&
+      typeof explicitTransform.max === 'number' &&
+      explicitTransform.max > 0
+    ) {
+      let maxVal = -Infinity;
+      for (let i = 0; i < rawCol.length; i++) {
+        if (rawCol[i] > maxVal) maxVal = rawCol[i];
+      }
+      if (maxVal > explicitTransform.max * 2 && maxVal * dataset.timestep <= explicitTransform.max * 2) {
+        sourceCol = new Float32Array(rawCol.length);
+        const ts = dataset.timestep;
+        for (let i = 0; i < rawCol.length; i++) sourceCol[i] = rawCol[i] * ts;
+        timeScaled = true;
+      }
+    }
+    const cacheKey = `${idx}:${timeScaled ? 'ts:' : ''}${JSON.stringify(tx)}`;
     let cached = txCache.get(cacheKey);
     if (!cached) {
-      cached = transformColumn(rawCol, tx);
+      cached = transformColumn(sourceCol, tx);
       txCache.set(cacheKey, cached);
     }
     return cached;

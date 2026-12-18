@@ -681,6 +681,7 @@ export function parseGatingMlGateNode(
     const dims = findChildren(node, 'dimension');
     const xChannel = dims[0] ? getDimName(dims[0]) : 'FSC-A';
     const yChannel = dims[1] ? getDimName(dims[1]) : 'SSC-A';
+    if (!xChannel || !yChannel) return [];
     const vertices = parseVertices2D(node, rawId, 'PolygonGate');
     if (vertices.length < 3) {
       throw new Error(`Invalid PolygonGate "${rawId}": expected at least 3 vertices, got ${vertices.length}`);
@@ -710,6 +711,7 @@ export function parseGatingMlGateNode(
     }
     if (dims.length === 1) {
       const xChannel = getDimName(dims[0]);
+      if (!xChannel) return [];
       const rawMin = getAttr(dims[0], 'min');
       const rawMax = getAttr(dims[0], 'max');
       const min = rawMin !== undefined ? Number.parseFloat(rawMin) : -Infinity;
@@ -738,6 +740,7 @@ export function parseGatingMlGateNode(
     }
     const xChannel = dims[0] ? getDimName(dims[0]) : 'FSC-A';
     const yChannel = dims[1] ? getDimName(dims[1]) : 'SSC-A';
+    if (!xChannel || !yChannel) return [];
     const rawXMin = dims[0] ? getAttr(dims[0], 'min') : undefined;
     const rawXMax = dims[0] ? getAttr(dims[0], 'max') : undefined;
     const rawYMin = dims[1] ? getAttr(dims[1], 'min') : undefined;
@@ -780,6 +783,7 @@ export function parseGatingMlGateNode(
     }
     const xChannel = getDimName(dims[0]);
     const yChannel = getDimName(dims[1]);
+    if (!xChannel || !yChannel) return [];
 
     // Support FlowJo v10 <gating:EllipsoidGate> using <gating:foci> and <gating:edge>
     const fociNode = findChild(node, 'foci');
@@ -791,7 +795,9 @@ export function parseGatingMlGateNode(
         throw new Error(`Invalid EllipsoidGate "${rawId}": FlowJo ellipse missing <foci> or <edge> vertices`);
       }
 
-      // FlowJo defines foci/edge ellipses in transformed display space when channel transforms exist
+      // FlowJo defines foci/edge ellipses in transformed display space when channel transforms exist.
+      // Real FlowJo v10 XML omits <mean> and writes foci/edge coordinates in FlowJo's 256-bin display
+      // scale [0, 256] (matching graphResolution="256" / transforms:length="256").
       const explicitSpace = resolve2DAxisTransforms(dims[0], dims[1]);
       let useTxX = explicitSpace.xTransform;
       let useTxY = explicitSpace.yTransform;
@@ -806,7 +812,27 @@ export function parseGatingMlGateNode(
         }
       }
 
+      const allRawPts = [...rawFoci, ...rawEdges];
+      const hasMeanElem = !!findChild(node, 'mean');
+      const allInFlowJo256 =
+        !hasMeanElem &&
+        allRawPts.length > 0 &&
+        allRawPts.every(([px, py]) => px >= -64 && px <= 320 && py >= -64 && py <= 320);
+      const axisScaleExceeds256 = (tx: TransformSpec | undefined): boolean => {
+        if (!tx) return false;
+        if (tx.type !== 'linear') return true;
+        return (tx.max ?? 262144) - (tx.min ?? 0) > 512;
+      };
+      const isFlowJoDisplay256 =
+        finalSpace === 'display' &&
+        allInFlowJo256 &&
+        !explicitSpace.xTransform &&
+        (axisScaleExceeds256(useTxX) || axisScaleExceeds256(useTxY));
+
       const projectPt = ([px, py]: [number, number]): [number, number] => {
+        if (isFlowJoDisplay256) {
+          return [px / 256, py / 256];
+        }
         if (finalSpace === 'display' && useTxX && useTxY && baseCoordinateSpace === 'raw' && !explicitSpace.xTransform) {
           return [forwardTransformValue(px, useTxX), forwardTransformValue(py, useTxY)];
         }
@@ -1393,5 +1419,22 @@ export function parseGatingMl(xml: string): GatingMlDocument {
     }
   }
 
-  return { gates, transforms };
+  // Drop any gates whose parent or boolean references were omitted (e.g., unsupported <new-dimension> ratio gates)
+  let pruned = gates;
+  let changed = true;
+  while (changed) {
+    changed = false;
+    const validIds = new Set(pruned.map((g) => g.id));
+    const next = pruned.filter((g) => {
+      if (g.parentId && !validIds.has(g.parentId)) return false;
+      if (g.type === 'boolean' && g.refs.some((r) => !validIds.has(r))) return false;
+      return true;
+    });
+    if (next.length !== pruned.length) {
+      pruned = next;
+      changed = true;
+    }
+  }
+
+  return { gates: pruned, transforms };
 }

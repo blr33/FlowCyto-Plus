@@ -374,13 +374,17 @@ function parseSingleFcsDataset(
 
   const kwBeginData = Number.parseInt(getKeywordCI(keywords, '$BEGINDATA') ?? '0', 10);
   const kwEndData = Number.parseInt(getKeywordCI(keywords, '$ENDDATA') ?? '0', 10);
-  // FCS 3.1 §3.2.15: for files > 99,999,999 bytes (or header sentinel 0 / 99999999), prefer $BEGINDATA/$ENDDATA keywords
+  // FCS 3.1 §3.2.15: for files > 99,999,999 bytes (or header sentinel 0 / 99999999), prefer $BEGINDATA/$ENDDATA keywords.
+  // Also prefer TEXT $ENDDATA when a cytometer writes an out-of-bounds header end offset while TEXT $ENDDATA fits the file.
+  const headerEndOutOfBounds =
+    headerEndData > 0 && baseOffset + headerEndData >= bytes.length && kwEndData > 0 && baseOffset + kwEndData <= bytes.length;
   const preferKwDataOffsets =
     headerBeginData === 0 ||
     headerEndData === 0 ||
     headerBeginData === 99_999_999 ||
     headerEndData === 99_999_999 ||
-    (kwEndData > 0 && kwEndData > headerEndData);
+    headerEndOutOfBounds ||
+    (kwEndData > 0 && kwEndData > headerEndData && baseOffset + kwEndData <= bytes.length);
   const beginData =
     preferKwDataOffsets && kwBeginData > 0
       ? kwBeginData

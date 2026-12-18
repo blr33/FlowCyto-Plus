@@ -60,11 +60,34 @@ export function parseCompensationMatrixText(
     return { channels, matrix, sourceKeyword: 'imported' };
   }
 
-  // Preserve leading/trailing tabs (critical for labeled TSV with an empty top-left corner cell `\tFITC-A\tPE-A`)
-  const rawLines = content
+  // Preserve leading/trailing tabs (critical for labeled TSV with an empty top-left corner cell `\tFITC-A\tPE-A`).
+  // Also preserve a `#`-prefixed CSV/TSV header line (used by FlowKit / R exports like `# FITC-A,PE-A,...`)
+  // when stripping `#` yields channel labels matching the numeric matrix rows below.
+  const allNonEmpty = content
     .split(/\r?\n/)
     .map((l) => l.replace(/\r$/, ''))
-    .filter((l) => l.trim().length > 0 && !l.trim().startsWith('#'));
+    .filter((l) => l.trim().length > 0);
+  const rawLines: string[] = [];
+  for (let i = 0; i < allNonEmpty.length; i++) {
+    const line = allNonEmpty[i];
+    if (line.trim().startsWith('#')) {
+      if (rawLines.length === 0) {
+        const stripped = line.replace(/^\s*#+\s*/, '');
+        const sepHint = detected === 'tsv' ? '\t' : ',';
+        const cells = stripped
+          .split(sepHint)
+          .map((c) => c.trim())
+          .filter((c) => c.length > 0);
+        const nonNumericHeader =
+          cells.length >= 2 && cells.some((c) => !Number.isFinite(Number.parseFloat(c)));
+        if (nonNumericHeader) {
+          rawLines.push(stripped);
+        }
+      }
+      continue;
+    }
+    rawLines.push(line);
+  }
 
   if (rawLines.length === 0) {
     throw new Error('Empty compensation matrix input');

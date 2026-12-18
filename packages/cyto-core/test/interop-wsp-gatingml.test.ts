@@ -784,5 +784,93 @@ describe('Interop codecs (FlowJo .wsp, Gating-ML 2.0, Matrices, Workspace, SVG/P
     const parsedRCsv = parseCompensationMatrixText(rStyleCsv);
     expect(parsedRCsv.channels).toEqual(['FITC-A', 'PE-A']);
     expect(parsedRCsv.matrix[0]).toEqual([1, 0.12]);
+
+    // 5. FlowKit `#`-prefixed CSV header (e.g. den_comp.csv)
+    const hashHeaderCsv = `# FITC-A,PE-A\n1.0,0.05\n0.02,1.0\n`;
+    const parsedHash = parseCompensationMatrixText(hashHeaderCsv);
+    expect(parsedHash.channels).toEqual(['FITC-A', 'PE-A']);
+    expect(parsedHash.matrix[0]).toEqual([1, 0.05]);
+  });
+
+  it('handles real FlowJo 256-unit EllipsoidGate, FlowJo $TIMESTEP Time gates, and Gating-ML <new-dimension> pruning', () => {
+    const ds = parseFcs(generatePbmcStarterBundle(400).files['PBMC_Healthy_Donor1.fcs']);
+
+    // 1. FlowJo v10 0..256 display-space EllipsoidGate (no <mean>) + $TIMESTEP Time gate in seconds
+    const realStyleWsp = `<?xml version="1.0" encoding="UTF-8"?>
+<Workspace version="20.0"
+  xmlns:gating="http://www.isac-net.org/std/Gating-ML/v2.0/gating"
+  xmlns:transforms="http://www.isac-net.org/std/Gating-ML/v2.0/transformations"
+  xmlns:data-type="http://www.isac-net.org/std/Gating-ML/v2.0/datatypes">
+  <SampleList>
+    <Sample>
+      <DataSet uri="file:/PBMC_Healthy_Donor1.fcs" sampleID="1"/>
+      <Keywords><Keyword name="$TIMESTEP" value="0.01"/></Keywords>
+      <Transformations>
+        <transforms:linear transforms:minRange="0" transforms:maxRange="262144">
+          <data-type:parameter data-type:name="FSC-A"/>
+        </transforms:linear>
+        <transforms:linear transforms:minRange="0" transforms:maxRange="262144">
+          <data-type:parameter data-type:name="SSC-A"/>
+        </transforms:linear>
+      </Transformations>
+      <SampleNode name="PBMC_Healthy_Donor1.fcs" sampleID="1">
+        <Subpopulations>
+          <Population name="TimeSec">
+            <Gate gating:id="time_sec">
+              <gating:RectangleGate eventsInside="1">
+                <gating:dimension gating:min="0" gating:max="200"><data-type:fcs-dimension data-type:name="Time"/></gating:dimension>
+                <gating:dimension gating:min="0" gating:max="262144"><data-type:fcs-dimension data-type:name="FSC-A"/></gating:dimension>
+              </gating:RectangleGate>
+            </Gate>
+          </Population>
+          <Population name="Ell256">
+            <Gate gating:id="ell_256">
+              <gating:EllipsoidGate eventsInside="1" gating:distance="160">
+                <gating:dimension><data-type:fcs-dimension data-type:name="FSC-A"/></gating:dimension>
+                <gating:dimension><data-type:fcs-dimension data-type:name="SSC-A"/></gating:dimension>
+                <gating:foci>
+                  <gating:vertex><gating:coordinate data-type:value="90"/><gating:coordinate data-type:value="70"/></gating:vertex>
+                  <gating:vertex><gating:coordinate data-type:value="150"/><gating:coordinate data-type:value="70"/></gating:vertex>
+                </gating:foci>
+                <gating:edge>
+                  <gating:vertex><gating:coordinate data-type:value="190"/><gating:coordinate data-type:value="70"/></gating:vertex>
+                  <gating:vertex><gating:coordinate data-type:value="50"/><gating:coordinate data-type:value="70"/></gating:vertex>
+                  <gating:vertex><gating:coordinate data-type:value="120"/><gating:coordinate data-type:value="120"/></gating:vertex>
+                  <gating:vertex><gating:coordinate data-type:value="120"/><gating:coordinate data-type:value="20"/></gating:vertex>
+                </gating:edge>
+              </gating:EllipsoidGate>
+            </Gate>
+          </Population>
+        </Subpopulations>
+      </SampleNode>
+    </Sample>
+  </SampleList>
+</Workspace>`;
+    const wsp = parseWsp(realStyleWsp);
+    const evWsp = evaluateGateDag(ds, wsp.gates);
+    expect(evWsp.counts.get('time_sec')).toBe(400);
+    expect(evWsp.counts.get('ell_256')!).toBeGreaterThan(200);
+
+    // 2. Gating-ML 2.0: gracefully skips unsupported <new-dimension> ratio gates and evaluates Time flin(T=150s)
+    const gmlWithRatioAndTime = `<?xml version="1.0" encoding="UTF-8"?>
+<gating:Gating-ML xmlns:gating="http://www.isac-net.org/std/Gating-ML/v2.0/gating"
+  xmlns:transforms="http://www.isac-net.org/std/Gating-ML/v2.0/transformations"
+  xmlns:data-type="http://www.isac-net.org/std/Gating-ML/v2.0/datatypes">
+  <transforms:transformation transforms:id="time_s">
+    <transforms:flin transforms:T="150" transforms:A="0"/>
+  </transforms:transformation>
+  <gating:RectangleGate gating:id="rat_gate">
+    <gating:dimension gating:min="1" gating:max="5"><data-type:new-dimension data-type:transformation-ref="fratio_1"/></gating:dimension>
+  </gating:RectangleGate>
+  <gating:RectangleGate gating:id="gml_time">
+    <gating:dimension gating:transformation-ref="time_s" gating:min="0" gating:max="1">
+      <data-type:fcs-dimension data-type:name="Time"/>
+    </gating:dimension>
+  </gating:RectangleGate>
+</gating:Gating-ML>`;
+    const gml = parseGatingMl(gmlWithRatioAndTime);
+    expect(gml.gates.map((g) => g.id)).toEqual(['gml_time']);
+    const evGml = evaluateGateDag(ds, gml.gates);
+    expect(evGml.counts.get('gml_time')).toBe(400);
   });
 });

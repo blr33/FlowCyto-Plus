@@ -199,7 +199,7 @@ type Upload = { name: string; bytes: Uint8Array };
 const SUPPORTED_EXT = /\.(fcs|lmd|acs|wsp|xml|csv|tsv|mtx|json|flowcyto)$/i;
 function ensureSampleName(ds: Data, fileName: string): Data {
   const base = fileName.split(/[\\/]/).at(-1) || 'Untitled.fcs';
-  if (ds.sampleName && ds.sampleName.trim().length > 0) return ds;
+  if (ds.sampleName && ds.sampleName.trim().length > 0 && ds.sampleName !== 'Untitled.fcs') return ds;
   return {
     ...ds,
     sampleName: base,
@@ -250,9 +250,23 @@ function migrate(
           }
         }
       } else if (/\.acs$/i.test(baseName)) {
-        for (const [path, content] of Object.entries(c.parseAcs(bytes).files))
-          if (/\.(fcs|lmd|wsp|flowcyto\.json|flowcyto|xml)$/i.test(path) && !/toc\.xml/i.test(path))
-            read({ name: path, bytes: content });
+        const archive = c.parseAcs(bytes);
+        const acsFcsSet = new Set(c.listAcsFcsKeys(archive));
+        for (const [entryPath, content] of Object.entries(archive.files)) {
+          const entryBase = entryPath.split('/').pop() ?? entryPath;
+          if (entryPath.startsWith('__MACOSX/') || entryBase.startsWith('._') || entryBase === '.DS_Store') {
+            continue;
+          }
+          if (acsFcsSet.has(entryPath)) {
+            const nameWithExt = /\.fcs$/i.test(entryBase) ? entryPath : `${entryPath}.fcs`;
+            read({ name: nameWithExt, bytes: content });
+          } else if (
+            /\.(lmd|wsp|flowcyto\.json|flowcyto|xml)$/i.test(entryPath) &&
+            !/toc\d*\.xml$/i.test(entryBase)
+          ) {
+            read({ name: entryPath, bytes: content });
+          }
+        }
       } else {
         const content = new TextDecoder().decode(bytes);
         if (/\.(json|flowcyto)$/i.test(baseName)) {

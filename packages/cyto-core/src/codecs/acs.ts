@@ -827,3 +827,47 @@ export function parseAcs(input: Uint8Array | ArrayBuffer): AcsArchive {
   }
   return { tocXml, tocEntries, files };
 }
+
+/**
+ * Check whether raw bytes start with an ISAC FCS 2.0 / 3.0 / 3.1 / 3.2 magic signature.
+ * Real Cytobank and ISAC `.acs` archives frequently store FCS files without a `.fcs` extension
+ * (e.g., `experiments/3637/fcs_files/16567` or `20071001-u937.001`).
+ */
+export function isFcsBytes(bytes: Uint8Array): boolean {
+  if (bytes.length < 58) return false;
+  return (
+    bytes[0] === 0x46 && // F
+    bytes[1] === 0x43 && // C
+    bytes[2] === 0x53 && // S
+    (bytes[3] === 0x32 || bytes[3] === 0x33) && // 2 or 3
+    bytes[4] === 0x2e && // .
+    (bytes[5] === 0x30 || bytes[5] === 0x31 || bytes[5] === 0x32) // 0, 1, or 2
+  );
+}
+
+/**
+ * List all FCS file keys inside a parsed `.acs` archive, matching `.fcs` extensions,
+ * TOC `application/vnd.isac.fcs` MIME entries, or FCS magic bytes (ignoring macOS metadata).
+ */
+export function listAcsFcsKeys(archive: AcsArchive): string[] {
+  const tocFcsPaths = new Set<string>();
+  for (const entry of archive.tocEntries) {
+    if (entry.mimeType?.toLowerCase() === 'application/vnd.isac.fcs') {
+      tocFcsPaths.add(entry.uri.replace(/^file:\/+/i, ''));
+    }
+  }
+  const keys: string[] = [];
+  for (const [k, content] of Object.entries(archive.files)) {
+    const base = k.split('/').pop() ?? k;
+    if (k.startsWith('__MACOSX/') || base.startsWith('._') || base === '.DS_Store') continue;
+    if (
+      /\.fcs$/i.test(k) ||
+      tocFcsPaths.has(k) ||
+      tocFcsPaths.has(k.replace(/^\/+/, '')) ||
+      isFcsBytes(content)
+    ) {
+      keys.push(k);
+    }
+  }
+  return keys;
+}

@@ -32,6 +32,7 @@ import {
   extractSpectralSignatures,
   GateNodeSchema,
   migrateWorkspace,
+  listAcsFcsKeys,
   parseAcs,
   parseCompensationMatrixText,
   parseFcs,
@@ -274,7 +275,7 @@ function loadDatasetFile(filePath: string): FcsDataset {
   if (lower.endsWith('.lmd')) return parseLmd(bytes).primary;
   if (lower.endsWith('.acs')) {
     const acs = parseAcs(bytes);
-    const fcsKey = Object.keys(acs.files).find((k) => k.toLowerCase().endsWith('.fcs'));
+    const fcsKey = listAcsFcsKeys(acs)[0];
     if (!fcsKey) throw new CliError(`No .fcs dataset found inside ACS archive ${filePath}`);
     return parseFcs(acs.files[fcsKey]);
   }

@@ -797,6 +797,32 @@ export function parseWsp(xml: string): WspWorkspaceData {
     const txNode = findChild(sNode, 'Transformations');
     const transforms = parseWspTransforms(txNode);
 
+    // Extract FlowJo sample $TIMESTEP keyword (FlowJo stores Time gates & Time linear axes in seconds = rawTicks * $TIMESTEP)
+    const keywordsNode = findChild(sNode, 'Keywords');
+    let sampleTimestep: number | undefined;
+    if (keywordsNode) {
+      for (const kw of findChildren(keywordsNode, 'Keyword')) {
+        const kwName = (getAttr(kw, 'name') ?? '').trim().toUpperCase();
+        if (kwName === '$TIMESTEP') {
+          const val = Number.parseFloat(getAttr(kw, 'value') ?? '');
+          if (Number.isFinite(val) && val > 0 && val !== 1) sampleTimestep = val;
+          break;
+        }
+      }
+    }
+    if (sampleTimestep) {
+      const inv = 1 / sampleTimestep;
+      for (const [k, tx] of Object.entries(transforms)) {
+        if (/^(?:time|hdr-?t)$/i.test(k.trim()) && tx.type === 'linear') {
+          transforms[k] = {
+            ...tx,
+            min: tx.min !== undefined ? tx.min * inv : tx.min,
+            max: tx.max !== undefined ? tx.max * inv : tx.max,
+          };
+        }
+      }
+    }
+
     const gates: GateNode[] = [];
     if (sampleNode) {
       const ctx: PopulationParseContext = {
@@ -814,9 +840,48 @@ export function parseWsp(xml: string): WspWorkspaceData {
       validateWspGateGraph(gates);
     }
 
+    const rescaleTimeAxisGates = (list: GateNode[], ts: number | undefined): GateNode[] => {
+      if (!ts || !(ts > 0) || ts === 1) return list;
+      const isTime = (ch: string) => /^(?:time|hdr-?t)$/i.test(ch.trim());
+      const inv = 1 / ts;
+      const scaleFinite = (v: number) => (Number.isFinite(v) ? v * inv : v);
+      return list.map((g) => {
+        if (g.type === 'boolean' || (g.coordinateSpace ?? 'raw') !== 'raw') return g;
+        if (g.type === 'range') {
+          return isTime(g.xChannel) ? { ...g, min: scaleFinite(g.min), max: scaleFinite(g.max) } : g;
+        }
+        const sx = isTime(g.xChannel);
+        const sy = isTime(g.yChannel);
+        if (!sx && !sy) return g;
+        if (g.type === 'rectangle') {
+          return {
+            ...g,
+            xMin: sx ? scaleFinite(g.xMin) : g.xMin,
+            xMax: sx ? scaleFinite(g.xMax) : g.xMax,
+            yMin: sy ? scaleFinite(g.yMin) : g.yMin,
+            yMax: sy ? scaleFinite(g.yMax) : g.yMax,
+          };
+        }
+        if (g.type === 'polygon') {
+          return {
+            ...g,
+            vertices: g.vertices.map(([vx, vy]): [number, number] => [
+              sx ? scaleFinite(vx) : vx,
+              sy ? scaleFinite(vy) : vy,
+            ]),
+          };
+        }
+        if (g.type === 'quadrant') {
+          return { ...g, cx: sx ? scaleFinite(g.cx) : g.cx, cy: sy ? scaleFinite(g.cy) : g.cy };
+        }
+        return g;
+      });
+    };
+
     const groupId = sampleToGroupId.get(sampleId);
-    const effectiveGates =
+    const rawEffectiveGates =
       gates.length > 0 ? gates : groupId && groupGatesMap.has(groupId) ? groupGatesMap.get(groupId)! : gates;
+    const effectiveGates = rescaleTimeAxisGates(rawEffectiveGates, sampleTimestep);
 
     samples.push({
       sampleId,

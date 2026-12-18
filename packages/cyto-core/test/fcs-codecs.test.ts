@@ -14,6 +14,8 @@ import {
   crc32,
   detectModality,
   formatFcsHeader,
+  isFcsBytes,
+  listAcsFcsKeys,
   parseAcs,
   parseFcs,
   parseLmd,
@@ -612,5 +614,29 @@ describe('FCS 2.0/3.0/3.1/3.2, LMD, and ACS codecs', () => {
     const multiTocParsed = parseAcs(multiTocZip);
     expect(multiTocParsed.tocEntries.map((e) => e.uri)).toEqual(['latest.fcs']);
     expect(Object.keys(multiTocParsed.files)).toEqual(['latest.fcs']);
+  });
+
+  it('handles out-of-bounds header endData when TEXT $ENDDATA fits, and detects extensionless ACS FCS entries', () => {
+    const bundle = generatePbmcStarterBundle(40);
+    const orig = new Uint8Array(bundle.files['PBMC_Healthy_Donor1.fcs']);
+    // Corrupt header endData field (bytes 34..42) to exceed file length while leaving TEXT $ENDDATA valid
+    const corrupted = new Uint8Array(orig);
+    const badEnd = String(orig.length + 500).padStart(8, ' ');
+    for (let i = 0; i < 8; i++) corrupted[34 + i] = badEnd.charCodeAt(i);
+    const recovered = parseFcs(corrupted);
+    expect(recovered.eventCount).toBe(40);
+    expect(recovered.channels.length).toBe(14);
+    expect(isFcsBytes(orig)).toBe(true);
+
+    // Extensionless Cytobank-style ACS archive (e.g. experiments/3637/fcs_files/16567 and .001)
+    const acsBytes = writeAcs({
+      'experiments/3637/fcs_files/16567': orig,
+      '20071001-u937.001': orig,
+      '.DS_Store': new Uint8Array([0, 1, 2, 3]),
+    });
+    const parsedAcs = parseAcs(acsBytes);
+    const fcsKeys = listAcsFcsKeys(parsedAcs);
+    expect(fcsKeys).toEqual(['experiments/3637/fcs_files/16567', '20071001-u937.001']);
+    expect(parseFcs(parsedAcs.files[fcsKeys[0]]).eventCount).toBe(40);
   });
 });
