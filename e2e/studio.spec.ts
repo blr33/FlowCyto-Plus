@@ -95,6 +95,24 @@ for (const [width, height] of [
         .evaluateAll((nodes) =>
           nodes.filter((el) => el.scrollWidth > el.clientWidth + 1).map((el) => el.outerHTML.split('>')[0]),
         );
+      if (overflow.length) {
+        // Name the descendants that stick out, so a CI-only failure can be diagnosed from the log.
+        const detail = await page
+          .locator('html, body, .app, header, aside, main, footer, .workspace, .plots')
+          .evaluateAll((nodes) =>
+            nodes
+              .filter((el) => el.scrollWidth > el.clientWidth + 1)
+              .map((el) => {
+                const right = el.getBoundingClientRect().left + el.clientWidth;
+                const wide = [...el.querySelectorAll('*')]
+                  .filter((c) => c.getBoundingClientRect().right > right + 1)
+                  .slice(0, 6)
+                  .map((c) => `${c.tagName.toLowerCase()}.${String(c.className).trim().replace(/\s+/g, '.')} right=${Math.round(c.getBoundingClientRect().right)} text="${(c.textContent ?? '').trim().slice(0, 40)}"`);
+                return `${el.tagName.toLowerCase()} scroll=${el.scrollWidth} client=${el.clientWidth} edge=${Math.round(right)} :: ${wide.join(' | ')}`;
+              }),
+          );
+        console.log('Horizontal overflow detail:\n' + detail.join('\n'));
+      }
       expect(overflow).toEqual([]);
       for (const key of [
         'fixture-switcher',
