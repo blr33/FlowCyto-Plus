@@ -3118,3 +3118,46 @@ input[type='number'],
   justify-self: start;
   width: auto;
 }
+/* Clean start screen (fork). */
+.welcome {
+  grid-column: 1 / -1;
+  grid-row: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  background: var(--bg);
+}
+.welcomeTop {
+  padding: 10px 16px;
+  gap: 6px;
+}
+.welcomeTop .brand {
+  font-weight: 600;
+}
+.welcomeBody {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: center;
+  gap: 12px;
+  width: min(640px, calc(100% - 32px));
+  margin: 0 auto 12vh;
+  text-align: center;
+}
+.welcomeBody h1 {
+  margin: 0;
+}
+.welcomeDrop {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 64px 20px;
+  cursor: pointer;
+}
+.headerTutorialBtn {
+  gap: 5px;
+}
+#settings-modal h3 {
+  margin: 0 0 6px;
+}

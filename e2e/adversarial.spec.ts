@@ -51,7 +51,7 @@ const test = base.extend({
       errors.push('External request ' + url);
       return route.abort();
     });
-    await page.goto('/');
+    await page.goto('/?fixture=pbmc');
     await expect(page.getByTestId('gate-count')).toHaveText('1,061');
     await use(page);
     expect(errors).toEqual([]);
@@ -523,7 +523,7 @@ test('supports Notion ELN export modal, live ?embed=notion view, and AI Agent Hu
 test('workspace launcher: new project, append samples, remove sample, save workspace, and demo cards', async ({
   page,
 }) => {
-  await page.goto('/');
+  await page.goto('/?fixture=pbmc');
   await expect(page.getByTestId('gate-count')).toHaveText('1,061');
 
   const makeFcs = (name: string) =>
@@ -581,7 +581,9 @@ test('workspace launcher: new project, append samples, remove sample, save works
   await page.getByTestId('header-open-data').click();
   const modal = page.getByTestId('migration-modal');
   await expect(modal).toBeVisible();
-  await expect(modal.getByTestId('import-mode-replace')).toHaveAttribute('aria-selected', 'true');
+  // On a demo (not your own project) the dialog is upload-only: no mode tabs, demos or settings.
+  await expect(modal.getByTestId('import-mode-replace')).toHaveCount(0);
+  await expect(modal.getByTestId('demo-card-pbmc')).toHaveCount(0);
   await modal.getByTestId('file-input').setInputFiles({
     name: 'DonorA.fcs',
     mimeType: 'application/octet-stream',
@@ -630,11 +632,12 @@ test('workspace launcher: new project, append samples, remove sample, save works
   expect(saved.suggestedFilename()).toBe('workspace.flowcyto.json');
   expect(await saved.failure()).toBeNull();
 
-  // 5. Switch to a built-in demo directly from the Workspace & Data modal cards
-  await page.getByTestId('header-open-data').click();
-  await expect(modal).toBeVisible();
-  await modal.getByTestId('demo-card-cytof').click();
-  await expect(modal).toBeHidden();
+  // 5. Switch to a built-in demo from the Tutorial menu
+  await page.getByTestId('header-tutorial').click();
+  const tutorial = page.getByTestId('tutorial-modal');
+  await expect(tutorial).toBeVisible();
+  await tutorial.getByTestId('demo-card-cytof').click();
+  await expect(tutorial).toBeHidden();
   await expect(page.getByTestId('fixture-switcher')).toHaveValue('cytof');
 
   // 6. Uploading a WSP alone on Demo asks for confirmation before mutating the demo donor
@@ -660,7 +663,7 @@ test('workspace launcher: new project, append samples, remove sample, save works
   await expect(page.getByTestId('journal-width')).toBeVisible();
 
   // 8. High-Dim stale controls warning, marker colorbar, and promoted-cluster embed guard
-  await page.getByTestId('header-open-data').click();
+  await page.getByTestId('header-tutorial').click();
   await page.getByTestId('demo-card-pbmc').click();
   await page.getByTestId('tab-highdim').click();
   await expect(page.getByTestId('promote-cluster')).toBeEnabled();

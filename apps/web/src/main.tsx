@@ -21,6 +21,7 @@ import { start, popout, notionEmbed } from './store/windowManager';
 import { WorkspaceTree } from './components/WorkspaceTree';
 import { CanvasWorkspace } from './components/CanvasWorkspace';
 import { CytoPlot } from './components/plots/CytoPlot';
+import { Welcome, canStartProject } from './components/Welcome';
 import { Overlays, AiConsoleDrawer } from './components/Overlays';
 import { Icon, num, pct } from './components/UI';
 import './style.css';
@@ -209,6 +210,10 @@ function Studio() {
           setDraggingFiles(false);
           if (!e.dataTransfer.files.length) return;
           const files = e.dataTransfer.files;
+          if (s.welcome && !canStartProject(files)) {
+            s.notify('Add the .fcs files together with the workspace file to start a project.', 'warn');
+            return;
+          }
           let mode: 'replace' | 'append' = 'replace';
           if (s.dialog === 'migration') {
             mode = isLocal ? s.importMode : 'replace';
@@ -222,6 +227,8 @@ function Studio() {
           <CanvasWorkspace key={s.study.fixture + s.index} />
         ) : notionEmbed ? (
           <NotionEmbedView />
+        ) : s.welcome ? (
+          <Welcome />
         ) : (
           <>
             {!s.zen && (
@@ -363,6 +370,26 @@ function Studio() {
                     <Icon name="search" size={14} />
                     <span>Commands</span>
                     <code>{MOD_KEY}K</code>
+                  </button>
+                  <button
+                    type="button"
+                    className="flat headerTutorialBtn"
+                    data-testid="header-tutorial"
+                    title="Tutorial: open an example dataset"
+                    onClick={() => s.setDialog('tutorial')}
+                  >
+                    <Icon name="book" size={14} />
+                    <span>Tutorial</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="flat iconOnly"
+                    data-testid="header-settings"
+                    aria-label="Settings"
+                    title="Settings: import format, desktop vault, AI setup"
+                    onClick={() => s.setDialog('settings')}
+                  >
+                    <Icon name="settings" size={15} />
                   </button>
                   <button
                     type="button"

@@ -17,7 +17,7 @@ const test = base.extend({
       errors.push('External request ' + url);
       return route.abort();
     });
-    await page.goto('/');
+    await page.goto('/?fixture=pbmc');
     await expect(page.getByTestId('gate-count')).toHaveText('1,061');
     await use(page);
     expect(errors).toEqual([]);
@@ -827,16 +827,16 @@ test('native file startup and Finder events, vault round trip and installer prev
   expect(saveLog[3].args.initialDir).toBe('/projects/exp1');
   expect(saveLog[3].args.defaultName).toBe('exp1.flowcyto.json');
   await setQcExclusion(page, true);
-  await id('import-migrate').click();
+  await id('header-settings').click();
   await page.getByRole('button', { name: 'Save to Vault' }).click();
-  await expect(id('migration-modal')).toContainText('Saved workspace');
+  await expect(id('settings-modal')).toContainText('Saved workspace');
   await page.getByRole('button', { name: 'Preview Config Paths' }).click();
   await expect(id('agent-install-preview')).toBeVisible();
   await page.getByRole('button', { name: 'Confirm Install' }).click();
-  await expect(id('migration-modal')).toContainText('Installed for codex');
+  await expect(id('settings-modal')).toContainText('Installed for codex');
   await page.keyboard.press('Escape');
   await setQcExclusion(page, false);
-  await id('import-migrate').click();
+  await id('header-settings').click();
   await page.getByRole('button', { name: 'Open from Vault' }).click();
   await expect(id('qc-exclusion-notice')).toBeVisible();
   await page.evaluate(() =>

@@ -205,7 +205,7 @@ function pruneUnreferencedClusters(sample: Study['samples'][number], keepTrees: 
 }
 type Trees = c.GateNode[][];
 type Proposal = ReturnType<typeof jobs.propose>;
-type Dialog = 'palette' | 'migration' | 'ai' | 'notion' | 'agent' | 'guide' | null;
+type Dialog = 'palette' | 'migration' | 'ai' | 'notion' | 'agent' | 'guide' | 'tutorial' | 'settings' | null;
 type Focus = { index: number; gateId: string; view: View; drilled?: boolean };
 function windowFocus(study: Study): Focus {
   const requested = Number(query.get('sample'));
@@ -250,6 +250,9 @@ export function useWorkspace() {
   const sample = study.samples[index] ?? study.samples[0],
     { gates, data, qc } = sample;
   const [tab, setTab] = useState<Tab>('canvas');
+  /** Fresh launches show a clean start screen instead of a demo dataset (fork change). */
+  const [welcome, setWelcome] = useState(() => !popout && !notionEmbed && !query.has('fixture')),
+    [importSource, setImportSource] = useState<c.MigrationSourceType>();
   const [dialog, setDialog] = useState<Dialog>(null),
     [importMode, setImportMode] = useState<'replace' | 'append'>('replace'),
     [noticeState, setNoticeState] = useState<{ text: string; tone: NoticeTone } | null>(null),
@@ -604,6 +607,7 @@ export function useWorkspace() {
       const seq = ++loadSeq.current;
       const next = await run('fixture', name);
       if (seq !== loadSeq.current) return;
+      setWelcome(false);
       setSavedTarget(null);
       change(next);
     });
@@ -845,6 +849,7 @@ export function useWorkspace() {
       setSavedTarget(openedWorkspaceTarget ?? null);
     }
     change(res.study, res.current, false, keepDirty);
+    setWelcome(false);
     setDialog(null);
     setTab('canvas');
     const warnMsg = res.warnings.join(' · ');
@@ -1276,6 +1281,10 @@ export function useWorkspace() {
     index,
     change,
     load,
+    welcome,
+    setWelcome,
+    importSource,
+    setImportSource,
     sample,
     gates,
     gate,

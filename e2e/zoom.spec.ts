@@ -5,7 +5,7 @@ test.beforeEach(async ({ page, baseURL }) => {
   await page.context().route(/^https?:\/\//, (route) =>
     new URL(route.request().url()).origin === baseURL ? route.continue() : route.abort(),
   );
-  await page.goto('/');
+  await page.goto('/?fixture=pbmc');
   await expect(page.getByTestId('gate-count')).toHaveText('1,061');
 });
 
