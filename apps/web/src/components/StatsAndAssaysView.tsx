@@ -10,6 +10,16 @@ import { DownloadMenu } from './DownloadMenu';
 import { fluorescenceAreaChannels } from '../store/fluorescence';
 
 const QUICK_HIDDEN_KEY = 'flowcyto.quickTable.hidden.v2';
+const QUICK_EXTRA_KEY = 'flowcyto.quickTable.extraChannels.v1';
+const BASE_STATS = ['Count', '% Parent', '% Total'];
+const readList = (key: string, fallback: string[]) => {
+  try {
+    const v = JSON.parse(localStorage.getItem(key) ?? 'null');
+    return Array.isArray(v) ? v.filter((x) => typeof x === 'string') : fallback;
+  } catch {
+    return fallback;
+  }
+};
 /** Intensity statistics, one column per fluorescence channel. */
 const INTENSITY = [
   ['MFI', 'mean'],
@@ -150,7 +160,10 @@ export function StatsAndAssaysView() {
   const quickSamples = (tableSamples.length ? tableSamples : [s.sample.name])
     .map((name) => study.samples.find((x) => x.name === name))
     .filter((x): x is NonNullable<typeof x> => !!x);
-  const fluor = fluorescenceAreaChannels(data.channels);
+  // Channels with intensity columns: every fluorescence area channel, plus any the user added (e.g. FSC-A).
+  const [extra, setExtra] = useState<string[]>(() => readList(QUICK_EXTRA_KEY, []));
+  const auto = fluorescenceAreaChannels(data.channels);
+  const fluor = [...auto, ...extra.filter((ch) => !auto.includes(ch) && data.channels.some((x) => x.name === ch))];
   const allCols: QuickCol[] = [
     { key: 'Count', stat: 'Count', get: (st) => st.count },
     { key: '% Parent', stat: '% Parent', get: (st) => st.pctParent },
@@ -199,23 +212,15 @@ export function StatsAndAssaysView() {
     );
   const [batch, toggle] = useState(false);
   // Quick table: columns the user removed (by header name), kept between visits.
-  const [hidden, setHidden] = useState<string[]>(() => {
-    try {
-      const stored = localStorage.getItem(QUICK_HIDDEN_KEY);
-      if (stored == null) return DEFAULT_HIDDEN;
-      const v = JSON.parse(stored);
-      return Array.isArray(v) ? v.filter((x) => typeof x === 'string') : DEFAULT_HIDDEN;
-    } catch {
-      return DEFAULT_HIDDEN;
-    }
-  });
+  const [hidden, setHidden] = useState<string[]>(() => readList(QUICK_HIDDEN_KEY, DEFAULT_HIDDEN));
   useEffect(() => {
     try {
       localStorage.setItem(QUICK_HIDDEN_KEY, JSON.stringify(hidden));
+      localStorage.setItem(QUICK_EXTRA_KEY, JSON.stringify(extra));
     } catch {
       /* storage unavailable */
     }
-  }, [hidden]);
+  }, [hidden, extra]);
   const isHidden = (col: QuickCol) => hidden.includes(col.stat) || hidden.includes(col.key);
   // Row indices of the visible columns (0 = Sample, 1 = Population).
   const shown = [0, 1, ...allCols.flatMap((col, i) => (isHidden(col) ? [] : [i + 2]))];
@@ -226,10 +231,25 @@ export function StatsAndAssaysView() {
     const m = data.channels.find((ch) => ch.name === name);
     return m?.stain && m.stain !== m.name ? m.stain + ' · ' + m.name : name;
   };
-  // "Add back" offers whole statistics (all channels) and single removed columns.
-  const addBack = hidden.filter(
-    (h) => INTENSITY.some(([st]) => st === h) || allCols.some((col) => col.key === h && !hidden.includes(col.stat)),
-  );
+  // "Add column": a statistic, and for intensity statistics a channel or all fluorescence channels.
+  const [pickStat, setPickStat] = useState('MFI');
+  const [pickCh, setPickCh] = useState('*');
+  const addColumn = () => {
+    if (BASE_STATS.includes(pickStat)) return setHidden(hidden.filter((h) => h !== pickStat));
+    if (pickCh === '*') return setHidden(hidden.filter((h) => h !== pickStat && !h.startsWith(pickStat + ' · ')));
+    const isNew = !fluor.includes(pickCh);
+    const channels = isNew ? [...fluor, pickCh] : fluor;
+    let next = hidden;
+    // Showing one channel of a statistic hidden for all channels: hide the others one by one instead.
+    if (next.includes(pickStat))
+      next = [...next.filter((h) => h !== pickStat), ...channels.map((ch) => pickStat + ' · ' + ch)];
+    // A newly added channel brings only the chosen statistic.
+    if (isNew) {
+      setExtra([...extra, pickCh]);
+      next = [...next, ...INTENSITY.map(([st]) => st + ' · ' + pickCh).filter((k) => k !== pickStat + ' · ' + pickCh)];
+    }
+    setHidden([...new Set(next.filter((h) => h !== pickStat + ' · ' + pickCh))]);
+  };
   const group = useResult(
     async () => (batch ? run('groupStats', study.samples, activeChannel, s.exclude) : undefined),
     [batch, study.samples, activeChannel, s.exclude],
@@ -398,29 +418,35 @@ export function StatsAndAssaysView() {
                 </summary>
                 <p>
                   Summarizes every population of{' '}
-                  {tableSamples.length ? 'each sample in the Statistics table above' : 'the selected sample'}. MFI (and
-                  any other intensity statistic you add back) has one column per fluorescence area channel
-                  {fluor.length ? ' (' + fluor.length + ' in this file)' : ''}. Scatter and time channels are left out.
+                  {tableSamples.length ? 'each sample in the Statistics table above' : 'the selected sample'}. By default
+                  MFI has one column per fluorescence area channel{auto.length ? ' (' + auto.length + ' in this file)' : ''}.
+                  Add the statistics you want as columns, for all channels or one, and remove any column with ×.
                   {!hidden.includes('Stain Index') && ' Stain index uses the rest of each parent as the negative reference.'}
                 </p>
                 <div className="row wrap quickTableControls">
-                  {addBack.length > 0 && (
-                    <label className="row" style={{ gap: 4 }}>
-                      <span className="smallText">Add back</span>
-                      <select
-                        data-testid="quick-add-col"
-                        value=""
-                        onChange={(e) => e.target.value && setHidden(hidden.filter((h) => h !== e.target.value))}
-                      >
-                        <option value="">Choose a column…</option>
-                        {addBack.map((h) => (
-                          <option key={h} value={h}>
-                            {INTENSITY.some(([st]) => st === h) ? h + ' (all channels)' : h}
+                  <span className="smallText">Add column</span>
+                  <select aria-label="Quick table statistic" data-testid="quick-add-stat" value={pickStat} onChange={(e) => setPickStat(e.target.value)}>
+                    {[...BASE_STATS, ...INTENSITY.map(([st]) => st)].map((st) => (
+                      <option key={st} value={st}>
+                        {st}
+                      </option>
+                    ))}
+                  </select>
+                  {!BASE_STATS.includes(pickStat) && (
+                    <select aria-label="Quick table channel" data-testid="quick-add-channel" value={pickCh} onChange={(e) => setPickCh(e.target.value)}>
+                      <option value="*">All fluorescence channels</option>
+                      {data.channels
+                        .filter((ch) => !/^time$/i.test(ch.name))
+                        .map((ch) => (
+                          <option key={ch.name} value={ch.name}>
+                            {chLabel(ch.name)}
                           </option>
                         ))}
-                      </select>
-                    </label>
+                    </select>
                   )}
+                  <button data-testid="quick-add-col" onClick={addColumn}>
+                    <Icon name="plus" size={12} /> Add column
+                  </button>
                   <span style={{ flex: 1 }} />
                   <DownloadMenu
                     name="Quick table"

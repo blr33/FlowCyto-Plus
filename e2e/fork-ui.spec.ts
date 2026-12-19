@@ -121,7 +121,7 @@ test('samples can be reordered by dragging; plots stay with their sample', async
   await expect(page.getByLabel('Panel 1 title')).toHaveValue(/Healthy Donor 1/);
 });
 
-test('quick table: one MFI column per fluorescence area channel; columns can be removed and added back', async ({ page }) => {
+test('quick table: one MFI column per fluorescence area channel; columns are added and removed like the Statistics table', async ({ page }) => {
   await page.getByTestId('tab-stats').click();
   await expect(page.getByLabel('Marker channel')).toHaveCount(0);
   const quick = page.getByTestId('auto-stats');
@@ -142,8 +142,23 @@ test('quick table: one MFI column per fluorescence area channel; columns can be 
   await expect(head).not.toContainText('Median');
   await table.getByRole('button', { name: 'Remove column % Total' }).click();
   await expect(head.locator('th')).toHaveCount(4 + n);
-  await page.getByTestId('quick-add-col').selectOption('Median');
+  // Add columns the same way as in the Statistics table: a statistic, then all channels or one.
+  await page.getByTestId('quick-add-stat').selectOption('Median');
+  await page.getByTestId('quick-add-col').click();
   await expect(head.locator('th').filter({ hasText: 'Median' })).toHaveCount(n);
+  await page.getByTestId('quick-add-stat').selectOption('% Total');
+  await expect(page.getByTestId('quick-add-channel')).toHaveCount(0);
+  await page.getByTestId('quick-add-col').click();
+  await expect(head).toContainText('% Total');
+  // One statistic on one non-fluorescence channel.
+  await page.getByTestId('quick-add-stat').selectOption('gMFI');
+  await page.getByTestId('quick-add-channel').selectOption('FSC-A');
+  await page.getByTestId('quick-add-col').click();
+  await expect(head.locator('th').filter({ hasText: 'gMFI' })).toHaveCount(1);
+  await expect(head.locator('th').filter({ hasText: 'gMFI' })).toContainText('FSC-A');
+  await expect(head.locator('th').filter({ hasText: 'FSC-A' })).toHaveCount(1);
+  await table.getByRole('button', { name: 'Remove column gMFI · FSC-A' }).click();
+  await expect(head).not.toContainText('gMFI');
   // The Marker picker returns at the top only for the Batch Group Table.
   await page.getByRole('button', { name: 'Batch Group Table' }).click();
   await expect(page.getByLabel('Marker channel')).toBeVisible();

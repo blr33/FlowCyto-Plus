@@ -5,6 +5,12 @@ maintained by [blr33](https://github.com/blr33). It is not the official FlowCyto
 Everything below differs from the upstream project, newest first.
 Upstream base: commit `203c558` (FlowCyto v0.1.10).
 
+## 2026-12-19 · Quick table: add columns like the Statistics table
+
+- The Quick table has the same "Add column" control as the Statistics table: pick a statistic, then
+  "All fluorescence channels" or one channel (scatter channels such as FSC-A included). This replaces the
+  "Add back" menu. Every statistic column has an × to remove it.
+
 ## 2026-12-19 · Quick table: every fluorescence channel
 
 - The Quick table now has one MFI column per fluorescence area channel in the file (for example APC-A,
