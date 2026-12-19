@@ -31,6 +31,9 @@ Upstream base: commit `203c558` (FlowCyto v0.1.10).
   to the workflow run. Run it from the **Actions** tab. The app is unsigned: on first launch,
   allow it under **System Settings → Privacy & Security → Open Anyway**.
 
+- `.github/workflows/pages.yml` (GitHub Pages deploy) only runs in the upstream repository,
+  so it no longer fails in this fork.
+
 ## Tests
 
 - New: `apps/web/test/zoom.test.ts`, `e2e/zoom.spec.ts`.

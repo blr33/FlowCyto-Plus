@@ -22,6 +22,8 @@ concurrency:
 
 jobs:
   build:
+    # Only the upstream repository publishes GitHub Pages; forks skip this workflow.
+    if: github.repository == 'jameshyojaelee/FlowCyto'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
