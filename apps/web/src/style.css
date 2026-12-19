@@ -2894,3 +2894,16 @@ input[type='number'],
   color: var(--amber);
   font-size: 11px;
 }
+
+/* Let the sidebar workspace header shrink to the sidebar width. With wider system
+   fonts (e.g. GitHub's Linux runners) its intrinsic width exceeded a 238px sidebar. */
+.workspace-head {
+  grid-template-columns: minmax(0, 1fr);
+}
+.workspace-head > *,
+.fixtureSelect {
+  min-width: 0;
+}
+.wsActionRow {
+  grid-template-columns: minmax(0, 1fr) auto auto;
+}

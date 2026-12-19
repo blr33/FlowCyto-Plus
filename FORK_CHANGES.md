@@ -5,10 +5,12 @@ maintained by [blr33](https://github.com/blr33). It is not the official FlowCyto
 Everything below differs from the upstream project, newest first.
 Upstream base: commit `203c558` (FlowCyto v0.1.10).
 
-## 2026-12-18 · Download button for this fork
+## 2026-12-18 · Download button for this fork, sidebar fix
 
 - The README's download button and Mac links now point to this fork's own releases.
   Windows, Linux, and Web Studio links are marked as the original FlowCyto.
+- Fixed a 6-pixel horizontal overflow in the sidebar's workspace header at 1280-pixel window
+  widths with wider system fonts (seen on GitHub's Linux test machines). This was in the original code.
 
 ## 2026-12-18 · Side plots and simpler canvas
 
