@@ -1,11 +1,11 @@
-name: macOS installer (zoom build)
+name: macOS installer (blr33 fork)
 
 # Builds only the macOS universal .dmg and attaches it to the run as a downloadable artifact.
 on:
   workflow_dispatch:
   push:
     branches:
-      - feature/gating-plot-zoom
+      - main
 
 permissions:
   contents: read

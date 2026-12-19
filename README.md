@@ -1,3 +1,9 @@
+> [!IMPORTANT]
+> **This is a fork of [FlowCyto](https://github.com/jameshyojaelee/FlowCyto) by jameshyojaelee, maintained by [blr33](https://github.com/blr33).**
+> It adds zoom for gating plots, user-built side plots, and a simpler canvas without the Flow-rate QC panel.
+> See **[FORK_CHANGES.md](FORK_CHANGES.md)** for the full log of changes. Download links further down this page point to the *upstream* releases;
+> builds of this fork come from the **macOS installer** workflow in this repository's Actions tab.
+
 <div align="center">
   <img src="assets/flowcyto-icon.svg" alt="FlowCyto" width="96" height="96" />
   <h1>FlowCyto</h1>
