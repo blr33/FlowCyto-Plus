@@ -212,6 +212,7 @@ export function LayoutComposer() {
     };
   }, [study.samples, layout, exclude, exportConfig]);
 
+  const [reportGroup, setReportGroup] = useState('');
   if (!layout || !study.samples.length) {
     return (
       <div className="page">
@@ -329,6 +330,33 @@ export function LayoutComposer() {
     });
   }
 
+  /** Batch report (fork): the whole layout repeated once per sample, as one PDF. */
+  const groups = [...new Set(study.samples.map((x) => x.group).filter((g): g is string => !!g))];
+  const reportSamples = study.samples
+    .map((x, idx) => ({ x, idx }))
+    .filter(({ x }) => x.role === 'sample' && (!reportGroup || x.group === reportGroup));
+  function batchReport() {
+    void s.task(async () => {
+      const batchPanels = reportSamples.flatMap(({ x, idx }) =>
+        panels.map((p) => ({
+          ...p,
+          sample: idx,
+          title: p.title ? x.name + ' · ' + p.title : '',
+          layers: p.layers?.map((l) => (l.sample === p.sample ? { ...l, sample: idx } : l)),
+        })),
+      );
+      const { file } = await run(
+        'figure',
+        study.samples,
+        { ...layout!, panels: batchPanels },
+        exclude,
+        'pdf',
+        { ...exportConfig, cols: Math.max(1, panels.length) },
+      );
+      await save('batch-report' + (reportGroup ? '-' + reportGroup : '') + '.pdf', file!, 'application/pdf');
+    });
+  }
+
   function downloadPng() {
     void s.task(async () => {
       const { file } = await run('figure', study.samples, layout!, exclude, 'svg', exportConfig);
@@ -425,6 +453,27 @@ export function LayoutComposer() {
             <Icon name="export" />
             Export PDF
           </button>
+          <span className="row batchReport" style={{ gap: 4 }}>
+            <button
+              data-testid="batch-report"
+              disabled={!panels.length || reportSamples.length < 1}
+              title="One PDF with this layout repeated for every sample: one row per sample"
+              onClick={batchReport}
+            >
+              <Icon name="export" />
+              Batch report
+            </button>
+            {groups.length > 0 && (
+              <select aria-label="Batch report samples" value={reportGroup} onChange={(e) => setReportGroup(e.target.value)}>
+                <option value="">All samples</option>
+                {groups.map((g) => (
+                  <option key={g} value={g}>
+                    Group {g}
+                  </option>
+                ))}
+              </select>
+            )}
+          </span>
           <button onClick={() => s.setDialog('notion')}>
             <Icon name="export" />
             Share to Notion

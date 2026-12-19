@@ -312,6 +312,7 @@ export function WorkspaceTree() {
                               <div className="smallText">
                                 <span>{a.role === 'sample' ? a.data.modality : a.role.replace('_', ' ')}</span>{' '}
                                 · {num(a.data.eventCount)}
+                                {a.group && <span className="sampleGroupTag"> · {a.group}</span>}
                               </div>
                             </div>
                           </button>
@@ -372,7 +373,9 @@ export function WorkspaceTree() {
           title={
             group.length < 2
               ? 'Need at least 2 biological samples to apply gates across a group'
-              : 'Copy active sample gates to all other biological samples (replaces existing gates on those samples)'
+              : s.sample.group
+                ? 'Copy active sample gates to the other samples in group ' + s.sample.group + ' (replaces their gates)'
+                : 'Copy active sample gates to all other biological samples (replaces existing gates on those samples)'
           }
           data-testid="apply-group"
           onClick={s.batch}

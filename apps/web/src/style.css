@@ -3266,3 +3266,11 @@ th .quickTh > button.flat {
   outline-offset: -1px;
   border-radius: 6px;
 }
+.groupInput {
+  width: 120px;
+  padding: 3px 6px;
+  font-size: 12px;
+}
+.sampleGroupTag {
+  font-weight: 600;
+}

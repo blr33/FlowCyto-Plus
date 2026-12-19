@@ -172,3 +172,29 @@ test('drop a population on another sample to copy its gates; undo restores', asy
   await expect(page.getByTestId('sample-0')).toHaveClass(/active/);
   await expect(page.getByRole('button', { name: 'Undo' })).toBeEnabled();
 });
+
+test('samples table: keywords, groups limit Apply Gates to Group, batch report PDF', async ({ page }) => {
+  await page.getByTestId('tab-stats').click();
+  const table = page.getByTestId('samples-table');
+  await table.locator('summary').click();
+  await expect(table.locator('tbody tr').first()).toContainText('Healthy Donor 1');
+  const options = page.getByTestId('add-keyword').locator('option');
+  expect(await options.count()).toBeGreaterThan(1);
+  const first = await options.nth(1).getAttribute('value');
+  await page.getByTestId('add-keyword').selectOption(first!);
+  await expect(table.locator('thead')).toContainText(first!);
+  await page.getByLabel('Group for Healthy Donor 1').fill('Control');
+  await page.getByLabel('Group for Healthy Donor 1').press('Enter');
+  await expect(page.getByTestId('sample-0')).toContainText('Control');
+  await page.getByTestId('apply-group').click();
+  await expect(page.getByText(/Applied \d+ gates? to 1 sample in group Control/)).toBeVisible();
+  // Batch report: one PDF with the layout repeated per sample.
+  await page.getByTestId('tab-layout').click();
+  await page.getByTestId('gate-ai_t_cells').dragTo(page.getByTestId('layout-drop'));
+  await expect(page.getByLabel('Batch report samples')).toBeVisible();
+  const download = page.waitForEvent('download');
+  await page.getByTestId('batch-report').click();
+  const file = await download;
+  expect(file.suggestedFilename()).toBe('batch-report.pdf');
+  expect(await file.failure()).toBeNull();
+});

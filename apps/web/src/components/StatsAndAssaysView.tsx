@@ -6,6 +6,7 @@ import { run, useResult } from '../store/compute';
 
 import { Channel, Icon, num, save } from './UI';
 import { StatsTable } from './StatsTable';
+import { SamplesTable } from './SamplesTable';
 
 const QUICK_HIDDEN_KEY = 'flowcyto.quickTable.hidden.v1';
 /** Shown only when added back from the Quick table's "Add back" menu. */
@@ -332,6 +333,7 @@ export function StatsAndAssaysView() {
             + FCS reference · Switch to <strong>Batch Group Table</strong> for multi-sample CSV/Prism tables.
           </p>
           <StatsTable />
+          <SamplesTable />
           {value ? (
             <>
               <Assays {...value} />

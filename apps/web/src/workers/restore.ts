@@ -78,6 +78,7 @@ export function studioState(ws: c.FlowCytoWorkspace) {
     exclude: boolean;
     disabledComp?: c.CompensationMatrix;
     eventKeys?: (string | null)[];
+    sampleGroups?: string[];
     sampleGates: Record<string, c.GateNode[]>;
     derived: Derived[][];
     views: Record<string, View>;
@@ -105,6 +106,8 @@ export function restoreStudio(
     remaining.delete(sample);
     const next = attach(sample, saved.derived?.[Number(ref.id)] ?? []);
     if (ref.role) next.role = ref.role;
+    const grp = saved.sampleGroups?.[Number(ref.id)];
+    if (typeof grp === 'string' && grp.trim()) next.group = grp.trim();
     const rawGates = ref.id === String(index) ? ws.gates : (saved.sampleGates?.[ref.id] ?? []);
     next.gates = rawGates.map((g) => c.GateNodeSchema.parse(g));
     c.evaluateGateDag(next.data, next.gates);

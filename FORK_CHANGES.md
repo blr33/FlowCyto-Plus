@@ -5,6 +5,16 @@ maintained by [blr33](https://github.com/blr33). It is not the official FlowCyto
 Everything below differs from the upstream project, newest first.
 Upstream base: commit `203c558` (FlowCyto v0.1.10).
 
+## 2026-12-19 · Sample groups, keyword columns, batch report
+
+- **Samples, groups and keywords** (Stats Table tab): one row per sample with an editable Group and
+  any keyword stored in the data files (date, well, tube name, ...) as sortable columns; × removes a
+  keyword column. Groups are saved with the workspace and shown in the Samples list.
+- **Apply Gates to Group** now copies only to samples in the active sample's group when it has one;
+  without groups it copies to all samples as before.
+- **Batch report** (Layout tab): one PDF with the current layout repeated for every sample, one row
+  per sample, optionally only for one group.
+
 ## 2026-12-19 · Copy a gate to one sample
 
 - Drag a population from the Populations list onto another sample in the Samples list to copy that

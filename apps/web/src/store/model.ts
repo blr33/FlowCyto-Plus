@@ -25,6 +25,8 @@ export type Sample = {
   residual?: number;
   derived?: Derived[];
   eventKey?: string;
+  /** User-defined sample group, e.g. a condition (fork). */
+  group?: string;
 };
 export type Study = {
   fixture: Fixture | 'local';
@@ -92,6 +94,7 @@ export function snapshot(
     sampleGates: Object.fromEntries(samples.map((s, i) => [i, s.gates])),
     eventKeys: samples.map((s) => s.eventKey),
     derived: samples.map((s) => s.derived ?? []),
+    sampleGroups: samples.map((s) => s.group ?? ''),
   };
   return {
     ...workspace,
