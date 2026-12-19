@@ -688,7 +688,7 @@ export function Overlays() {
             <span>
               Open <b>Layout</b> for multi-panel Illustrator-clean SVG, Vector
               PDF, or 300 DPI PNG at exact journal widths. Open{" "}
-              <b>Stats &amp; Assays</b> for Prism <code>.pzfx</code>, FlowJo{" "}
+              <b>Stats Table</b> for Prism <code>.pzfx</code>, FlowJo{" "}
               <code>.wsp</code>, R/Python scripts, and Notion ELN. Open{" "}
               <b>High-Dim</b> for PCA, UMAP, and FlowSOM.
             </span>

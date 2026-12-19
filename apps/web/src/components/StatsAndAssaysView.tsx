@@ -215,7 +215,7 @@ export function StatsAndAssaysView() {
     <div className="page">
       <div className="row spread wrap">
         <div>
-          <h1>Stats & Assays</h1>
+          <h1>Stats Table</h1>
           <p className="tabSubtitle">
             Population counts, % Parent, and MFI/rSD with 1-click export to GraphPad Prism (.pzfx), FlowJo (.wsp), R/Python scripts, and Notion ELN.
           </p>

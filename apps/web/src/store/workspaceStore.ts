@@ -21,7 +21,7 @@ import { run, useResult } from './compute';
 export const tabs = {
   canvas: 'Canvas',
   layout: 'Layout',
-  stats: 'Stats & Assays',
+  stats: 'Stats Table',
   compensation: 'Compensation',
   highdim: 'High-Dim',
 };
