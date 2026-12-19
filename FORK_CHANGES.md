@@ -14,7 +14,8 @@ Upstream base: commit `203c558` (FlowCyto v0.1.10).
 - **Simpler new-project dialog.** "Open / New" now shows only the upload area. The "Start new /
   Add samples" switch appears only when your own project is open.
 - **Settings.** The import format override, the desktop vault, and the AI agent setup moved to a new
-  Settings dialog (gear icon in the top bar); nothing was removed.
+  Settings dialog (gear icon in the top bar on wide windows; on narrower windows, "Settings" in
+  the command palette); nothing was removed.
 
 ## 2026-12-19 · Layout composer rebuilt around drag and drop
 

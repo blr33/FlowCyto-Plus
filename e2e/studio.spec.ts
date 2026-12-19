@@ -44,6 +44,14 @@ async function setQcExclusion(page: Page, on: boolean) {
   await (on ? expect(notice).toBeVisible() : expect(notice).toBeHidden());
 }
 
+async function openSettings(page: Page) {
+  const search = page.getByTestId('command-palette').getByRole('searchbox');
+  await page.getByRole('button', { name: 'Command palette' }).click();
+  await search.fill('Settings');
+  await search.press('Enter');
+  await expect(page.getByTestId('settings-modal')).toBeVisible();
+}
+
 async function choose(page: Page, fixture: string) {
   const switcher = page.getByTestId('fixture-switcher');
   await switcher.selectOption(fixture);
@@ -827,7 +835,7 @@ test('native file startup and Finder events, vault round trip and installer prev
   expect(saveLog[3].args.initialDir).toBe('/projects/exp1');
   expect(saveLog[3].args.defaultName).toBe('exp1.flowcyto.json');
   await setQcExclusion(page, true);
-  await id('header-settings').click();
+  await openSettings(page);
   await page.getByRole('button', { name: 'Save to Vault' }).click();
   await expect(id('settings-modal')).toContainText('Saved workspace');
   await page.getByRole('button', { name: 'Preview Config Paths' }).click();
@@ -836,7 +844,7 @@ test('native file startup and Finder events, vault round trip and installer prev
   await expect(id('settings-modal')).toContainText('Installed for codex');
   await page.keyboard.press('Escape');
   await setQcExclusion(page, false);
-  await id('header-settings').click();
+  await openSettings(page);
   await page.getByRole('button', { name: 'Open from Vault' }).click();
   await expect(id('qc-exclusion-notice')).toBeVisible();
   await page.evaluate(() =>

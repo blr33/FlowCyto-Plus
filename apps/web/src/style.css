@@ -3161,3 +3161,16 @@ input[type='number'],
 #settings-modal h3 {
   margin: 0 0 6px;
 }
+/* Keep the top bar within 1280 px now that it has Tutorial and Settings.
+   Below 1440 px Settings stays reachable from the command palette. */
+@media (max-width: 1440px) {
+  header .headerTutorialBtn > span,
+  header [data-testid='header-settings'] {
+    display: none;
+  }
+}
+@media (max-width: 1360px) {
+  .cmdTrigger code {
+    display: none;
+  }
+}

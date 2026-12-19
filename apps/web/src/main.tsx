@@ -375,6 +375,7 @@ function Studio() {
                     type="button"
                     className="flat headerTutorialBtn"
                     data-testid="header-tutorial"
+                    aria-label="Tutorial"
                     title="Tutorial: open an example dataset"
                     onClick={() => s.setDialog('tutorial')}
                   >

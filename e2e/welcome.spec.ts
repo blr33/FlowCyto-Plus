@@ -52,6 +52,7 @@ test('opens to a clean start screen; demos live under Tutorial', async ({ page }
   await expect(modal.getByTestId('demo-card-pbmc')).toHaveCount(0);
   await expect(modal).not.toContainText('Migration source');
   await modal.getByRole('button', { name: 'Close' }).click();
+  await page.setViewportSize({ width: 1600, height: 900 });
   await page.getByTestId('header-settings').click();
   await expect(page.getByTestId('settings-modal').getByTestId('import-source')).toBeVisible();
 });
