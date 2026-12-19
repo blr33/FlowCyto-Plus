@@ -5,6 +5,10 @@ maintained by [blr33](https://github.com/blr33). It is not the official FlowCyto
 Everything below differs from the upstream project, newest first.
 Upstream base: commit `203c558` (FlowCyto v0.1.10).
 
+## 2026-12-19 · Tab order
+
+- Top bar tabs now read Canvas, Layout, Stats & Assays, Compensation, High-Dim.
+
 ## 2026-12-19 · Reorder samples by dragging
 
 - Drag a sample up or down in the Samples list to change the order; a line shows where it will land.

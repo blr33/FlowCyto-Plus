@@ -21,8 +21,8 @@ import { run, useResult } from './compute';
 export const tabs = {
   canvas: 'Canvas',
   layout: 'Layout',
-  compensation: 'Compensation',
   stats: 'Stats & Assays',
+  compensation: 'Compensation',
   highdim: 'High-Dim',
 };
 export type Tab = keyof typeof tabs;
