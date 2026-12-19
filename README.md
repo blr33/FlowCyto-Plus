@@ -2,7 +2,7 @@
 > **This is a fork of [FlowCyto](https://github.com/jameshyojaelee/FlowCyto) by jameshyojaelee, maintained by [blr33](https://github.com/blr33).**
 > It adds zoom for gating plots, user-built side plots, a custom drag-and-drop statistics table, a reorganized sidebar, and a simpler canvas without the Flow-rate QC panel.
 > See **[FORK_CHANGES.md](FORK_CHANGES.md)** for the full log of changes.
-> **[Download this fork for Mac (.dmg)](https://github.com/blr33/FlowCyto/releases/latest/download/FlowCyto-macOS.dmg)** · [all releases of this fork](https://github.com/blr33/FlowCyto/releases).
+> **[Download this fork for Mac (.dmg)](https://github.com/blr33/FlowCyto-Plus/releases/latest/download/FlowCyto-macOS.dmg)** · [all releases of this fork](https://github.com/blr33/FlowCyto-Plus/releases).
 > Windows, Linux, and Web Studio links below are the *original* FlowCyto, without this fork's changes.
 
 <div align="center">
@@ -12,12 +12,12 @@
   A modern MIT-licensed alternative to FlowJo, FCS Express, Cytobank, and OMIQ — built on one deterministic scientific engine across Desktop, Web, CLI, and MCP.</p>
 
   <p>
-    <a href="https://github.com/blr33/FlowCyto/releases/latest/download/FlowCyto-macOS.dmg"><img src="assets/btn-download.svg" alt="Download this fork for Mac" height="40" /></a>&nbsp;&nbsp;
+    <a href="https://github.com/blr33/FlowCyto-Plus/releases/latest/download/FlowCyto-macOS.dmg"><img src="assets/btn-download.svg" alt="Download this fork for Mac" height="40" /></a>&nbsp;&nbsp;
     <a href="#cli--ai-agent-quickstart"><img src="assets/btn-cli.svg" alt="Install CLI & MCP" height="40" /></a>
   </p>
 
   <p>
-    <sub>This fork: <a href="https://github.com/blr33/FlowCyto/releases/latest/download/FlowCyto-macOS.dmg"><strong>Mac (.dmg)</strong></a> · <a href="https://github.com/blr33/FlowCyto/releases">All releases of this fork</a><br/>Original FlowCyto (without this fork's changes): <a href="https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-Windows-Setup.exe">Windows (.exe)</a> · <a href="https://jameshyojaelee.github.io/FlowCyto/download/#linux">Linux (.deb / .AppImage)</a> · <a href="https://jameshyojaelee.github.io/FlowCyto/">Web Studio</a> · <a href="https://github.com/jameshyojaelee/FlowCyto/releases/latest">Original releases</a></sub>
+    <sub>This fork: <a href="https://github.com/blr33/FlowCyto-Plus/releases/latest/download/FlowCyto-macOS.dmg"><strong>Mac (.dmg)</strong></a> · <a href="https://github.com/blr33/FlowCyto-Plus/releases">All releases of this fork</a><br/>Original FlowCyto (without this fork's changes): <a href="https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-Windows-Setup.exe">Windows (.exe)</a> · <a href="https://jameshyojaelee.github.io/FlowCyto/download/#linux">Linux (.deb / .AppImage)</a> · <a href="https://jameshyojaelee.github.io/FlowCyto/">Web Studio</a> · <a href="https://github.com/jameshyojaelee/FlowCyto/releases/latest">Original releases</a></sub>
   </p>
 
   <p>
@@ -67,7 +67,7 @@
 
 | Platform | 1-Click Download / Launch | First-Time Install Guide |
 | :--- | :--- | :--- |
-| **Mac** (Apple Silicon &amp; Intel) · **this fork** | [**FlowCyto-macOS.dmg**](https://github.com/blr33/FlowCyto/releases/latest/download/FlowCyto-macOS.dmg) | Drag **FlowCyto** to **Applications**; on macOS Sequoia allow once in **System Settings → Privacy &amp; Security → Open Anyway** (or run `xattr -dr com.apple.quarantine /Applications/FlowCyto.app`) *(unsigned open-source app)* |
+| **Mac** (Apple Silicon &amp; Intel) · **this fork** | [**FlowCyto-macOS.dmg**](https://github.com/blr33/FlowCyto-Plus/releases/latest/download/FlowCyto-macOS.dmg) | Drag **FlowCyto** to **Applications**; on macOS Sequoia allow once in **System Settings → Privacy &amp; Security → Open Anyway** (or run `xattr -dr com.apple.quarantine /Applications/FlowCyto.app`) *(unsigned open-source app)* |
 | **Windows** (10 / 11 64-bit) · *original FlowCyto* | [**FlowCyto-Windows-Setup.exe**](https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-Windows-Setup.exe) | Run the installer *(if Windows SmartScreen prompts, click **More info → Run anyway**)* · [Enterprise `.msi`](https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-Windows.msi) |
 | **Linux** (x64 &amp; ARM64) · *original FlowCyto* | [**Ubuntu / Debian `.deb`**](https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-Linux-x64.deb) · [**`.AppImage`**](https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-Linux-x64.AppImage) | `sudo apt install ./FlowCyto-Linux-x64.deb` (for `.AppImage` on Ubuntu 24.04 install `libfuse2t64` or pass `--appimage-extract-and-run`) · [Fedora `.rpm`](https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-Linux-x64.rpm) · [ARM64 `.deb`](https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-Linux-arm64.deb) · [ARM64 `.rpm`](https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-Linux-arm64.rpm) *(NVIDIA DMA-BUF guard built in)* |
 | **Browser** (Zero Install) · *original FlowCyto* | [**Open FlowCyto Web Studio**](https://jameshyojaelee.github.io/FlowCyto/) | Runs 100% locally inside Chrome, Safari, Edge, or Firefox — your `.fcs` files never leave your computer |

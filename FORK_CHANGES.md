@@ -114,7 +114,7 @@ Upstream base: commit `203c558` (FlowCyto v0.1.10).
 
 - `.github/workflows/macos-build.yml` builds a universal macOS installer (`.dmg`). Every push to
   `main` publishes it as this fork's latest
-  [GitHub Release](https://github.com/blr33/FlowCyto/releases/latest), which the README's
+  [GitHub Release](https://github.com/blr33/FlowCyto-Plus/releases/latest), which the README's
   download button links to. It can also be run by hand from the **Actions** tab. The app is unsigned: on first launch,
   allow it under **System Settings → Privacy & Security → Open Anyway**.
 
