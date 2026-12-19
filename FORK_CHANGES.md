@@ -5,6 +5,23 @@ maintained by [blr33](https://github.com/blr33). It is not the official FlowCyto
 Everything below differs from the upstream project, newest first.
 Upstream base: commit `203c558` (FlowCyto v0.1.10).
 
+## 2026-12-18 · Sidebar layout, side-plot labels, custom stats table
+
+- **Populations above Samples.** The Populations list now sits at the top of the left panel in a
+  fixed pane half the panel's height; Samples sit below. Each scrolls on its own.
+- **Controls only on the Compensation tab.** Control samples (FMO, unstained, single stain) and the
+  sample-type menu appear only on the Compensation tab. Elsewhere a single line shows how many
+  controls exist and opens that tab. The old click-to-cycle sample-type button is replaced by a
+  menu, so a mistaken change can be set back directly.
+- **Side plots** now read "Gated on <full population name>" at the top; the event count is removed.
+- **Custom statistics table** on the Stats tab. Drag populations or samples from the left panel onto
+  the table to add rows (a population is added for every sample already in the table, and a sample
+  for every population already in it). Add the statistics you want as columns (Count, % of Parent,
+  % of Total, Mean, Geometric Mean, Median, Robust SD, CV, Robust CV, Stain Index, each per
+  parameter where relevant). Remove rows and columns with ×. Export the table as CSV. The table is
+  remembered between visits. The previous automatic all-populations table is still available,
+  collapsed, below it.
+
 ## 2026-12-18 · Download button for this fork, sidebar fix
 
 - The README's download button and Mac links now point to this fork's own releases.
@@ -45,5 +62,5 @@ Upstream base: commit `203c558` (FlowCyto v0.1.10).
 
 ## Tests
 
-- New: `apps/web/test/zoom.test.ts`, `e2e/zoom.spec.ts`.
+- New: `apps/web/test/zoom.test.ts`, `e2e/zoom.spec.ts`, `e2e/fork-ui.spec.ts`.
 - Updated: `e2e/studio.spec.ts` and `e2e/adversarial.spec.ts` for the new layout.

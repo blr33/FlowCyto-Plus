@@ -617,6 +617,59 @@ function fmoCheck(
   const thresholdRaw = vals[Math.min(vals.length - 1, Math.floor(0.99 * (vals.length - 1)))];
   return { thresholdRaw, eventCount: vals.length };
 }
+/**
+ * Statistics for the custom Stats table: the requested populations of one sample, with
+ * channel statistics and stain index for the requested channels only.
+ */
+function tableStats(ds: Data, gates: Gate[], gateIds: string[], channels: string[], rootMask?: Uint8Array) {
+  const evaluation = evaluate(ds, gates, rootMask);
+  const wanted = new Set(gateIds);
+  const known = new Set(channels.filter((ch) => c.resolveChannelIndex(ds, ch) >= 0));
+  const rows = c
+    .computePopulationStats(ds, gates, { channels: [...known], evaluation, rootMask })
+    .filter((row) => wanted.has(row.gateId));
+  const out: Record<
+    string,
+    {
+      count: number;
+      pctParent: number;
+      pctTotal: number;
+      channels: Record<string, { mean: number; gMFI: number; median: number; rSD: number; cv: number; rCV: number; stain: number }>;
+    }
+  > = {};
+  for (const row of rows) {
+    const mask = row.gateId === 'root' ? null : evaluation.masks.get(row.gateId);
+    const parent = row.parentId ? evaluation.masks.get(row.parentId) : rootMask;
+    const chans: (typeof out)[string]['channels'] = {};
+    for (const name of known) {
+      const st = row.channels[ds.channels[c.resolveChannelIndex(ds, name)].name];
+      const stain =
+        mask && row.count && row.parentCount > row.count
+          ? c.computeStainIndex(
+              ds.columns[c.resolveChannelIndex(ds, name)],
+              mask,
+              mask.map((x, i) => +(!x && (!parent || parent[i]))),
+            )
+          : NaN;
+      chans[name] = {
+        mean: st?.mean ?? NaN,
+        gMFI: st?.gMFI ?? NaN,
+        median: st?.median ?? NaN,
+        rSD: st?.rSD ?? NaN,
+        cv: st?.cv ?? NaN,
+        rCV: st?.rCV ?? NaN,
+        stain,
+      };
+    }
+    out[row.gateId] = {
+      count: row.count,
+      pctParent: row.parentCount ? row.pctParent : NaN,
+      pctTotal: row.totalCount ? row.pctTotal : NaN,
+      channels: chans,
+    };
+  }
+  return out;
+}
 function stats(ds: Data, gates: Gate[], channel: string, rootMask?: Uint8Array) {
   const evaluation = evaluate(ds, gates, rootMask);
   const rows = c
@@ -952,6 +1005,7 @@ function batch(study: Study, index: number) {
   });
 }
 export const jobs = {
+  tableStats,
   figure,
   csv,
   python,

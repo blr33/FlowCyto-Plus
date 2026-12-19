@@ -2873,21 +2873,42 @@ input[type='number'],
   line-height: 1;
 }
 .gatedOn {
+  position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  min-width: 0;
-  font-size: 11px;
-}
-.gatedOn select {
   min-width: 0;
   max-width: 100%;
-  padding: 1px 4px;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.gatedOnText {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 2px 6px;
   border-radius: 4px;
   border: 1px solid var(--line);
   background: color-mix(in srgb, var(--gate, var(--ink)) 7%, transparent);
-  font-size: 11.5px;
+  color: var(--mute);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.gatedOnText strong {
+  color: var(--ink);
   font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.gatedOn:hover .gatedOnText {
+  border-color: var(--ink);
+}
+.gatedOn select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  opacity: 0;
   cursor: pointer;
 }
 .qcNotice {
@@ -2906,4 +2927,96 @@ input[type='number'],
 }
 .wsActionRow {
   grid-template-columns: minmax(0, 1fr) auto auto;
+}
+
+/* Sidebar: Populations on top in a fixed half-height pane, Samples below; each scrolls. */
+.sidebarPanes {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.sidebarPanes > .populations {
+  flex: 0 0 50%;
+  min-height: 0;
+  overflow: auto;
+  border-bottom: 1px solid var(--line);
+}
+.sidebarPanes > .samples {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: auto;
+  border-bottom: 0;
+}
+.sampleRoleSelect {
+  font-size: 10.5px;
+  padding: 1px 2px;
+  max-width: 86px;
+}
+.controlsHint {
+  font-size: 11px;
+  color: var(--mute);
+}
+.population[draggable='true'],
+.sample[draggable='true'] {
+  cursor: grab;
+}
+
+/* Stats table editor */
+.statsEditorControls {
+  gap: 6px;
+  margin: 6px 0 10px;
+}
+.statsEditorControls select {
+  max-width: 220px;
+}
+.statsEditorSep {
+  width: 1px;
+  height: 20px;
+  background: var(--line);
+  margin: 0 6px;
+}
+.statsDrop {
+  border: 1.5px dashed transparent;
+  border-radius: 6px;
+  transition: border-color 0.1s ease, background 0.1s ease;
+}
+.statsDrop.empty {
+  border-color: var(--line);
+  min-height: 120px;
+  display: grid;
+  place-items: center;
+}
+.statsDrop.over {
+  border-color: var(--ink);
+  background: color-mix(in srgb, var(--ink) 5%, transparent);
+}
+.statsDropHint {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--mute);
+  font-size: 12px;
+}
+.colHead {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+.xBtn {
+  min-height: 0;
+  padding: 0 5px;
+  line-height: 1.3;
+  color: var(--mute);
+}
+.xBtn:hover {
+  color: var(--ink);
+}
+.autoStats > summary {
+  cursor: pointer;
+  list-style: revert;
+}
+.autoStats > summary h2 {
+  display: inline;
 }

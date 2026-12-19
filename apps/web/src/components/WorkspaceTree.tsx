@@ -4,14 +4,27 @@ import { MOD_KEY, useStudio, viewFor } from '../store/workspaceStore';
 import { Icon, num, pct } from './UI';
 
 const ROLE_CYCLE: Sample['role'][] = ['sample', 'fmo', 'unstained', 'single_stain'];
+const ROLE_LABEL: Record<NonNullable<Sample['role']>, string> = {
+  sample: 'Sample',
+  control: 'Control',
+  fmo: 'FMO',
+  unstained: 'Unstained',
+  single_stain: 'Single stain',
+};
+/** Drag-and-drop types used to drop samples and populations into the Stats table editor. */
+export const DRAG_GATE = 'application/x-flowcyto-gate';
+export const DRAG_SAMPLE = 'application/x-flowcyto-sample';
 
 export function WorkspaceTree() {
   const s = useStudio(),
     { study, index, gates } = s;
-  const [controls, setControls] = useState(false);
+  const [controls, setControls] = useState(true);
   const group = study.samples.filter((x) => x.role === 'sample');
   const isLocal = study.fixture === 'local';
-  const showControls = controls || group.length === 0;
+  // Control samples (FMO, unstained, single stain) and sample-type editing appear only on the
+  // Compensation tab, so a stray click elsewhere can't move a sample out of sight.
+  const compTab = s.tab === 'compensation';
+  const showControls = compTab && (controls || group.length === 0);
   const rows = (id: string | null, level = 0): React.ReactNode =>
     gates
       .filter((g) => g.parentId === id)
@@ -26,6 +39,11 @@ export function WorkspaceTree() {
             style={{ paddingLeft: 8 + Math.min(5, level) * 8 }}
             title={g.name + ' · ' + num(s.count(g.id)) + ' events · Double-click to open'}
             data-testid={'gate-' + g.id}
+            draggable
+            onDragStart={(e) => {
+              e.dataTransfer.setData(DRAG_GATE, g.id);
+              e.dataTransfer.effectAllowed = 'copy';
+            }}
             onMouseEnter={() => s.setHoveredGateId(g.id)}
             onMouseLeave={() => s.setHoveredGateId(null)}
             onDoubleClick={() => s.openPlot(g.id, viewFor(s.data, g), s.index)}
@@ -119,7 +137,37 @@ export function WorkspaceTree() {
           </div>
         )}
       </div>
-      <div className="sidebarScroll">
+      <div className="sidebarPanes">
+        <div className="populations" data-testid="populations-panel">
+          <div className="row spread">
+            <h3>Populations</h3>
+            <span className="smallText">% Parent</span>
+          </div>
+          <button
+            draggable
+            onDragStart={(e) => {
+              e.dataTransfer.setData(DRAG_GATE, 'root');
+              e.dataTransfer.effectAllowed = 'copy';
+            }}
+            onDoubleClick={() => s.openPlot('root')}
+            aria-current={s.gateId === 'root' ? 'true' : undefined}
+            className={'population ' + (s.gateId === 'root' ? 'active' : '')}
+            onMouseEnter={() => s.setHoveredGateId(null)}
+            onClick={() => {
+              s.select('root');
+              s.setTab('canvas');
+            }}
+          >
+            <Icon name="layers" size={13} />
+            All Events<code>{num(s.count())}</code>
+          </button>
+          {rows(null)}
+          {!gates.length && (
+            <p className="smallText emptyPopHint">
+              Draw a gate on the plot or click Auto-Gate to start gating.
+            </p>
+          )}
+        </div>
         <div className="samples">
           <div className="row spread">
             <div className="row" style={{ gap: 6 }}>
@@ -144,6 +192,20 @@ export function WorkspaceTree() {
             const control = kind === 'control',
               n = control ? study.samples.length - group.length : group.length;
             if (!n) return null;
+            if (control && !compTab)
+              return (
+                <button
+                  key={kind}
+                  type="button"
+                  className="flat groupRow controlsHint"
+                  data-testid="controls-hint"
+                  title="Control samples are listed on the Compensation tab"
+                  onClick={() => s.setTab('compensation')}
+                >
+                  <Icon name="folder" size={13} />
+                  {n} control{n === 1 ? '' : 's'} · on Compensation tab
+                </button>
+              );
             return (
               <div key={kind}>
                 {control && (
@@ -165,6 +227,11 @@ export function WorkspaceTree() {
                           <button
                             title={a.raw.sampleName + ' · QC ' + (a.qc.passed ? 'PASS' : 'WARN')}
                             data-testid={'sample-' + i}
+                            draggable
+                            onDragStart={(e) => {
+                              e.dataTransfer.setData(DRAG_SAMPLE, a.name);
+                              e.dataTransfer.effectAllowed = 'copy';
+                            }}
                             aria-current={index === i ? 'true' : undefined}
                             className={'sample ' + (index === i ? 'active' : '')}
                             onClick={() => s.change(study, i)}
@@ -185,24 +252,22 @@ export function WorkspaceTree() {
                           </button>
                           {isLocal && (
                             <div className="sampleRowActions">
-                              <button
-                                type="button"
-                                className="flat sampleRoleBtn"
-                                aria-label={'Change role for ' + a.name}
-                                title={
-                                  'Role: ' +
-                                  a.role.replace('_', ' ') +
-                                  ' · Click to cycle (Sample / FMO / Unstained / Single stain)'
-                                }
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  const nextRole =
-                                    ROLE_CYCLE[(ROLE_CYCLE.indexOf(a.role) + 1) % ROLE_CYCLE.length];
-                                  s.setSampleRole(i, nextRole);
-                                }}
-                              >
-                                {a.role === 'sample' ? 'S' : a.role === 'fmo' ? 'F' : a.role === 'unstained' ? 'U' : 'C'}
-                              </button>
+                              {compTab && (
+                                <select
+                                  className="sampleRoleSelect"
+                                  aria-label={'Sample type for ' + a.name}
+                                  title="Sample type. Controls are used for compensation."
+                                  value={a.role}
+                                  onClick={(e) => e.stopPropagation()}
+                                  onChange={(e) => s.setSampleRole(i, e.target.value as Sample['role'])}
+                                >
+                                  {[...ROLE_CYCLE, ...(a.role === 'control' ? (['control'] as const) : [])].map((r) => (
+                                    <option key={r} value={r}>
+                                      {ROLE_LABEL[r ?? 'sample']}
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
                               {study.samples.length > 1 && (
                                 <button
                                   type="button"
@@ -233,31 +298,6 @@ export function WorkspaceTree() {
             <Icon name="import" size={12} />
             <span>Drop .fcs, .lmd, .wsp, or .flowcyto anywhere</span>
           </button>
-        </div>
-        <div className="populations">
-          <div className="row spread">
-            <h3>Populations</h3>
-            <span className="smallText">% Parent</span>
-          </div>
-          <button
-            onDoubleClick={() => s.openPlot('root')}
-            aria-current={s.gateId === 'root' ? 'true' : undefined}
-            className={'population ' + (s.gateId === 'root' ? 'active' : '')}
-            onMouseEnter={() => s.setHoveredGateId(null)}
-            onClick={() => {
-              s.select('root');
-              s.setTab('canvas');
-            }}
-          >
-            <Icon name="layers" size={13} />
-            All Events<code>{num(s.count())}</code>
-          </button>
-          {rows(null)}
-          {!gates.length && (
-            <p className="smallText emptyPopHint">
-              Draw a gate on the plot or click Auto-Gate to start gating.
-            </p>
-          )}
         </div>
       </div>
       <div className="sidebarFoot">

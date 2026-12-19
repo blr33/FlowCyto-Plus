@@ -5,6 +5,7 @@ import { useStudio } from '../store/workspaceStore';
 import { run, useResult } from '../store/compute';
 
 import { Channel, Icon, num, save } from './UI';
+import { StatsTable } from './StatsTable';
 
 const headers = [
   'Population',
@@ -304,13 +305,16 @@ export function StatsAndAssaysView() {
             {s.exclude ? 'QC-filtered' : 'all events'}) · <strong>FlowJo .wsp</strong> exports active sample gates
             + FCS reference · Switch to <strong>Batch Group Table</strong> for multi-sample CSV/Prism tables.
           </p>
+          <StatsTable />
           {value ? (
             <>
               <Assays {...value} />
-              <section className="card blockPanel">
-                <h2>
-                  {s.sample.name} · {num(s.count())} events
-                </h2>
+              <details className="card blockPanel autoStats" data-testid="auto-stats">
+                <summary>
+                  <h2>
+                    All populations, {s.sample.name} · {num(s.count())} events (automatic)
+                  </h2>
+                </summary>
                 <p>
                   Stain index uses the rest of each parent as the negative reference. CSV and Prism use the
                   displayed QC filter. Event and workspace exports retain all events.
@@ -343,7 +347,7 @@ export function StatsAndAssaysView() {
                     </tbody>
                   </table>
                 </div>
-              </section>
+              </details>
             </>
           ) : (
             (error ?? 'Computing statistics…')

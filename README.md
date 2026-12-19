@@ -1,6 +1,6 @@
 > [!IMPORTANT]
 > **This is a fork of [FlowCyto](https://github.com/jameshyojaelee/FlowCyto) by jameshyojaelee, maintained by [blr33](https://github.com/blr33).**
-> It adds zoom for gating plots, user-built side plots, and a simpler canvas without the Flow-rate QC panel.
+> It adds zoom for gating plots, user-built side plots, a custom drag-and-drop statistics table, a reorganized sidebar, and a simpler canvas without the Flow-rate QC panel.
 > See **[FORK_CHANGES.md](FORK_CHANGES.md)** for the full log of changes.
 > **[Download this fork for Mac (.dmg)](https://github.com/blr33/FlowCyto/releases/latest/download/FlowCyto-macOS.dmg)** · [all releases of this fork](https://github.com/blr33/FlowCyto/releases).
 > Windows, Linux, and Web Studio links below are the *original* FlowCyto, without this fork's changes.

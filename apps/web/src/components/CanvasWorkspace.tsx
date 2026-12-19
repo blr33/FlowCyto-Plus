@@ -533,11 +533,6 @@ function SidePlots({
         const g = gates.find((x) => x.id === slot.gateId);
         const gateId = g?.id ?? 'root';
         const name = g?.name ?? 'All Events';
-        const axes = (n: string) => {
-          const ch = data.channels[resolveChannelIndex(data, n)];
-          return ch?.stain?.trim() && ch.stain.trim() !== ch.name ? ch.stain.trim() : n;
-        };
-        const hist = slot.view.type === 'histogram' || slot.view.type === 'ridge';
         const focus = () => s.select(gateId, gates, slot.view, gateId !== 'root');
         return (
           <section
@@ -563,12 +558,16 @@ function SidePlots({
             <div className="row plotHeader">
               <label
                 className="gatedOn"
-                title="Population this plot shows. Click to change."
+                title={'Gated on ' + name + ' · click to change'}
                 onClick={(e) => e.stopPropagation()}
                 onDoubleClick={(e) => e.stopPropagation()}
                 onKeyDown={(e) => e.stopPropagation()}
               >
-                <span className="muted">Gated on</span>
+                <span className="gatedOnText" data-testid={'gated-on-label-' + i}>
+                  Gated on <strong>{name}</strong>
+                  <Icon name="down" size={11} />
+                </span>
+                {/* Invisible native menu over the label: full name stays readable, click opens the list. */}
                 <select
                   data-testid={'gated-on-' + i}
                   aria-label="Gated on population"
@@ -578,14 +577,12 @@ function SidePlots({
                   <option value="root">All Events</option>
                   {gates.map((x) => (
                     <option key={x.id} value={x.id}>
-                      {'\u00a0\u00a0'.repeat(populationDepth(gates, x) + 1) + x.name}
+                      {'\u00a0\u00a0'.repeat(populationDepth(gates, x)) + x.name}
                     </option>
                   ))}
                 </select>
               </label>
-              <code className="ml-auto truncate" title={hist ? axes(slot.view.x) : axes(slot.view.x) + ' × ' + axes(slot.view.y)}>
-                {num(s.count(gateId))} events
-              </code>
+              <span className="ml-auto" />
               <button
                 className="flat popButton"
                 data-testid={'popout-side-' + i}

@@ -135,7 +135,7 @@ for (const [width, height] of [
       await expect(id('gated-on-0')).toHaveValue('ai_cd4_cm');
       await expectPainted(page.locator('main canvas'), 2);
       await id('gated-on-0').selectOption('ai_t_cells');
-      await expect(id('side-plot-0')).toContainText('5,495 events');
+      await expect(id('gated-on-label-0')).toHaveText(/Gated on\s*T Cells/);
       await id('remove-plot-0').click();
       await expect(id('new-plot-0')).toBeVisible();
     });
@@ -199,6 +199,7 @@ test('switches to Helios, cell cycle and proliferation, then multiplex beads', a
   await expect(page.getByTestId('repl-drawer')).toContainText('Arcsinh · cofactor 5');
   await choose(page, 'cycle');
   await page.getByTestId('tab-stats').click();
+  await page.getByTestId('auto-stats').locator('summary').click();
   await expect(page.getByTestId('stats-table')).toBeVisible();
   await expect(page.getByRole('heading', { name: 'Cell-Cycle DNA Fit' })).toBeVisible();
   await expect(page.getByRole('heading', { name: 'CFSE Proliferation Generations' })).toBeVisible();
@@ -544,6 +545,7 @@ for (const [width, height] of [
       await expect(id('gate-count')).toHaveText('0');
       await expect(page.locator('.metrics code').nth(3)).toHaveText('—');
       await id('tab-stats').click();
+      await id('auto-stats').locator('summary').click();
       const empty = id('stats-table').locator('tbody tr').filter({ hasText: '(Q2)' });
       await expect(empty.locator('td').nth(4)).toHaveText('—');
       await expect(empty.locator('td').last()).toHaveText('—');

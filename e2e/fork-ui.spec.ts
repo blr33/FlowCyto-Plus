@@ -1,0 +1,61 @@
+import { test, expect } from '@playwright/test';
+
+test.beforeEach(async ({ page, baseURL }) => {
+  await page.context().routeWebSocket('ws://127.0.0.1:47831/**', (socket) => socket.close());
+  await page.context().route(/^https?:\/\//, (route) =>
+    new URL(route.request().url()).origin === baseURL ? route.continue() : route.abort(),
+  );
+  await page.goto('/');
+  await expect(page.getByTestId('gate-count')).toHaveText('1,061');
+});
+
+test('sidebar: populations above samples; controls only on the Compensation tab', async ({ page }) => {
+  const pops = (await page.getByTestId('populations-panel').boundingBox())!;
+  const samples = (await page.locator('aside .samples').boundingBox())!;
+  expect(pops.y).toBeLessThan(samples.y);
+  const panes = (await page.locator('.sidebarPanes').boundingBox())!;
+  expect(Math.abs(pops.height - panes.height / 2)).toBeLessThan(3);
+  await expect(page.getByTestId('controls-hint')).toBeVisible();
+  await expect(page.locator('aside .groupRow[aria-expanded]')).toHaveCount(0);
+  await page.getByTestId('controls-hint').click();
+  await expect(page.locator('aside .groupRow[aria-expanded="true"]')).toBeVisible();
+  await page.getByTestId('tab-canvas').click();
+  await expect(page.getByTestId('controls-hint')).toBeVisible();
+});
+
+test('side plot header shows the full gate name and no event count', async ({ page }) => {
+  await page.getByTestId('new-plot-0').click();
+  await expect(page.getByTestId('gated-on-label-0')).toHaveText(/Gated on\s*CD4 Memory · Q1/);
+  await expect(page.getByTestId('side-plot-0').locator('.plotHeader')).not.toContainText('events');
+});
+
+test('stats table: drag in populations and samples, choose columns, remove with ×', async ({ page }) => {
+  await page.getByTestId('tab-stats').click();
+  const drop = page.getByTestId('stats-drop');
+  await expect(drop).toContainText('Drop populations or samples here');
+  // Columns are chosen by the user.
+  await page.getByTestId('add-col-stat').selectOption('count');
+  await page.getByTestId('add-col').click();
+  await page.getByTestId('add-col-stat').selectOption('median');
+  await page.getByTestId('add-col-channel').selectOption('APC-A');
+  await page.getByTestId('add-col').click();
+  // Drag two populations from the sidebar.
+  await page.getByTestId('gate-ai_t_cells').dragTo(drop);
+  await page.getByTestId('gate-ai_b_cells').dragTo(drop);
+  const table = page.getByTestId('custom-stats-table');
+  await expect(table.locator('tbody tr')).toHaveCount(2);
+  await expect(table.locator('tbody tr').first()).toContainText('5,495');
+  // Dragging a second sample adds both populations for it.
+  await page.getByTestId('sample-1').dragTo(drop);
+  await expect(table.locator('tbody tr')).toHaveCount(4);
+  await expect(table.locator('tbody tr').nth(2)).toContainText('Stimulated Donor 1');
+  // Remove a row and a column.
+  await table.getByRole('button', { name: /Remove row Stimulated Donor 1 B Cells/ }).click();
+  await expect(table.locator('tbody tr')).toHaveCount(3);
+  await table.getByRole('button', { name: /Remove column Median/ }).click();
+  await expect(table.locator('thead th')).toHaveCount(4);
+  // The table is kept between visits.
+  await page.reload();
+  await page.getByTestId('tab-stats').click();
+  await expect(page.getByTestId('custom-stats-table').locator('tbody tr')).toHaveCount(3);
+});
