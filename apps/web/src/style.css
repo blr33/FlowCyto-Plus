@@ -3229,3 +3229,35 @@ th:first-child .quickTh {
 th .quickTh > button.flat {
   margin-left: 0;
 }
+/* Histogram overlay layers (fork). */
+.figure .layerList {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11px;
+}
+.layerChip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.figure .layerChip input[type='color'] {
+  flex: none;
+  width: 22px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  background: none;
+}
+.figure .layerChip .xBtn {
+  flex: none;
+  margin-left: auto;
+}
+.figure .layerOffset {
+  gap: 8px;
+  flex-wrap: nowrap;
+}
+.figure .layerOffset input[type='range'] {
+  flex: 1;
+}

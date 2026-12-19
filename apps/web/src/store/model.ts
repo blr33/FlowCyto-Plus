@@ -48,7 +48,19 @@ export type View = {
 export type Derived = { name: string; indices: number[]; ids: number[] };
 export type Layout = {
   /** `view`, when present, gives the panel its own axes, scales and plot type. */
-  panels: { title: string; sample: number; gateId: string; histogram: boolean; view?: View }[];
+  panels: {
+    title: string;
+    sample: number;
+    gateId: string;
+    histogram: boolean;
+    view?: View;
+    /** Histogram color for the panel's own population (fork). */
+    color?: string;
+    /** Extra populations overlaid on a histogram panel (fork). */
+    layers?: { sample: number; gateId: string; color?: string }[];
+    /** 0-100: vertical stagger between overlaid histograms (fork). */
+    offset?: number;
+  }[];
   /** Columns in the figure grid (default 2). */
   cols?: number;
   marker: string;

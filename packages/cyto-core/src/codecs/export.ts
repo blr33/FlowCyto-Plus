@@ -495,6 +495,46 @@ ${txBlock}
 `;
 }
 
+/** One extra histogram drawn on the same axes as the primary (FlowJo-style overlay). */
+export interface PlotHistogramLayer {
+  dataset: FcsDataset;
+  label?: string;
+  mask?: Uint8Array | null;
+  color?: string;
+}
+
+const LAYER_COLORS = ['#0284c7', '#f97316', '#16a34a', '#9333ea', '#e11d48', '#0d9488'];
+
+/**
+ * Geometry for a histogram overlay: the primary plus options.layers, each normalized to its own peak.
+ * layerOffset (0-1) staggers each layer upward; at 1 the layers no longer overlap much.
+ */
+function histogramStack(dataset: FcsDataset, options: PlotExportOptions, xTx: TransformSpec, bins: number) {
+  const all: PlotHistogramLayer[] = [
+    { dataset, mask: options.mask ?? null, color: options.primaryColor, label: options.primaryLabel },
+    ...(options.layers ?? []),
+  ];
+  const n = all.length;
+  const step = n > 1 ? (Math.max(0, Math.min(1, options.layerOffset ?? 0)) * 0.75) / (n - 1) : 0;
+  const peak = Math.max(0.15, 0.9 - step * (n - 1));
+  return {
+    staggered: step > 0,
+    layers: all.map((l, i) => {
+      const idx = findChannelIndex(l.dataset, options.xChannel);
+      const hh = bin1D(l.dataset.columns[idx], l.mask ?? null, { bins, transform: xTx });
+      const max = Math.max(1e-6, hh.maxKde);
+      const base = step * i;
+      return {
+        color: sanitizeSvgColor(l.color, LAYER_COLORS[i % LAYER_COLORS.length]),
+        label: l.label ?? l.dataset.sampleName,
+        base,
+        bins: hh.bins,
+        ys: Array.from(hh.kde, (v) => base + (v / max) * peak),
+      };
+    }),
+  };
+}
+
 export interface PlotComparatorSpec {
   dataset: FcsDataset;
   label?: string;
@@ -529,6 +569,10 @@ export interface PlotExportOptions {
   bins?: number;
   /** Optional comparator dataset to overlay (with automatic legend in SVG and PDF) */
   comparator?: PlotComparatorSpec;
+  /** Extra histograms overlaid on the primary (histogram plots only). Takes precedence over comparator. */
+  layers?: PlotHistogramLayer[];
+  /** 0-1: how far each overlaid histogram is shifted upward (0 = drawn on top of each other). */
+  layerOffset?: number;
   /** Optional legend label for the primary sample (defaults to dataset.sampleName) */
   primaryLabel?: string;
   /** Optional primary histogram color (default #0284c7) */
@@ -1424,6 +1468,48 @@ function buildPlotSvgParts(dataset: FcsDataset, options: PlotExportOptions): Bui
   let resolvedYTx: TransformSpec | undefined;
 
   if (plotType === 'histogram' || !options.yChannel) {
+    if (options.layers?.length) {
+      const stack = histogramStack(dataset, options, xTx, options.bins ?? 128);
+      for (let k = stack.layers.length - 1; k >= 0; k--) {
+        const L = stack.layers[k];
+        const pts = [`${px(0).toFixed(1)},${py(L.base).toFixed(1)}`];
+        for (let b = 0; b < L.bins; b++) pts.push(`${px((b + 0.5) / L.bins).toFixed(1)},${py(L.ys[b]).toFixed(1)}`);
+        pts.push(`${px(1).toFixed(1)},${py(L.base).toFixed(1)}`);
+        dataEls.push(
+          `<polygon points="${pts.join(' ')}" fill="${escapeXmlSafe(L.color)}" fill-opacity="0.28" stroke="${escapeXmlSafe(L.color)}" stroke-width="1.5"/>`,
+        );
+      }
+      stack.layers.forEach((L, k) => {
+        const fit = fitTextToWidth(L.label, pw * 0.5, 10, 8, '…');
+        if (stack.staggered) {
+          labelEls.push(
+            `<text x="${(padL + pw - 4).toFixed(1)}" y="${(py(L.base) - 4).toFixed(1)}" fill="${escapeXmlSafe(L.color)}" font-size="${fit.fontSize}" font-weight="600" text-anchor="end">${escapeXmlSafe(fit.text)}</text>`,
+          );
+        } else {
+          const yy = padT + 12 + k * 13;
+          labelEls.push(
+            `<line x1="${(padL + 8).toFixed(1)}" y1="${(yy - 3).toFixed(1)}" x2="${(padL + 22).toFixed(1)}" y2="${(yy - 3).toFixed(1)}" stroke="${escapeXmlSafe(L.color)}" stroke-width="2.5"/>`,
+            `<text x="${(padL + 26).toFixed(1)}" y="${yy.toFixed(1)}" fill="${fg}" font-size="${fit.fontSize}">${escapeXmlSafe(fit.text)}</text>`,
+          );
+        }
+      });
+      if (!stack.staggered) {
+        for (const [frac, tickText] of [
+          [0, '0%'],
+          [0.5, '50%'],
+          [1, '100%'],
+        ] as const) {
+          const yy = py(frac * 0.9);
+          axisEls.push(
+            `<line x1="${(padL - 5).toFixed(1)}" y1="${yy.toFixed(1)}" x2="${padL}" y2="${yy.toFixed(1)}" stroke="${fg}" stroke-width="1"/>`,
+            `<text x="${(padL - 8).toFixed(1)}" y="${(yy + 3.5).toFixed(1)}" fill="${fg}" font-size="10" text-anchor="end">${tickText}</text>`,
+          );
+        }
+      }
+      labelEls.push(
+        `<text x="16" y="${(padT + ph / 2).toFixed(1)}" fill="${fg}" font-size="11.5" font-weight="600" text-anchor="middle" transform="rotate(-90 16 ${(padT + ph / 2).toFixed(1)})">Norm. Count (% Max)</text>`,
+      );
+    } else {
     const histBins = options.bins ?? 128;
     const peakHeadroom = 0.9; // Reserve 10% headroom so peaks never clip against top border
     const h = bin1D(dataset.columns[xIdx], options.mask ?? null, {
@@ -1481,6 +1567,7 @@ function buildPlotSvgParts(dataset: FcsDataset, options: PlotExportOptions): Bui
     labelEls.push(
       `<text x="16" y="${(padT + ph / 2).toFixed(1)}" fill="${fg}" font-size="11.5" font-weight="600" text-anchor="middle" transform="rotate(-90 16 ${(padT + ph / 2).toFixed(1)})">Norm. Count (% Max)</text>`,
     );
+    }
   } else {
     const yIdx = findChannelIndex(dataset, options.yChannel);
     const yCh = dataset.channels[yIdx];
@@ -1820,6 +1907,50 @@ function buildPlotPdfPanel(
   let resolvedYTx: TransformSpec | undefined;
 
   if (!options.yChannel || plotType === 'histogram') {
+    if (options.layers?.length) {
+      const stack = histogramStack(dataset, options, xTx, options.bins ?? 128);
+      cmds.push(`q ${padL} ${padB} ${pw} ${ph} re W n`);
+      for (let k = stack.layers.length - 1; k >= 0; k--) {
+        const L = stack.layers[k];
+        const rgb = hexToPdfRgb(L.color, '0.008 0.518 0.780');
+        const path = () => {
+          cmds.push(`${px(0).toFixed(2)} ${py(L.base).toFixed(2)} m`);
+          for (let b = 0; b < L.bins; b++) cmds.push(`${px((b + 0.5) / L.bins).toFixed(2)} ${py(L.ys[b]).toFixed(2)} l`);
+          cmds.push(`${px(1).toFixed(2)} ${py(L.base).toFixed(2)} l`);
+        };
+        cmds.push(`q /GSFill gs ${rgb} rg`);
+        path();
+        cmds.push('f Q');
+        cmds.push(`q ${rgb} RG 1.4 w`);
+        path();
+        cmds.push('S Q');
+      }
+      cmds.push('Q');
+      stack.layers.forEach((L, k) => {
+        const rgb = hexToPdfRgb(L.color, '0.008 0.518 0.780');
+        const text = L.label.length > 40 ? L.label.slice(0, 39) + '…' : L.label;
+        if (stack.staggered) {
+          cmds.push(`${rgb} rg`, emitPdfRichText(text, padL + pw - 4, py(L.base) + 4, 9, 'right'));
+        } else {
+          const yy = padB + ph - 14 - k * 13;
+          cmds.push(`q ${rgb} RG 2.5 w ${(padL + 8).toFixed(2)} ${(yy + 3).toFixed(2)} m ${(padL + 22).toFixed(2)} ${(yy + 3).toFixed(2)} l S Q`);
+          cmds.push(`${fgRgb} rg`, emitPdfRichText(text, padL + 26, yy, 9, 'left'));
+        }
+      });
+      cmds.push(`${fgRgb} RG ${fgRgb} rg 0.8 w`);
+      if (!stack.staggered) {
+        for (const [frac, tickText] of [
+          [0, '0%'],
+          [0.5, '50%'],
+          [1, '100%'],
+        ] as const) {
+          const yy = py(frac * 0.9);
+          cmds.push(`${(padL - 5).toFixed(2)} ${yy.toFixed(2)} m ${padL} ${yy.toFixed(2)} l S`);
+          cmds.push(emitPdfRichText(tickText, padL - 8, yy - 3, 9, 'right'));
+        }
+      }
+      cmds.push(emitPdfRotatedText('Norm. Count (% Max)', 16, padB + ph / 2, 10));
+    } else {
     const histBins = options.bins ?? 128;
     const peakHeadroom = 0.9;
     const h = bin1D(dataset.columns[xIdx], options.mask ?? null, {
@@ -1881,6 +2012,7 @@ function buildPlotPdfPanel(
       cmds.push(emitPdfRichText(tickText, padL - 8, yy - 3, 9, 'right'));
     }
     cmds.push(emitPdfRotatedText('Norm. Count (% Max)', 16, padB + ph / 2, 10));
+    }
   } else {
     const yIdx = findChannelIndex(dataset, options.yChannel);
     const yCh = dataset.channels[yIdx];

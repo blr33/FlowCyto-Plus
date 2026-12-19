@@ -177,7 +177,7 @@ export function figure(
     return ev.masks.get(id) ?? rootMask;
   }
 
-  const plots = panels.map(({ sample, gateId, histogram: legacyHist, title, view: own }, panelIndex): Panel => {
+  const plots = panels.map(({ sample, gateId, histogram: legacyHist, title, view: own, layers, offset, color }, panelIndex): Panel => {
     // A panel with its own view uses its own axes and plot type; older layouts share layout.view/marker.
     const histogram = own ? own.type === 'histogram' || own.type === 'ridge' : legacyHist;
     const pv: View = own ?? view;
@@ -265,7 +265,34 @@ export function figure(
       axisLabelMode: config.axisLabelMode,
     };
 
-    if (overlay && histogram) {
+    // Overlaid histograms (fork): each layer is its own population, normalized to its own peak.
+    const layerSpecs = histogram
+      ? (layers ?? []).flatMap((l, k) => {
+          const ls = samples[l.sample];
+          if (!ls || resolveChannelIndex(ls.data, resolvedMarker) < 0) return [];
+          const lg = l.gateId === 'root' ? undefined : ls.gates.find((node) => node.id === l.gateId);
+          if (l.gateId !== 'root' && !lg) return [];
+          return [
+            {
+              dataset: ls.data,
+              mask: resolveMask(ls, l.gateId),
+              color: l.color ?? SAMPLE_COLORS[(k + 1) % SAMPLE_COLORS.length],
+              label: `${ls.name} · ${lg ? lg.name : 'All Events'}`,
+            },
+          ];
+        })
+      : [];
+    if (layerSpecs.length) {
+      options.layers = layerSpecs;
+      options.layerOffset = Math.max(0, Math.min(100, offset ?? 0)) / 100;
+      options.mask = resolveMask(s, gateId);
+      options.gates = undefined;
+      options.gateAnnotations = undefined;
+      options.primaryColor = color ?? SAMPLE_COLORS[0];
+      options.primaryLabel = `${s.name} · ${g ? g.name : 'All Events'}`;
+    } else if (color && histogram) options.primaryColor = color;
+
+    if (overlay && histogram && !layerSpecs.length) {
       const hasMatchingGate = (a: Sample) =>
         a !== s &&
         a.role === 'sample' &&

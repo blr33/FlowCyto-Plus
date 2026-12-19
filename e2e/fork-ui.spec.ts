@@ -141,3 +141,27 @@ test('quick table: names its channel, columns can be removed and added back', as
   await page.getByRole('button', { name: 'Batch Group Table' }).click();
   await expect(page.getByLabel('Marker channel')).toBeVisible();
 });
+
+test('layout: overlay histograms, set colors and vertical offset', async ({ page }) => {
+  await page.getByTestId('tab-layout').click();
+  await page.getByTestId('gate-ai_t_cells').dragTo(page.getByTestId('layout-drop'));
+  await page.getByLabel('Panel 1 plot type').selectOption('histogram');
+  const panel = page.getByTestId('layout-panel-0');
+  await expect(page.getByTestId('layers-0')).toContainText('Drop more populations');
+  await page.getByTestId('gate-ai_b_cells').dragTo(panel);
+  await page.getByTestId('sample-1').dragTo(panel);
+  // Dropping on a histogram overlays instead of replacing.
+  await expect(page.getByLabel('Panel 1 population')).toHaveValue('ai_t_cells');
+  await expect(page.getByTestId('layers-0').locator('.layerChip')).toHaveCount(3);
+  await page.getByLabel('Panel 1 layer 1 color').fill('#ff00aa');
+  await page.getByLabel('Panel 1 offset').fill('60');
+  const src = () => panel.locator('img').getAttribute('src');
+  await expect.poll(async () => decodeURIComponent((await src()) ?? '')).toContain('#ff00aa');
+  await page.getByRole('button', { name: 'Remove layer 2 from panel 1' }).click();
+  await expect(page.getByTestId('layers-0').locator('.layerChip')).toHaveCount(2);
+  for (const format of ['svg', 'pdf']) {
+    const download = page.waitForEvent('download');
+    await page.getByTestId('export-' + format).click();
+    expect(await (await download).failure()).toBeNull();
+  }
+});

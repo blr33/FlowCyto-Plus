@@ -5,6 +5,14 @@ maintained by [blr33](https://github.com/blr33). It is not the official FlowCyto
 Everything below differs from the upstream project, newest first.
 Upstream base: commit `203c558` (FlowCyto v0.1.10).
 
+## 2026-12-19 · Overlaid histograms in the layout editor
+
+- Set a layout plot's type to Histogram, then drag more populations (or samples) onto it: each one is
+  drawn on the same axes, normalized to its own peak, instead of replacing the plot.
+- Each histogram in the plot has its own color picker and an × to remove it.
+- An **Offset** slider staggers the histograms vertically (0 = drawn on top of each other), with each
+  one labeled at its baseline. SVG, PDF and PNG exports match the preview.
+
 ## 2026-12-19 · Quick table
 
 - The automatic "All populations" table on the Stats Table tab is now the **Quick table: <sample>**,

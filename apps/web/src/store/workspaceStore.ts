@@ -566,7 +566,17 @@ export function useWorkspace() {
     if (study.layout) {
       const reindexedPanels = study.layout.panels
         .filter((p) => p.sample !== sampleIndex)
-        .map((p) => (p.sample > sampleIndex ? { ...p, sample: p.sample - 1 } : p));
+        .map((p) => (p.sample > sampleIndex ? { ...p, sample: p.sample - 1 } : p))
+        .map((p) =>
+          p.layers
+            ? {
+                ...p,
+                layers: p.layers
+                  .filter((l) => l.sample !== sampleIndex)
+                  .map((l) => (l.sample > sampleIndex ? { ...l, sample: l.sample - 1 } : l)),
+              }
+            : p,
+        );
       nextLayout = reindexedPanels.length ? { ...study.layout, panels: reindexedPanels } : undefined;
     }
     const nextStudy: Study = { ...study, samples, views: nextViews, layout: nextLayout };
@@ -613,7 +623,11 @@ export function useWorkspace() {
     }
     const layout: Study['layout'] = study.layout && {
       ...study.layout,
-      panels: study.layout.panels.map((p) => ({ ...p, sample: remap(p.sample) })),
+      panels: study.layout.panels.map((p) => ({
+        ...p,
+        sample: remap(p.sample),
+        layers: p.layers?.map((l) => ({ ...l, sample: remap(l.sample) })),
+      })),
     };
     const nextStudy: Study = { ...study, samples, views, layout };
     if (!update({ study: nextStudy, dirty: true })) return;

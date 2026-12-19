@@ -7,6 +7,9 @@ import type { FigureConfig } from '../workers/layout';
 import { run } from '../store/compute';
 import { Icon, save } from './UI';
 
+/** Same palette the figure renderer uses for histograms. */
+const LAYER_COLORS = ['#0284c7', '#f97316', '#16a34a', '#9333ea', '#e11d48', '#0d9488'];
+
 const JOURNAL_WIDTH_PRESETS = [
   { id: 'single', label: 'Single col (89 mm)', widthMm: 89 },
   { id: 'oneHalf', label: '1.5 col (135 mm)', widthMm: 135 },
@@ -275,6 +278,31 @@ export function LayoutComposer() {
       return;
     }
     const p = panels[target];
+    if (isHist(panelView(p))) {
+      // Histograms: a dropped population or sample is overlaid on the same axes.
+      let layer: { sample: number; gateId: string } | null = null;
+      if (gate) {
+        const sm = study.samples[p.sample];
+        if (gate === 'root' || sm.gates.some((x) => x.id === gate)) layer = { sample: p.sample, gateId: gate };
+      } else if (sampleName) {
+        const idx = sampleByName(sampleName);
+        if (idx >= 0)
+          layer = {
+            sample: idx,
+            gateId: p.gateId === 'root' || study.samples[idx].gates.some((x) => x.id === p.gateId) ? p.gateId : 'root',
+          };
+      }
+      const existing = p.layers ?? [];
+      if (
+        layer &&
+        !(layer.sample === p.sample && layer.gateId === p.gateId) &&
+        !existing.some((l) => l.sample === layer!.sample && l.gateId === layer!.gateId)
+      )
+        change(target, {
+          layers: [...existing, { ...layer, color: LAYER_COLORS[(existing.length + 1) % LAYER_COLORS.length] }],
+        });
+      return;
+    }
     if (gate) {
       const sm = study.samples[p.sample];
       const g = sm.gates.find((x) => x.id === gate);
@@ -405,8 +433,8 @@ export function LayoutComposer() {
       </div>
       <div className="row spread wrap">
         <p className="smallText">
-          Drop a population on the page to add its plot. Drop a population or sample on a plot to change it. Drag a plot by its
-          title bar to move it. {exclude ? 'QC retained.' : 'All acquired events.'}
+          Drop a population on the page to add its plot. Drop a population or sample on a plot to change it, or on a histogram
+          to overlay it. Drag a plot by its title bar to move it. {exclude ? 'QC retained.' : 'All acquired events.'}
         </p>
         {study.samples.filter((x) => x.role === 'sample').length > 1 && (
           <label>
@@ -536,6 +564,67 @@ export function LayoutComposer() {
                   Repeat for all samples
                 </button>
               </div>
+              {isHist(v) && (
+                <div className="layerList" data-testid={'layers-' + i}>
+                  <span className="layerChip">
+                    <input
+                      type="color"
+                      aria-label={label + 'color'}
+                      value={p.color ?? (p.layers?.length ? LAYER_COLORS[0] : LAYER_COLORS[p.sample % LAYER_COLORS.length])}
+                      onChange={(e) => change(i, { color: e.target.value })}
+                    />
+                    <span className="truncate">
+                      {sample.name} · {p.gateId === 'root' ? 'All Events' : (sample.gates.find((g) => g.id === p.gateId)?.name ?? '?')}
+                    </span>
+                  </span>
+                  {(p.layers ?? []).map((l, k) => {
+                    const ls = study.samples[l.sample];
+                    const name =
+                      (ls?.name ?? '?') +
+                      ' · ' +
+                      (l.gateId === 'root' ? 'All Events' : (ls?.gates.find((g) => g.id === l.gateId)?.name ?? '?'));
+                    return (
+                      <span className="layerChip" key={k}>
+                        <input
+                          type="color"
+                          aria-label={label + 'layer ' + (k + 1) + ' color'}
+                          value={l.color ?? LAYER_COLORS[(k + 1) % LAYER_COLORS.length]}
+                          onChange={(e) =>
+                            change(i, {
+                              layers: p.layers!.map((x, j) => (j === k ? { ...x, color: e.target.value } : x)),
+                            })
+                          }
+                        />
+                        <span className="truncate">{name}</span>
+                        <button
+                          className="flat xBtn"
+                          aria-label={'Remove layer ' + (k + 1) + ' from panel ' + (i + 1)}
+                          title="Remove this overlay"
+                          onClick={() => change(i, { layers: p.layers!.filter((_, j) => j !== k) })}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    );
+                  })}
+                  {(p.layers?.length ?? 0) > 0 ? (
+                    <label className="row layerOffset">
+                      <span className="smallText">Offset</span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        step={5}
+                        aria-label={label + 'offset'}
+                        value={p.offset ?? 0}
+                        onChange={(e) => change(i, { offset: Number(e.target.value) })}
+                      />
+                    </label>
+                  ) : (
+                    <span className="smallText">Drop more populations or samples on this histogram to overlay them.</span>
+                  )}
+                </div>
+              )}
               {images[i] && (
                 <img
                   alt={displayTitle || label}
