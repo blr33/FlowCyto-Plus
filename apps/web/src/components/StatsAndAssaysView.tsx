@@ -7,26 +7,28 @@ import { run, useResult } from '../store/compute';
 import { Channel, Icon, num, save } from './UI';
 import { StatsTable } from './StatsTable';
 import { DownloadMenu } from './DownloadMenu';
+import { fluorescenceAreaChannels } from '../store/fluorescence';
 
-const QUICK_HIDDEN_KEY = 'flowcyto.quickTable.hidden.v1';
+const QUICK_HIDDEN_KEY = 'flowcyto.quickTable.hidden.v2';
+/** Intensity statistics, one column per fluorescence channel. */
+const INTENSITY = [
+  ['MFI', 'mean'],
+  ['Median', 'median'],
+  ['gMFI', 'gMFI'],
+  ['rSD', 'rSD'],
+  ['CV%', 'cv'],
+  ['rCV%', 'rCV'],
+  ['Stain Index', 'stain'],
+] as const;
 /** Shown only when added back from the Quick table's "Add back" menu. */
-const DEFAULT_HIDDEN = ['gMFI', 'rSD', 'CV%', 'rCV%', 'Stain Index'];
-/** Columns from MFI onward are computed on the chosen channel. */
-const FIRST_CHANNEL_COL = 5;
-const headers = [
-  'Sample',
-  'Population',
-  'Count',
-  '% Parent',
-  '% Total',
-  'MFI',
-  'gMFI',
-  'Median',
-  'rSD',
-  'CV%',
-  'rCV%',
-  'Stain Index',
-];
+const DEFAULT_HIDDEN = ['Median', 'gMFI', 'rSD', 'CV%', 'rCV%', 'Stain Index'];
+
+interface QuickCol {
+  key: string;
+  stat: string;
+  channel?: string;
+  get: (st: { count: number; pctParent: number; pctTotal: number; channels: Record<string, Record<string, number> | undefined> }) => number;
+}
 type Result = ReturnType<typeof jobs.stats>;
 function Assays({ cycle: a, proliferation: b, beads }: Result) {
   if (a || b)
@@ -138,7 +140,7 @@ export function StatsAndAssaysView() {
   const activeChannel = data.channels.some((ch) => ch.name === channel)
     ? channel
     : (data.channels[0]?.name ?? s.view.x);
-  const [sort, order] = useState({ i: -1, d: 1 });
+  const [sort, order] = useState<{ k: string; d: number }>({ k: '', d: 1 });
   const { value, error } = useResult(
     () => run('stats', data, gates, activeChannel, root),
     [data, gates, activeChannel, root],
@@ -148,6 +150,15 @@ export function StatsAndAssaysView() {
   const quickSamples = (tableSamples.length ? tableSamples : [s.sample.name])
     .map((name) => study.samples.find((x) => x.name === name))
     .filter((x): x is NonNullable<typeof x> => !!x);
+  const fluor = fluorescenceAreaChannels(data.channels);
+  const allCols: QuickCol[] = [
+    { key: 'Count', stat: 'Count', get: (st) => st.count },
+    { key: '% Parent', stat: '% Parent', get: (st) => st.pctParent },
+    { key: '% Total', stat: '% Total', get: (st) => st.pctTotal },
+    ...fluor.flatMap((ch) =>
+      INTENSITY.map(([stat, f]): QuickCol => ({ key: stat + ' · ' + ch, stat, channel: ch, get: (st) => st.channels[ch]?.[f] ?? NaN })),
+    ),
+  ];
   const quick = useResult(
     async () =>
       Promise.all(
@@ -158,41 +169,33 @@ export function StatsAndAssaysView() {
             sm.data,
             sm.gates,
             ['root', ...sm.gates.map((g) => g.id)],
-            sm.data.channels.some((ch) => ch.name === activeChannel) ? [activeChannel] : [],
+            fluor.filter((ch) => sm.data.channels.some((x) => x.name === ch)),
             s.exclude ? sm.qc.mask : undefined,
           ),
         })),
       ),
-    [quickSamples.map((x) => x.name).join('|'), study.samples, activeChannel, s.exclude],
+    [quickSamples.map((x) => x.name).join('|'), study.samples, fluor.join('|'), s.exclude],
   );
+  // Row layout: [sample, population, ...one value per entry of allCols].
   const table: (string | number)[][] = (quick.value ?? []).flatMap(({ sm, stats }) =>
     ['root', ...sm.gates.map((g) => g.id)].flatMap((id) => {
       const st = stats[id];
       if (!st) return [];
-      const m = st.channels[activeChannel];
       return [
         [
           sm.name,
           id === 'root' ? 'All Events' : (sm.gates.find((g) => g.id === id)?.name ?? id),
-          st.count,
-          st.pctParent,
-          st.pctTotal,
-          m?.mean ?? NaN,
-          m?.gMFI ?? NaN,
-          m?.median ?? NaN,
-          m?.rSD ?? NaN,
-          m?.cv ?? NaN,
-          m?.rCV ?? NaN,
-          m?.stain ?? NaN,
+          ...allCols.map((col) => col.get(st as Parameters<QuickCol['get']>[0])),
         ],
       ];
     }),
   );
-  if (sort.i >= 0)
+  const sortIdx = sort.k === 'Sample' ? 0 : sort.k === 'Population' ? 1 : allCols.findIndex((col) => col.key === sort.k) + 2;
+  if (sortIdx >= 0 && sort.k)
     table.sort(
       (a, b) =>
         sort.d *
-        (sort.i > 1 ? Number(a[sort.i]) - Number(b[sort.i]) : String(a[sort.i]).localeCompare(String(b[sort.i]))),
+        (sortIdx > 1 ? Number(a[sortIdx]) - Number(b[sortIdx]) : String(a[sortIdx]).localeCompare(String(b[sortIdx]))),
     );
   const [batch, toggle] = useState(false);
   // Quick table: columns the user removed (by header name), kept between visits.
@@ -213,9 +216,20 @@ export function StatsAndAssaysView() {
       /* storage unavailable */
     }
   }, [hidden]);
-  const shown = headers.map((_, i) => i).filter((i) => i <= 1 || !hidden.includes(headers[i]));
-  const chMeta = data.channels.find((ch) => ch.name === activeChannel);
-  const chLabel = chMeta ? (chMeta.stain && chMeta.stain !== chMeta.name ? chMeta.stain + ' · ' : '') + chMeta.name : activeChannel;
+  const isHidden = (col: QuickCol) => hidden.includes(col.stat) || hidden.includes(col.key);
+  // Row indices of the visible columns (0 = Sample, 1 = Population).
+  const shown = [0, 1, ...allCols.flatMap((col, i) => (isHidden(col) ? [] : [i + 2]))];
+  const colAt = (i: number) => allCols[i - 2];
+  const headerAt = (i: number) => (i === 0 ? 'Sample' : i === 1 ? 'Population' : colAt(i).stat);
+  const keyAt = (i: number) => (i <= 1 ? headerAt(i) : colAt(i).key);
+  const chLabel = (name: string) => {
+    const m = data.channels.find((ch) => ch.name === name);
+    return m?.stain && m.stain !== m.name ? m.stain + ' · ' + m.name : name;
+  };
+  // "Add back" offers whole statistics (all channels) and single removed columns.
+  const addBack = hidden.filter(
+    (h) => INTENSITY.some(([st]) => st === h) || allCols.some((col) => col.key === h && !hidden.includes(col.stat)),
+  );
   const group = useResult(
     async () => (batch ? run('groupStats', study.samples, activeChannel, s.exclude) : undefined),
     [batch, study.samples, activeChannel, s.exclude],
@@ -258,7 +272,7 @@ export function StatsAndAssaysView() {
   };
   // Quick table as shown (visible columns, current sort) for download.
   const quickPlain = () => ({
-    headers: shown.map((i) => (i >= FIRST_CHANNEL_COL ? headers[i] + ' · ' + chLabel : headers[i])),
+    headers: shown.map((i) => (i > 1 && colAt(i).channel ? colAt(i).stat + ' · ' + chLabel(colAt(i).channel!) : headerAt(i))),
     rows: table.map((row) => shown.map((i) => row[i])),
   });
   // Prism: % Parent of every gated population, one column per sample in the Quick table.
@@ -384,13 +398,13 @@ export function StatsAndAssaysView() {
                 </summary>
                 <p>
                   Summarizes every population of{' '}
-                  {tableSamples.length ? 'each sample in the Statistics table above' : 'the selected sample'}. Intensity
-                  columns (MFI, Median and the others you add back) are measured on the channel chosen here.
+                  {tableSamples.length ? 'each sample in the Statistics table above' : 'the selected sample'}. MFI (and
+                  any other intensity statistic you add back) has one column per fluorescence area channel
+                  {fluor.length ? ' (' + fluor.length + ' in this file)' : ''}. Scatter and time channels are left out.
                   {!hidden.includes('Stain Index') && ' Stain index uses the rest of each parent as the negative reference.'}
                 </p>
                 <div className="row wrap quickTableControls">
-                  <Channel ds={data} value={activeChannel} onChange={set} axis="Channel" />
-                  {hidden.length > 0 && (
+                  {addBack.length > 0 && (
                     <label className="row" style={{ gap: 4 }}>
                       <span className="smallText">Add back</span>
                       <select
@@ -399,13 +413,11 @@ export function StatsAndAssaysView() {
                         onChange={(e) => e.target.value && setHidden(hidden.filter((h) => h !== e.target.value))}
                       >
                         <option value="">Choose a column…</option>
-                        {headers
-                          .filter((h) => hidden.includes(h))
-                          .map((h) => (
-                            <option key={h} value={h}>
-                              {h}
-                            </option>
-                          ))}
+                        {addBack.map((h) => (
+                          <option key={h} value={h}>
+                            {INTENSITY.some(([st]) => st === h) ? h + ' (all channels)' : h}
+                          </option>
+                        ))}
                       </select>
                     </label>
                   )}
@@ -424,24 +436,27 @@ export function StatsAndAssaysView() {
                     <thead>
                       <tr>
                         {shown.map((i) => (
-                          <th key={i}>
+                          <th key={keyAt(i)}>
                             <div className="quickTh">
-                              <button className="flat" onClick={() => order({ i, d: sort.i === i ? -sort.d : 1 })}>
-                                {headers[i]}
-                                {i === sort.i ? (sort.d > 0 ? ' ↑' : ' ↓') : ''}
+                              <button
+                                className="flat"
+                                onClick={() => order({ k: keyAt(i), d: sort.k === keyAt(i) ? -sort.d : 1 })}
+                              >
+                                {headerAt(i)}
+                                {keyAt(i) === sort.k ? (sort.d > 0 ? ' ↑' : ' ↓') : ''}
                               </button>
                               {i > 1 && (
                                 <button
                                   className="flat xBtn"
-                                  aria-label={'Remove column ' + headers[i]}
-                                  title={'Remove ' + headers[i]}
-                                  onClick={() => setHidden([...hidden, headers[i]])}
+                                  aria-label={'Remove column ' + keyAt(i)}
+                                  title={'Remove ' + keyAt(i)}
+                                  onClick={() => setHidden([...hidden, keyAt(i)])}
                                 >
                                   ×
                                 </button>
                               )}
                             </div>
-                            {i >= FIRST_CHANNEL_COL && <div className="quickThChannel">{chLabel}</div>}
+                            {i > 1 && colAt(i).channel && <div className="quickThChannel">{chLabel(colAt(i).channel!)}</div>}
                           </th>
                         ))}
                       </tr>
@@ -450,7 +465,7 @@ export function StatsAndAssaysView() {
                       {table.map((row, r) => (
                         <tr key={r}>
                           {shown.map((j) => (
-                            <td key={j}>{typeof row[j] === 'string' ? row[j] : num(row[j] as number, j === 2 ? 0 : 2)}</td>
+                            <td key={keyAt(j)}>{typeof row[j] === 'string' ? row[j] : num(row[j] as number, j === 2 ? 0 : 2)}</td>
                           ))}
                         </tr>
                       ))}

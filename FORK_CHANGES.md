@@ -5,6 +5,14 @@ maintained by [blr33](https://github.com/blr33). It is not the official FlowCyto
 Everything below differs from the upstream project, newest first.
 Upstream base: commit `203c558` (FlowCyto v0.1.10).
 
+## 2026-12-19 · Quick table: every fluorescence channel
+
+- The Quick table now has one MFI column per fluorescence area channel in the file (for example APC-A,
+  FITC-A, or FL1-A to FL4-A on a BD Accuri C6 Plus). Scatter (FSC, SSC), time, height (-H) and width
+  channels are left out. The single channel picker was removed.
+- Median and the other intensity statistics can be added back for all channels at once; any single
+  column can be removed with ×.
+
 ## 2026-12-19 · A Download button on each table
 
 - The Statistics table, Quick table and Batch Group Table each have their own "Download <table name>"
