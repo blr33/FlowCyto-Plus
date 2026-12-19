@@ -558,7 +558,7 @@ for (const [width, height] of [
       await id('tab-stats').click();
       await id('auto-stats').locator('summary').click();
       const empty = id('stats-table').locator('tbody tr').filter({ hasText: '(Q2)' });
-      await expect(empty.locator('td').nth(4)).toHaveText('—');
+      await expect(empty.locator('td').nth(5)).toHaveText('—');
       await expect(empty.locator('td').last()).toHaveText('—');
       await expect(empty).not.toContainText('NaN');
       await id('tab-canvas').click();

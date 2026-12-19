@@ -5,6 +5,14 @@ maintained by [blr33](https://github.com/blr33). It is not the official FlowCyto
 Everything below differs from the upstream project, newest first.
 Upstream base: commit `203c558` (FlowCyto v0.1.10).
 
+## 2026-12-19 · Stats Table cleanup
+
+- Removed the "Samples, groups and keywords" section and sample groups. "Apply Gates to Group" copies
+  to all samples again, and the batch report covers every sample.
+- Statistics table: the Sample and Population columns now sit right next to the × column.
+- Quick table: when samples are in the Statistics table, it lists every population of each of those
+  samples (with a Sample column); otherwise it shows the selected sample.
+
 ## 2026-12-19 · Named FlowCyto-Plus everywhere
 
 - The app, its window, menus, messages, the Mac app bundle (FlowCyto-Plus.app), the disk image
@@ -14,15 +22,10 @@ Upstream base: commit `203c558` (FlowCyto v0.1.10).
 - The in-app update check and download page now point to FlowCyto-Plus releases instead of the
   original FlowCyto's, so it never offers to replace FlowCyto-Plus with the original.
 
-## 2026-12-19 · Sample groups, keyword columns, batch report
+## 2026-12-19 · Batch report
 
-- **Samples, groups and keywords** (Stats Table tab): one row per sample with an editable Group and
-  any keyword stored in the data files (date, well, tube name, ...) as sortable columns; × removes a
-  keyword column. Groups are saved with the workspace and shown in the Samples list.
-- **Apply Gates to Group** now copies only to samples in the active sample's group when it has one;
-  without groups it copies to all samples as before.
 - **Batch report** (Layout tab): one PDF with the current layout repeated for every sample, one row
-  per sample, optionally only for one group.
+  per sample.
 
 ## 2026-12-19 · Copy a gate to one sample
 

@@ -212,7 +212,6 @@ export function LayoutComposer() {
     };
   }, [study.samples, layout, exclude, exportConfig]);
 
-  const [reportGroup, setReportGroup] = useState('');
   if (!layout || !study.samples.length) {
     return (
       <div className="page">
@@ -331,10 +330,9 @@ export function LayoutComposer() {
   }
 
   /** Batch report (fork): the whole layout repeated once per sample, as one PDF. */
-  const groups = [...new Set(study.samples.map((x) => x.group).filter((g): g is string => !!g))];
   const reportSamples = study.samples
     .map((x, idx) => ({ x, idx }))
-    .filter(({ x }) => x.role === 'sample' && (!reportGroup || x.group === reportGroup));
+    .filter(({ x }) => x.role === 'sample');
   function batchReport() {
     void s.task(async () => {
       const batchPanels = reportSamples.flatMap(({ x, idx }) =>
@@ -353,7 +351,7 @@ export function LayoutComposer() {
         'pdf',
         { ...exportConfig, cols: Math.max(1, panels.length) },
       );
-      await save('batch-report' + (reportGroup ? '-' + reportGroup : '') + '.pdf', file!, 'application/pdf');
+      await save('batch-report.pdf', file!, 'application/pdf');
     });
   }
 
@@ -463,16 +461,6 @@ export function LayoutComposer() {
               <Icon name="export" />
               Batch report
             </button>
-            {groups.length > 0 && (
-              <select aria-label="Batch report samples" value={reportGroup} onChange={(e) => setReportGroup(e.target.value)}>
-                <option value="">All samples</option>
-                {groups.map((g) => (
-                  <option key={g} value={g}>
-                    Group {g}
-                  </option>
-                ))}
-              </select>
-            )}
           </span>
           <button onClick={() => s.setDialog('notion')}>
             <Icon name="export" />

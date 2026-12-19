@@ -997,11 +997,8 @@ function notionReport(
 }
 function batch(study: Study, index: number) {
   const gates = study.samples[index].gates;
-  // Fork: when the source sample has a group, apply only within that group.
-  const group = study.samples[index].group;
   return study.samples.map((s) => {
     if (s.role !== 'sample') return s.gates;
-    if (group && s.group !== group) return s.gates;
     const next = c.applyGateTemplate(s.data, gates);
     if (next.skippedSteps.length) throw Error('Channels do not match ' + s.name);
     return next.gates;

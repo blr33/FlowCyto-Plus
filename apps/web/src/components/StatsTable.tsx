@@ -37,7 +37,8 @@ function load(fixture: string): Saved {
   return { rows: [], cols: [] };
 }
 
-export function StatsTable() {
+/** onSamples reports the samples currently in the table (in table order), so the Quick table can follow them. */
+export function StatsTable({ onSamples }: { onSamples?: (names: string[]) => void } = {}) {
   const s = useStudio(),
     { study, data } = s;
   const [table, setTable] = useState<Saved>(() => load(study.fixture));
@@ -51,6 +52,11 @@ export function StatsTable() {
     }
   };
   const { rows, cols } = table;
+  const sampleKey = [...new Set(rows.map((r) => r.sample))].join('\u0000');
+  useEffect(() => {
+    onSamples?.(sampleKey ? sampleKey.split('\u0000') : []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sampleKey]);
 
   const sampleIndex = (name: string) => study.samples.findIndex((x) => x.name === name);
   const gateName = (sample: string, gateId: string) => {
@@ -223,7 +229,7 @@ export function StatsTable() {
       >
         {rows.length ? (
           <div className="tableScroll">
-            <table data-testid="custom-stats-table">
+            <table data-testid="custom-stats-table" className="customStatsTable">
               <thead>
                 <tr>
                   <th />

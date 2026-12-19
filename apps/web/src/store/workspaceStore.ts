@@ -850,8 +850,7 @@ export function useWorkspace() {
       const prior = trees();
       if (!write(lists)) return;
       remember(prior);
-      const grp = origin.samples[originIndex].group;
-      const countSamples = origin.samples.filter((s) => s.role === 'sample' && (!grp || s.group === grp)).length;
+      const countSamples = origin.samples.filter((s) => s.role === 'sample').length;
       notify(
         'Applied ' +
           gates.length +
@@ -860,8 +859,7 @@ export function useWorkspace() {
           ' to ' +
           countSamples +
           ' sample' +
-          (countSamples === 1 ? '' : 's') +
-          (grp ? ' in group ' + grp : ''),
+          (countSamples === 1 ? '' : 's'),
       );
     });
   /**
@@ -897,15 +895,6 @@ export function useWorkspace() {
     remember(prior);
     const name = byId.get(gateId)?.name ?? 'gate';
     notify('Copied ' + name + (branch.length > 1 ? ' and ' + (branch.length - 1) + ' related gates' : '') + ' to ' + target.name);
-  };
-  /** Set a sample's group (fork); blank clears it. */
-  const setSampleGroup = (i: number, group: string) => {
-    const g = group.trim() || undefined;
-    if (!study.samples[i] || study.samples[i].group === g) return;
-    update({
-      study: { ...study, samples: study.samples.map((sm, j) => (j === i ? { ...sm, group: g } : sm)) },
-      dirty: true,
-    });
   };
   const useTemplate = (id: string) =>
     task(async () => {
@@ -1370,7 +1359,6 @@ export function useWorkspace() {
     removeSample,
     moveSample,
     copyGateTo,
-    setSampleGroup,
     setSampleRole,
     importMode,
     setImportMode,

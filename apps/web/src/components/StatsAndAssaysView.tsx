@@ -6,14 +6,14 @@ import { run, useResult } from '../store/compute';
 
 import { Channel, Icon, num, save } from './UI';
 import { StatsTable } from './StatsTable';
-import { SamplesTable } from './SamplesTable';
 
 const QUICK_HIDDEN_KEY = 'flowcyto.quickTable.hidden.v1';
 /** Shown only when added back from the Quick table's "Add back" menu. */
 const DEFAULT_HIDDEN = ['gMFI', 'rSD', 'CV%', 'rCV%', 'Stain Index'];
 /** Columns from MFI onward are computed on the chosen channel. */
-const FIRST_CHANNEL_COL = 4;
+const FIRST_CHANNEL_COL = 5;
 const headers = [
+  'Sample',
   'Population',
   'Count',
   '% Parent',
@@ -143,26 +143,56 @@ export function StatsAndAssaysView() {
     [data, gates, activeChannel, root],
   );
   const rows = value?.rows ?? [];
-  const table = rows.map((r) => {
-    const m = r.channels[activeChannel];
-    return [
-      r.gateName,
-      r.count,
-      r.pctParent,
-      r.pctTotal,
-      m?.mean ?? NaN,
-      m?.gMFI ?? NaN,
-      m?.median ?? NaN,
-      m?.rSD ?? NaN,
-      m?.cv ?? NaN,
-      m?.rCV ?? NaN,
-      r.stain,
-    ];
-  });
+  // Quick table (fork): every population of each sample in the Statistics table, or of the active sample.
+  const [tableSamples, setTableSamples] = useState<string[]>([]);
+  const quickSamples = (tableSamples.length ? tableSamples : [s.sample.name])
+    .map((name) => study.samples.find((x) => x.name === name))
+    .filter((x): x is NonNullable<typeof x> => !!x);
+  const quick = useResult(
+    async () =>
+      Promise.all(
+        quickSamples.map(async (sm) => ({
+          sm,
+          stats: await run(
+            'tableStats',
+            sm.data,
+            sm.gates,
+            ['root', ...sm.gates.map((g) => g.id)],
+            sm.data.channels.some((ch) => ch.name === activeChannel) ? [activeChannel] : [],
+            s.exclude ? sm.qc.mask : undefined,
+          ),
+        })),
+      ),
+    [quickSamples.map((x) => x.name).join('|'), study.samples, activeChannel, s.exclude],
+  );
+  const table: (string | number)[][] = (quick.value ?? []).flatMap(({ sm, stats }) =>
+    ['root', ...sm.gates.map((g) => g.id)].flatMap((id) => {
+      const st = stats[id];
+      if (!st) return [];
+      const m = st.channels[activeChannel];
+      return [
+        [
+          sm.name,
+          id === 'root' ? 'All Events' : (sm.gates.find((g) => g.id === id)?.name ?? id),
+          st.count,
+          st.pctParent,
+          st.pctTotal,
+          m?.mean ?? NaN,
+          m?.gMFI ?? NaN,
+          m?.median ?? NaN,
+          m?.rSD ?? NaN,
+          m?.cv ?? NaN,
+          m?.rCV ?? NaN,
+          m?.stain ?? NaN,
+        ],
+      ];
+    }),
+  );
   if (sort.i >= 0)
     table.sort(
       (a, b) =>
-        sort.d * (sort.i ? Number(a[sort.i]) - Number(b[sort.i]) : String(a[0]).localeCompare(String(b[0]))),
+        sort.d *
+        (sort.i > 1 ? Number(a[sort.i]) - Number(b[sort.i]) : String(a[sort.i]).localeCompare(String(b[sort.i]))),
     );
   const [batch, toggle] = useState(false);
   // Quick table: columns the user removed (by header name), kept between visits.
@@ -183,7 +213,7 @@ export function StatsAndAssaysView() {
       /* storage unavailable */
     }
   }, [hidden]);
-  const shown = headers.map((_, i) => i).filter((i) => i === 0 || !hidden.includes(headers[i]));
+  const shown = headers.map((_, i) => i).filter((i) => i <= 1 || !hidden.includes(headers[i]));
   const chMeta = data.channels.find((ch) => ch.name === activeChannel);
   const chLabel = chMeta ? (chMeta.stain && chMeta.stain !== chMeta.name ? chMeta.stain + ' · ' : '') + chMeta.name : activeChannel;
   const group = useResult(
@@ -332,17 +362,20 @@ export function StatsAndAssaysView() {
             {s.exclude ? 'QC-filtered' : 'all events'}) · <strong>FlowJo .wsp</strong> exports active sample gates
             + FCS reference · Switch to <strong>Batch Group Table</strong> for multi-sample CSV/Prism tables.
           </p>
-          <StatsTable />
-          <SamplesTable />
+          <StatsTable onSamples={setTableSamples} />
           {value ? (
             <>
               <Assays {...value} />
               <details className="card blockPanel autoStats" data-testid="auto-stats">
                 <summary>
-                  <h2>Quick table: {s.sample.name}</h2>
+                  <h2>
+                    Quick table:{' '}
+                    {quickSamples.length === 1 ? quickSamples[0].name : quickSamples.length + ' samples'}
+                  </h2>
                 </summary>
                 <p>
-                  Summarizes every population in the selected sample ({num(s.count())} events). Intensity
+                  Summarizes every population of{' '}
+                  {tableSamples.length ? 'each sample in the Statistics table above' : 'the selected sample'}. Intensity
                   columns (MFI, Median and the others you add back) are measured on the channel chosen here.
                   {!hidden.includes('Stain Index') && ' Stain index uses the rest of each parent as the negative reference.'}
                 </p>
@@ -369,7 +402,7 @@ export function StatsAndAssaysView() {
                   )}
                 </div>
                 <div className="tableScroll">
-                  <table data-testid="stats-table">
+                  <table data-testid="stats-table" className="quickStatsTable">
                     <thead>
                       <tr>
                         {shown.map((i) => (
@@ -379,7 +412,7 @@ export function StatsAndAssaysView() {
                                 {headers[i]}
                                 {i === sort.i ? (sort.d > 0 ? ' ↑' : ' ↓') : ''}
                               </button>
-                              {i > 0 && (
+                              {i > 1 && (
                                 <button
                                   className="flat xBtn"
                                   aria-label={'Remove column ' + headers[i]}
@@ -399,7 +432,7 @@ export function StatsAndAssaysView() {
                       {table.map((row, r) => (
                         <tr key={r}>
                           {shown.map((j) => (
-                            <td key={j}>{typeof row[j] === 'string' ? row[j] : num(row[j] as number, j === 1 ? 0 : 2)}</td>
+                            <td key={j}>{typeof row[j] === 'string' ? row[j] : num(row[j] as number, j === 2 ? 0 : 2)}</td>
                           ))}
                         </tr>
                       ))}

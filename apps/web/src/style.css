@@ -3266,11 +3266,27 @@ th .quickTh > button.flat {
   outline-offset: -1px;
   border-radius: 6px;
 }
-.groupInput {
-  width: 120px;
-  padding: 3px 6px;
-  font-size: 12px;
+/* Statistics table: keep Sample and Population next to the × column. */
+.customStatsTable th:first-child,
+.customStatsTable td:first-child {
+  width: 28px;
 }
-.sampleGroupTag {
-  font-weight: 600;
+.customStatsTable {
+  width: auto;
+}
+.customStatsTable tr > :nth-child(2),
+.customStatsTable tr > :nth-child(3) {
+  text-align: left;
+  padding-right: 18px;
+}
+.customStatsTable tr > :nth-child(n + 4) {
+  padding-left: 18px;
+}
+.quickStatsTable tr > :nth-child(1),
+.quickStatsTable tr > :nth-child(2) {
+  text-align: left;
+  font-family: inherit;
+}
+.quickStatsTable tr > :nth-child(-n + 2) .quickTh {
+  justify-content: flex-start;
 }

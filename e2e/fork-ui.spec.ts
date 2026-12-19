@@ -130,11 +130,11 @@ test('quick table: names its channel, columns can be removed and added back', as
   const channel = quick.getByLabel('Channel channel');
   const chosen = await channel.inputValue();
   await expect(table.locator('thead th').filter({ hasText: 'MFI' }).first()).toContainText(chosen);
-  // Default columns: Population, Count, % Parent, % Total, MFI, Median.
-  await expect(table.locator('thead th')).toHaveCount(6);
+  // Default columns: Sample, Population, Count, % Parent, % Total, MFI, Median.
+  await expect(table.locator('thead th')).toHaveCount(7);
   await expect(table.locator('thead')).not.toContainText('gMFI');
   await table.getByRole('button', { name: 'Remove column % Total' }).click();
-  await expect(table.locator('thead th')).toHaveCount(5);
+  await expect(table.locator('thead th')).toHaveCount(6);
   await page.getByTestId('quick-add-col').selectOption('gMFI');
   await expect(table.locator('thead')).toContainText('gMFI');
   // The Marker picker returns at the top only for the Batch Group Table.
@@ -173,25 +173,25 @@ test('drop a population on another sample to copy its gates; undo restores', asy
   await expect(page.getByRole('button', { name: 'Undo' })).toBeEnabled();
 });
 
-test('samples table: keywords, groups limit Apply Gates to Group, batch report PDF', async ({ page }) => {
+test('quick table follows the samples in the statistics table; batch report PDF', async ({ page }) => {
   await page.getByTestId('tab-stats').click();
-  const table = page.getByTestId('samples-table');
-  await table.locator('summary').click();
-  await expect(table.locator('tbody tr').first()).toContainText('Healthy Donor 1');
-  const options = page.getByTestId('add-keyword').locator('option');
-  expect(await options.count()).toBeGreaterThan(1);
-  const first = await options.nth(1).getAttribute('value');
-  await page.getByTestId('add-keyword').selectOption(first!);
-  await expect(table.locator('thead')).toContainText(first!);
-  await page.getByLabel('Group for Healthy Donor 1').fill('Control');
-  await page.getByLabel('Group for Healthy Donor 1').press('Enter');
-  await expect(page.getByTestId('sample-0')).toContainText('Control');
-  await page.getByTestId('apply-group').click();
-  await expect(page.getByText(/Applied \d+ gates? to 1 sample in group Control/)).toBeVisible();
+  const drop = page.getByTestId('stats-drop');
+  await page.getByTestId('gate-ai_t_cells').dragTo(drop);
+  await page.getByTestId('sample-1').dragTo(drop);
+  // Sample and Population sit right next to the × column.
+  const table = page.getByTestId('custom-stats-table');
+  const x = (await table.locator('tbody tr').first().locator('td').first().boundingBox())!;
+  const sampleCell = (await table.locator('tbody tr').first().locator('th').first().boundingBox())!;
+  expect(sampleCell.x - (x.x + x.width)).toBeLessThan(40);
+  const quick = page.getByTestId('auto-stats');
+  await quick.locator('summary').click();
+  await expect(quick.locator('summary')).toContainText('Quick table: 2 samples');
+  const body = page.getByTestId('stats-table').locator('tbody');
+  await expect(body).toContainText('Healthy Donor 1');
+  await expect(body).toContainText('Stimulated Donor 1');
   // Batch report: one PDF with the layout repeated per sample.
   await page.getByTestId('tab-layout').click();
   await page.getByTestId('gate-ai_t_cells').dragTo(page.getByTestId('layout-drop'));
-  await expect(page.getByLabel('Batch report samples')).toBeVisible();
   const download = page.waitForEvent('download');
   await page.getByTestId('batch-report').click();
   const file = await download;
