@@ -1,9 +1,7 @@
 <div align="center">
-  <a href="https://github.com/blr33/FlowCyto-Plus/releases/latest/download/FlowCyto-Plus-macOS.dmg"><img src="assets/btn-download-plus.svg" alt="Download FlowCyto-Plus for Mac" height="48" /></a>
-  <br/>
-  <sub><a href="https://github.com/blr33/FlowCyto-Plus/releases">All FlowCyto-Plus releases</a> · <a href="FORK_CHANGES.md">What's new in FlowCyto-Plus</a></sub>
-
-  <img src="assets/flowcyto-icon.svg" alt="FlowCyto-Plus" width="96" height="96" />
+  <img src="assets/flowcyto-icon.svg" alt="FlowCyto-Plus" width="64" height="64" align="middle" />&nbsp;&nbsp;
+  <a href="https://github.com/blr33/FlowCyto-Plus/releases/latest/download/FlowCyto-Plus-macOS.dmg"><img src="assets/btn-download-plus.svg" alt="Download FlowCyto-Plus for Mac" height="48" align="middle" /></a>&nbsp;&nbsp;
+  <a href="https://github.com/blr33/FlowCyto-Plus/releases">All releases</a> · <a href="FORK_CHANGES.md">What's new</a>
   <h1>FlowCyto-Plus</h1>
   <p><strong>Open-source, local-first, AI-native flow, spectral, and mass cytometry workbench.</strong><br/>
   A modern MIT-licensed alternative to FlowJo, FCS Express, Cytobank, and OMIQ — built on one deterministic scientific engine across Desktop, Web, CLI, and MCP.</p>
