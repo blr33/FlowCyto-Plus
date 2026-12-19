@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { useStudio } from '../store/workspaceStore';
 import { Icon } from './UI';
 
@@ -9,13 +10,14 @@ export function canStartProject(files: FileList | File[]): boolean {
 /** Clean start screen shown on launch instead of a demo dataset (fork change). */
 export function Welcome() {
   const s = useStudio();
+  const [name, setName] = useState('');
   const open = (files: FileList | File[]) => {
     if (!files.length) return;
     if (!canStartProject(files)) {
       s.notify('Add the .fcs files together with the workspace file to start a project.', 'warn');
       return;
     }
-    s.upload(files, s.importSource, 'replace');
+    s.upload(files, s.importSource, 'replace', name);
   };
   return (
     <div className="welcome" data-testid="welcome">
@@ -55,6 +57,15 @@ export function Welcome() {
       </div>
       <div className="welcomeBody">
         <h1>New project</h1>
+        <input
+          className="projectNameInput"
+          data-testid="project-name"
+          aria-label="Project name"
+          placeholder="Project name"
+          value={name}
+          autoFocus
+          onChange={(e) => setName(e.target.value)}
+        />
         <label
           className="drop welcomeDrop"
           onDragOver={(e) => {

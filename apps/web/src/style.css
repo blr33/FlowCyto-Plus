@@ -3174,3 +3174,21 @@ input[type='number'],
     display: none;
   }
 }
+.projectNameInput {
+  width: 100%;
+  font-size: 14px;
+  padding: 8px 10px;
+}
+.welcomeBody .projectNameInput {
+  font-size: 16px;
+  text-align: center;
+}
+#migration-modal .projectNameInput {
+  margin-bottom: 10px;
+}
+.sidebarProjectName {
+  font-size: 13px;
+  font-weight: 600;
+  padding: 5px 8px;
+  margin-bottom: 6px;
+}

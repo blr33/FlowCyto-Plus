@@ -1,6 +1,6 @@
 import { useState, type CSSProperties } from 'react';
 import { fixtures, type Fixture, type Sample } from '../store/model';
-import { MOD_KEY, useStudio, viewFor } from '../store/workspaceStore';
+import { MOD_KEY, projectFileStem, useStudio, viewFor } from '../store/workspaceStore';
 import { Icon, num, pct } from './UI';
 
 const ROLE_CYCLE: Sample['role'][] = ['sample', 'fmo', 'unstained', 'single_stain'];
@@ -73,6 +73,17 @@ export function WorkspaceTree() {
             {isLocal ? 'My Project' : 'Demo'}
           </span>
         </div>
+        {isLocal && (
+          <input
+            className="projectNameInput sidebarProjectName"
+            data-testid="sidebar-project-name"
+            aria-label="Project name"
+            title="Project name (saved with the workspace)"
+            placeholder="Untitled project"
+            value={projectFileStem(study.workspace.name) ? study.workspace.name : ''}
+            onChange={(e) => s.renameProject(e.target.value)}
+          />
+        )}
         <select
           className="fixtureSelect"
           data-testid="fixture-switcher"
@@ -82,7 +93,9 @@ export function WorkspaceTree() {
         >
           {isLocal && (
             <optgroup label="Current Project">
-              <option value="local">Local Project ({study.samples.length} files)</option>
+              <option value="local">
+                {projectFileStem(study.workspace.name) ? study.workspace.name : 'Local Project'} ({study.samples.length} files)
+              </option>
             </optgroup>
           )}
           <optgroup label="Built-in Demo Datasets">

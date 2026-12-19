@@ -33,6 +33,7 @@ export function Overlays() {
   const source = s.importSource;
   const setSource = s.setImportSource;
   const [pendingMeta, setPendingMeta] = useState<File[] | null>(null);
+  const [projectName, setProjectName] = useState('');
   const isLocal = s.study.fixture === "local";
   useEffect(() => {
     if (s.dialog !== "migration") setPendingMeta(null);
@@ -297,7 +298,7 @@ export function Overlays() {
         }
       }
       setPendingMeta(null);
-      s.upload(list, source, effectiveMode);
+      s.upload(list, source, effectiveMode, projectName);
     };
     return (
       <Modal
@@ -351,6 +352,17 @@ export function Overlays() {
               Add Samples to Current
             </button>
           </div>
+        )}
+        {effectiveMode === 'replace' && (
+          <input
+            className="projectNameInput"
+            data-testid="project-name"
+            aria-label="Project name"
+            placeholder="Project name"
+            value={projectName}
+            autoFocus
+            onChange={(e) => setProjectName(e.target.value)}
+          />
         )}
         <label
           className="drop"

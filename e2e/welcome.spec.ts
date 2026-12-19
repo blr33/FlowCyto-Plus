@@ -64,6 +64,7 @@ test('uploading files from the start screen opens them as a new project', async 
     buffer: Buffer.from('<Workspace/>'),
   });
   await expect(page.getByTestId('welcome')).toBeVisible();
+  await page.getByTestId('project-name').fill('Ben T cell panel');
   await page.getByTestId('welcome-file-input').setInputFiles({
     name: 'DonorA.fcs',
     mimeType: 'application/octet-stream',
@@ -72,4 +73,9 @@ test('uploading files from the start screen opens them as a new project', async 
   await expect(page.getByTestId('welcome')).toHaveCount(0);
   await expect(page.getByTestId('sample-0')).toContainText('DonorA');
   await expect(page.getByTestId('fixture-switcher')).toHaveValue('local');
+  await expect(page.getByTestId('sidebar-project-name')).toHaveValue('Ben T cell panel');
+  await page.getByTestId('sidebar-project-name').fill('Panel v2');
+  const download = page.waitForEvent('download');
+  await page.getByTestId('header-save-workspace').click();
+  expect((await download).suggestedFilename()).toBe('Panel v2.flowcyto.json');
 });

@@ -13,6 +13,9 @@ Upstream base: commit `203c558` (FlowCyto v0.1.10).
   **Tutorial** button in the top bar (also on the start screen and in the command palette).
 - **Simpler new-project dialog.** "Open / New" now shows only the upload area. The "Start new /
   Add samples" switch appears only when your own project is open.
+- **Name a project when you create it.** The start screen and the "Open / New" dialog have a
+  Project name box. The name shows at the top of the left panel (click it to rename), is saved in
+  the workspace file, and becomes the default file name when you save.
 - **Settings.** The import format override, the desktop vault, and the AI agent setup moved to a new
   Settings dialog (gear icon in the top bar on wide windows; on narrower windows, "Settings" in
   the command palette); nothing was removed.

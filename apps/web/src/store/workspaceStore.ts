@@ -470,7 +470,9 @@ export function useWorkspace() {
       const currentTarget = savedTargetRef.current;
       const defaultName =
         currentTarget?.name ??
-        (study.fixture === 'local' ? 'workspace.flowcyto.json' : study.fixture + '.flowcyto.json');
+        (study.fixture === 'local'
+          ? (projectFileStem(study.workspace.name) ?? 'workspace') + '.flowcyto.json'
+          : study.fixture + '.flowcyto.json');
       const formatNotice = (name: string, directory?: string) => {
         const folder = directory ? directory.split(/[\\/]/).filter(Boolean).at(-1) : undefined;
         const label = folder ? `${name} in ${folder}` : name;
@@ -828,6 +830,7 @@ export function useWorkspace() {
     source?: c.MigrationSourceType,
     mode: 'replace' | 'append' = 'replace',
     openedWorkspaceTarget?: { name: string; path: string; directory?: string },
+    projectName?: string,
   ) {
     const seq = ++loadSeq.current;
     const origin = study;
@@ -848,7 +851,12 @@ export function useWorkspace() {
     if (effectiveMode === 'replace') {
       setSavedTarget(openedWorkspaceTarget ?? null);
     }
-    change(res.study, res.current, false, keepDirty);
+    const named = projectName?.trim();
+    const nextStudy =
+      named && effectiveMode === 'replace'
+        ? { ...res.study, workspace: { ...res.study.workspace, name: named } }
+        : res.study;
+    change(nextStudy, res.current, false, keepDirty);
     setWelcome(false);
     setDialog(null);
     setTab('canvas');
@@ -859,6 +867,7 @@ export function useWorkspace() {
     files: FileList | File[],
     source?: c.MigrationSourceType,
     mode: 'replace' | 'append' = 'replace',
+    projectName?: string,
   ) =>
     task(async () => {
       await importFiles(
@@ -867,8 +876,13 @@ export function useWorkspace() {
         ),
         source,
         mode,
+        undefined,
+        projectName,
       );
     });
+  /** Rename the current project (saved in the workspace file as its name). */
+  const renameProject = (name: string) =>
+    update({ study: { ...study, workspace: { ...study.workspace, name } }, dirty: true });
   const openFiles = useRef((_: OpenedFile[]) => {});
   openFiles.current = (entries) =>
     void task(async () => {
@@ -1283,6 +1297,7 @@ export function useWorkspace() {
     load,
     welcome,
     setWelcome,
+    renameProject,
     importSource,
     setImportSource,
     sample,
@@ -1344,5 +1359,12 @@ export function useWorkspace() {
   };
 }
 export type Studio = ReturnType<typeof useWorkspace>;
+/** File name stem for a project the user named; undefined for the built-in default names. */
+export function projectFileStem(name?: string): string | undefined {
+  const n = name?.trim();
+  if (!n || /^(Local Workspace|Untitled FlowCyto Workspace|Migrated from )/.test(n)) return undefined;
+  const stem = n.replace(/[\\/:*?"<>|]+/g, '-').replace(/\s+/g, ' ').trim();
+  return stem || undefined;
+}
 export const Context = createContext<Studio>(null!);
 export const useStudio = () => useContext(Context);
