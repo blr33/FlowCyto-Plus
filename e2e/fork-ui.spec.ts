@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { readFileSync } from 'node:fs';
 
 test.beforeEach(async ({ page, baseURL }) => {
   await page.context().routeWebSocket('ws://127.0.0.1:47831/**', (socket) => socket.close());
@@ -197,4 +198,38 @@ test('quick table follows the samples in the statistics table; batch report PDF'
   const file = await download;
   expect(file.suggestedFilename()).toBe('batch-report.pdf');
   expect(await file.failure()).toBeNull();
+});
+
+test('each table has its own Download button with a format menu', async ({ page }) => {
+  await page.getByTestId('tab-stats').click();
+  // The shared top-row table exports are gone; only workspace and script exports remain there.
+  await expect(page.getByRole('button', { name: 'Tidy CSV', exact: true })).toHaveCount(0);
+  const drop = page.getByTestId('stats-drop');
+  await page.getByTestId('gate-ai_t_cells').dragTo(drop);
+  await page.getByTestId('add-col').click();
+  const grab = async (testId: string, item: string, name: string) => {
+    await page.getByTestId(testId).click();
+    const dl = page.waitForEvent('download');
+    await page.getByRole('menuitem', { name: item }).click();
+    const file = await dl;
+    expect(file.suggestedFilename()).toBe(name);
+    expect(await file.failure()).toBeNull();
+    return file;
+  };
+  await expect(page.getByTestId('download-stats-table')).toContainText('Statistics table');
+  await grab('download-stats-table', 'Excel (.xlsx)', 'statistics-table.xlsx');
+  const csv = await grab('download-stats-table', 'CSV (.csv)', 'statistics-table.csv');
+  const text = readFileSync(await csv.path(), 'utf8') as string;
+  expect(text.split('\n')[0]).toMatch(/^Sample,Population,/);
+  const quick = page.getByTestId('auto-stats');
+  await quick.locator('summary').click();
+  await expect(page.getByTestId('download-quick-table')).toContainText('Quick table');
+  const q = await grab('download-quick-table', 'CSV (.csv)', 'quick-table.csv');
+  const qText = readFileSync(await q.path(), 'utf8') as string;
+  expect(qText.split('\n')[0]).toContain('MFI · ');
+  await grab('download-quick-table', 'GraphPad Prism, % Parent (.pzfx)', 'quick-table.pzfx');
+  await page.getByRole('button', { name: 'Batch Group Table', exact: true }).click();
+  await page.getByTestId('batch-table').waitFor();
+  await grab('download-batch-table', 'Excel (.xlsx)', 'batch-group-table.xlsx');
+  await grab('download-batch-table', 'GraphPad Prism (.pzfx)', 'batch-group-table.pzfx');
 });

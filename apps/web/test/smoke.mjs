@@ -132,8 +132,6 @@ try {
   await page.getByLabel('Marker channel').selectOption('PE-A');
   await id('stats-table').waitFor();
   for (const title of [
-    'Tidy CSV',
-    'GraphPad Prism',
     'Python AnnData / FlowKit',
     'R flowCore',
     'FlowJo .wsp',

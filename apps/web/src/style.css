@@ -3290,3 +3290,28 @@ th .quickTh > button.flat {
 .quickStatsTable tr > :nth-child(-n + 2) .quickTh {
   justify-content: flex-start;
 }
+
+/* Per-table Download button with a format menu */
+.downloadMenu {
+  position: relative;
+  display: inline-block;
+}
+.downloadMenuList {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  min-width: 190px;
+  padding: 4px;
+  background: var(--panel, #fff);
+  border: 1px solid var(--line, #d0d5dd);
+  border-radius: 8px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.15);
+}
+.downloadMenuList > button {
+  justify-content: flex-start;
+  text-align: left;
+  margin: 0;
+}

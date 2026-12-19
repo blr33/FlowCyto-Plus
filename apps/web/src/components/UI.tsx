@@ -248,6 +248,20 @@ function inferFileFilter(
       accept: { 'text/csv': ['.csv'] },
     };
   }
+  if (lower.endsWith('.xlsx')) {
+    return {
+      filterName: 'Excel Workbook',
+      extensions: ['xlsx'],
+      accept: { 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': ['.xlsx'] },
+    };
+  }
+  if (lower.endsWith('.tsv')) {
+    return {
+      filterName: 'Tab-separated Text',
+      extensions: ['tsv'],
+      accept: { 'text/tab-separated-values': ['.tsv'] },
+    };
+  }
   if (lower.endsWith('.pzfx')) {
     return {
       filterName: 'GraphPad Prism',

@@ -2,7 +2,8 @@ import { useEffect, useMemo, useState, type DragEvent } from 'react';
 import { useStudio } from '../store/workspaceStore';
 import { run, useResult } from '../store/compute';
 import { DRAG_GATE, DRAG_SAMPLE } from './WorkspaceTree';
-import { Icon, num, save } from './UI';
+import { Icon, num } from './UI';
+import { DownloadMenu } from './DownloadMenu';
 
 // A user-built statistics table, in the spirit of a cytometry "table editor":
 // rows are sample × population pairs dragged in from the sidebar, columns are
@@ -132,29 +133,23 @@ export function StatsTable({ onSamples }: { onSamples?: (names: string[]) => voi
     Number.isFinite(v) ? num(v, STATS[c.stat].digits) + (STATS[c.stat].pct ? '%' : '') : '—';
   const colLabel = (c: Col) => STATS[c.stat].label + (c.channel ? ' · ' + channelLabel(c.channel) : '');
 
-  const exportCsv = () =>
-    s.task(async () => {
-      const q = (v: string) => '"' + v.replace(/"/g, '""') + '"';
-      const lines = [
-        ['Sample', 'Population', ...cols.map(colLabel)].map(q).join(','),
-        ...rows.map((r) =>
-          [q(r.sample), q(gateName(r.sample, r.gateId) ?? '(missing)'), ...cols.map((c) => {
-            const v = cell(r, c);
-            return Number.isFinite(v) ? String(v) : '';
-          })].join(','),
-        ),
-      ];
-      await save('stats-table.csv', lines.join('\n') + '\n', 'text/csv');
-    });
+  const plainTable = () => ({
+    headers: ['Sample', 'Population', ...cols.map(colLabel)],
+    rows: rows.map((r) => [r.sample, gateName(r.sample, r.gateId) ?? '(missing)', ...cols.map((c) => cell(r, c))]),
+  });
 
   return (
     <section className="card blockPanel statsEditor" data-testid="stats-editor">
       <div className="row spread wrap">
         <h2>Statistics table</h2>
         <div className="row wrap" style={{ gap: 6 }}>
-          <button disabled={!rows.length || !cols.length} onClick={exportCsv}>
-            Export table CSV
-          </button>
+          <DownloadMenu
+            name="Statistics table"
+            file="statistics-table"
+            testId="download-stats-table"
+            disabled={!rows.length || !cols.length}
+            getTable={plainTable}
+          />
           <button className="flat" disabled={!rows.length && !cols.length} onClick={() => update({ rows: [], cols: [] })}>
             Clear
           </button>

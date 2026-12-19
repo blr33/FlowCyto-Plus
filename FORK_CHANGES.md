@@ -5,6 +5,16 @@ maintained by [blr33](https://github.com/blr33). It is not the official FlowCyto
 Everything below differs from the upstream project, newest first.
 Upstream base: commit `203c558` (FlowCyto v0.1.10).
 
+## 2026-12-19 · A Download button on each table
+
+- The Statistics table, Quick table and Batch Group Table each have their own "Download <table name>"
+  button with a format menu: CSV, Excel (.xlsx) and tab-separated text. The Quick table and Batch Group
+  Table also offer GraphPad Prism (.pzfx).
+- Removed the shared "Tidy CSV" and "GraphPad Prism" buttons from the top of the Stats Table tab, which did
+  not say which table they exported. The remaining top-row buttons are labeled as workspace and script
+  exports.
+- Excel files are written by a small built-in writer (no new dependency); numbers stay numeric.
+
 ## 2026-12-19 · Stats Table cleanup
 
 - Removed the "Samples, groups and keywords" section and sample groups. "Apply Gates to Group" copies

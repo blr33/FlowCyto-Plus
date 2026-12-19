@@ -6,6 +6,7 @@ import { run, useResult } from '../store/compute';
 
 import { Channel, Icon, num, save } from './UI';
 import { StatsTable } from './StatsTable';
+import { DownloadMenu } from './DownloadMenu';
 
 const QUICK_HIDDEN_KEY = 'flowcyto.quickTable.hidden.v1';
 /** Shown only when added back from the Quick table's "Add back" menu. */
@@ -142,7 +143,6 @@ export function StatsAndAssaysView() {
     () => run('stats', data, gates, activeChannel, root),
     [data, gates, activeChannel, root],
   );
-  const rows = value?.rows ?? [];
   // Quick table (fork): every population of each sample in the Statistics table, or of the active sample.
   const [tableSamples, setTableSamples] = useState<string[]>([]);
   const quickSamples = (tableSamples.length ? tableSamples : [s.sample.name])
@@ -234,18 +234,6 @@ export function StatsAndAssaysView() {
       ],
     });
   const exports = {
-    'Tidy CSV': async () => {
-      await save('populations.csv', await run('csv', data, rows, activeChannel), 'text/csv');
-    },
-    'GraphPad Prism': async () => {
-      await save(
-        'populations.pzfx',
-        c.exportPrismPzfx([
-          { groupName: 'Samples', samples: [{ sampleName: data.sampleName, stats: rows }] },
-        ]),
-        'application/xml',
-      );
-    },
     'Python AnnData / FlowKit': async () => {
       await save('flowcyto-python.zip', await run('python', data, s.sample.raw, wsp()), 'application/zip');
     },
@@ -268,13 +256,39 @@ export function StatsAndAssaysView() {
       await s.saveWorkspaceFile(true);
     },
   };
+  // Quick table as shown (visible columns, current sort) for download.
+  const quickPlain = () => ({
+    headers: shown.map((i) => (i >= FIRST_CHANNEL_COL ? headers[i] + ' · ' + chLabel : headers[i])),
+    rows: table.map((row) => shown.map((i) => row[i])),
+  });
+  // Prism: % Parent of every gated population, one column per sample in the Quick table.
+  const quickPrism = async () => {
+    await save(
+      'quick-table.pzfx',
+      c.exportPrismPzfx([
+        {
+          groupName: 'Samples',
+          samples: (quick.value ?? []).map(({ sm, stats }) => ({
+            sampleName: sm.name,
+            stats: sm.gates.flatMap((g) => {
+              const st = stats[g.id];
+              return st
+                ? [{ gateId: g.id, gateName: g.name, parentId: g.parentId, count: st.count, parentCount: NaN, totalCount: NaN, pctParent: st.pctParent, pctTotal: st.pctTotal, channels: {} }]
+                : [];
+            }),
+          })),
+        },
+      ]),
+      'application/xml',
+    );
+  };
   return (
     <div className="page">
       <div className="row spread wrap">
         <div>
           <h1>Stats Table</h1>
           <p className="tabSubtitle">
-            Population counts, % Parent, and MFI/rSD with 1-click export to GraphPad Prism (.pzfx), FlowJo (.wsp), R/Python scripts, and Notion ELN.
+            Population counts, % Parent and MFI. Each table has its own Download button (CSV, Excel, Prism).
           </p>
         </div>
         <button aria-pressed={batch} className={batch ? 'active' : ''} onClick={() => toggle(!batch)}>
@@ -286,23 +300,20 @@ export function StatsAndAssaysView() {
         <section className="card blockPanel">
           <div className="row wrap">
             <h2>Group · {s.exclude ? 'QC retained' : 'All events'}</h2>
-            {(['csv', 'prism'] as const).map((format) => (
-              <button
-                key={format}
-                disabled={!group.value}
-                onClick={() =>
-                  s.task(async () => {
-                    await save(
-                      'group.' + (format === 'csv' ? 'csv' : 'pzfx'),
-                      await run('batchExport', group.value!, format),
-                      format === 'csv' ? 'text/csv' : 'application/xml',
-                    );
-                  })
-                }
-              >
-                {format === 'csv' ? 'Export group CSV' : 'Export group Prism'}
-              </button>
-            ))}
+            <DownloadMenu
+              name="Batch Group Table"
+              file="batch-group-table"
+              testId="download-batch-table"
+              disabled={!group.value}
+              getTable={() => group.value!}
+              extra={[
+                {
+                  label: 'GraphPad Prism (.pzfx)',
+                  run: async () =>
+                    void (await save('batch-group-table.pzfx', await run('batchExport', group.value!, 'prism'), 'application/xml')),
+                },
+              ]}
+            />
           </div>
           <p>
             Populations align by gate ID. Missing gates, markers and undefined statistics are blank in
@@ -336,10 +347,9 @@ export function StatsAndAssaysView() {
       ) : (
         <>
           <div className="row wrap">
+            <span className="smallText">Workspace &amp; scripts (gates, not tables):</span>
             {Object.entries(exports).map(([k, fn]) => {
               const scopeTitle: Record<string, string> = {
-                'Tidy CSV': 'Export all population stats (% Parent, MFI, rSD) for the active sample with displayed QC filter',
-                'GraphPad Prism': 'Export % Parent table (.pzfx) for the active sample · Use Batch Group Table for multi-sample Prism',
                 'Python AnnData / FlowKit': 'Download ZIP with compensated/raw .fcs, .wsp, and runnable Python script for active sample',
                 'R flowCore': 'Download runnable R flowCore script referencing the active sample FCS',
                 'FlowJo .wsp': 'Export FlowJo XML workspace for active sample gates + FCS filename reference',
@@ -358,9 +368,8 @@ export function StatsAndAssaysView() {
             </button>
           </div>
           <p className="smallText">
-            Export scope: <strong>CSV / Prism</strong> export active sample (% Parent &amp; MFI on the Quick table channel,{' '}
-            {s.exclude ? 'QC-filtered' : 'all events'}) · <strong>FlowJo .wsp</strong> exports active sample gates
-            + FCS reference · Switch to <strong>Batch Group Table</strong> for multi-sample CSV/Prism tables.
+            These exports cover the <strong>active sample</strong>'s gates and data. To download a table, use the{' '}
+            <strong>Download</strong> button on that table (CSV, Excel or tab-separated text).
           </p>
           <StatsTable onSamples={setTableSamples} />
           {value ? (
@@ -400,6 +409,15 @@ export function StatsAndAssaysView() {
                       </select>
                     </label>
                   )}
+                  <span style={{ flex: 1 }} />
+                  <DownloadMenu
+                    name="Quick table"
+                    file="quick-table"
+                    testId="download-quick-table"
+                    disabled={!table.length}
+                    getTable={quickPlain}
+                    extra={[{ label: 'GraphPad Prism, % Parent (.pzfx)', run: quickPrism }]}
+                  />
                 </div>
                 <div className="tableScroll">
                   <table data-testid="stats-table" className="quickStatsTable">
