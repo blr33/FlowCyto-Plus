@@ -1,6 +1,24 @@
 import { writeFcs } from '@flowcyto/cyto-core';
 import { test as base, expect, type Locator, type Page } from '@playwright/test';
 
+async function setQcExclusion(page: Page, on: boolean) {
+  const notice = page.getByTestId('qc-exclusion-notice');
+  if (((await notice.count()) > 0) === on) return;
+  const trigger = page.getByRole('button', { name: 'Command palette' });
+  const search = page.getByTestId('command-palette').getByRole('searchbox');
+  // Retry: a workspace restored right after load can close a palette opened too early.
+  await expect(async () => {
+    if (!(await search.isVisible())) {
+      if (await trigger.isVisible()) await trigger.click();
+      else await page.keyboard.press('ControlOrMeta+k');
+    }
+    await expect(search).toBeVisible({ timeout: 1000 });
+  }).toPass({ timeout: 10_000 });
+  await search.fill(on ? 'Exclude QC-flagged' : 'Include QC-flagged');
+  await search.press('Enter');
+  await (on ? expect(notice).toBeVisible() : expect(notice).toBeHidden());
+}
+
 async function settledText(page: Page, locator: Locator): Promise<string> {
   let prev = await locator.innerText();
   let stable = 0;
@@ -273,7 +291,7 @@ test('bridge gate:remove on a non-active sample preserves Undo history', async (
 
 test('imports .flowcyto workspace file cleanly via migration dialog', async ({ page }) => {
   const id = (key: string) => page.getByTestId(key);
-  await id('exclude-qc').check();
+  await setQcExclusion(page, true);
   await expect(id('gate-count')).not.toHaveText(/^(0|1,061)$/);
   const expectedCount = await id('gate-count').innerText();
   await id('tab-stats').click();
@@ -297,7 +315,7 @@ test('imports .flowcyto workspace file cleanly via migration dialog', async ({ p
   });
   await expect(id('migration-modal')).toBeHidden();
   await expect(id('fixture-switcher')).toHaveValue('pbmc');
-  await expect(id('exclude-qc')).toBeChecked();
+  await expect(id('qc-exclusion-notice')).toBeVisible();
   await expect(id('gate-count')).toHaveText(expectedCount);
 });
 
@@ -402,8 +420,8 @@ test('multi-gate rendering stays visible across tools and supports click-to-sele
   await expect(branchPop.locator('[data-sibling-id="ai_cd8_t"]')).toHaveCount(1);
 
   // Double-clicking leaf gate (CD8+) drills strictly into CD8+ subset events
-  const cd8Count = (await branchPop.getByTestId('pill-ai_cd8_t').innerText()).trim();
-  expect(cd8Count).toContain('%');
+  // Wait for counts to arrive in the new window instead of reading the pill once.
+  await expect(branchPop.getByTestId('pill-ai_cd8_t')).toContainText('%');
   const [leafPop] = await Promise.all([
     branchPop.waitForEvent('popup'),
     branchPop.getByTestId('pill-ai_cd8_t').dblclick(),

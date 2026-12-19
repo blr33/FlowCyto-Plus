@@ -24,6 +24,26 @@ const test = base.extend({
   },
 });
 
+// The Flow-rate QC panel was removed from the main window; QC exclusion is now a
+// command-palette action, with a header notice while exclusion is on.
+async function setQcExclusion(page: Page, on: boolean) {
+  const notice = page.getByTestId('qc-exclusion-notice');
+  if (((await notice.count()) > 0) === on) return;
+  const trigger = page.getByRole('button', { name: 'Command palette' });
+  const search = page.getByTestId('command-palette').getByRole('searchbox');
+  // Retry: a workspace restored right after load can close a palette opened too early.
+  await expect(async () => {
+    if (!(await search.isVisible())) {
+      if (await trigger.isVisible()) await trigger.click();
+      else await page.keyboard.press('ControlOrMeta+k');
+    }
+    await expect(search).toBeVisible({ timeout: 1000 });
+  }).toPass({ timeout: 10_000 });
+  await search.fill(on ? 'Exclude QC-flagged' : 'Include QC-flagged');
+  await search.press('Enter');
+  await (on ? expect(notice).toBeVisible() : expect(notice).toBeHidden());
+}
+
 async function choose(page: Page, fixture: string) {
   const switcher = page.getByTestId('fixture-switcher');
   await switcher.selectOption(fixture);
@@ -60,7 +80,7 @@ for (const [width, height] of [
 ]) {
   test.describe(`PBMC canvas at ${width} × ${height}`, () => {
     test.use({ viewport: { width, height } });
-    test('renders five density plots with reachable controls and no horizontal overflow', async ({
+    test('renders the main density plot and empty side-plot slots with reachable controls and no horizontal overflow', async ({
       page,
     }) => {
       const id = (key: string) => page.getByTestId(key);
@@ -68,9 +88,10 @@ for (const [width, height] of [
       await expect(id('fixture-switcher').locator('option:checked')).toHaveText(/10-Color PBMC/);
       await expect(id('sample-0')).toContainText('12,000');
       await expect(id('plot-type')).toHaveValue('density');
-      await expectPainted(page.locator('main canvas'), 5);
+      await expectPainted(page.locator('main canvas'), 1);
+      await expect(id('new-plot-0')).toBeVisible();
       const overflow = await page
-        .locator('html, body, .app, header, aside, main, footer, .workspace, .plots, .ribbon')
+        .locator('html, body, .app, header, aside, main, footer, .workspace, .plots')
         .evaluateAll((nodes) =>
           nodes.filter((el) => el.scrollWidth > el.clientWidth + 1).map((el) => el.outerHTML.split('>')[0]),
         );
@@ -82,16 +103,23 @@ for (const [width, height] of [
         'ai-propose-gates',
         'grid-toggle',
         'tool-quadrant',
-        'exclude-qc',
         'repl-toggle',
       ]) {
         await expect(id(key)).toBeInViewport({ ratio: 1 });
         await id(key).click({ trial: true });
       }
       await id('grid-toggle').click();
-      await expect(id('mini-plot')).toHaveCount(6);
+      await expect(page.locator('[data-testid^="new-plot-"]')).toHaveCount(6);
       await id('grid-toggle').click();
-      await expect(id('mini-plot')).toHaveCount(4);
+      await expect(page.locator('[data-testid^="new-plot-"]')).toHaveCount(4);
+      // Make a plot, change the population it is gated on, then remove it.
+      await id('new-plot-0').click();
+      await expect(id('gated-on-0')).toHaveValue('ai_cd4_cm');
+      await expectPainted(page.locator('main canvas'), 2);
+      await id('gated-on-0').selectOption('ai_t_cells');
+      await expect(id('side-plot-0')).toContainText('5,495 events');
+      await id('remove-plot-0').click();
+      await expect(id('new-plot-0')).toBeVisible();
     });
   });
 }
@@ -102,8 +130,10 @@ test('updates CD4 Memory during a quadrant drag and restores it with Undo', asyn
   const handle = page.getByTestId('primary-plot').getByTestId('gate-handle');
   await handle.hover();
   const rect = (await handle.boundingBox())!;
+  // Move relative to the plot size so the threshold crosses a cluster at any plot height.
+  const area = (await page.getByTestId('primary-plot').locator('.gateOverlay').boundingBox())!;
   await page.mouse.down();
-  await page.mouse.move(rect.x + 110, rect.y - 145, { steps: 12 });
+  await page.mouse.move(rect.x - area.width * 0.25, rect.y - area.height * 0.2, { steps: 12 });
   await expect(count).not.toHaveText(before);
   await page.mouse.up();
   await page.getByRole('button', { name: 'Undo' }).click();
@@ -111,18 +141,17 @@ test('updates CD4 Memory during a quadrant drag and restores it with Undo', asyn
   await expect(page.getByRole('button', { name: 'Redo' })).toBeEnabled();
 });
 
-test('reviews AI proposals and excludes the six flagged PeacoQC bins', async ({ page }) => {
+test('reviews AI proposals and excludes QC-flagged events from the command palette', async ({ page }) => {
   await page.getByTestId('ai-propose-gates').click();
   const modal = page.getByTestId('proposal-modal');
   await expect(modal).toContainText('CCR7 FMO');
   await expect(modal.getByTestId('accept-proposals')).toHaveText('Apply 14 proposals');
   await page.keyboard.press('Escape');
   await expect(modal).toBeHidden();
-  await expect(page.locator('.bars .flagged')).toHaveCount(6);
   const all = page.getByRole('button', { name: /All Events.*\d/ });
-  await page.getByTestId('exclude-qc').check();
+  await setQcExclusion(page, true);
   await expect(all).toContainText('11,100');
-  await page.getByTestId('exclude-qc').uncheck();
+  await setQcExclusion(page, false);
   await expect(all).toContainText('12,000');
 });
 
@@ -275,7 +304,7 @@ test('synchronizes live quadrant edits, undo, axes, QC and theme in both directi
   await page.getByTestId('theme-toggle').click();
   await expect(plot.locator('.app')).toHaveAttribute('data-theme', 'dark');
   await plot.getByTestId('exclude-qc').check();
-  await expect(page.getByTestId('exclude-qc')).toBeChecked();
+  await expect(page.getByTestId('qc-exclusion-notice')).toBeVisible();
   await page.getByTestId('plot-type').selectOption('contour');
   await expect(plot.getByTestId('plot-type')).toHaveValue('contour');
   await plot.getByTestId('comp-toggle').click();
@@ -289,7 +318,7 @@ test('synchronizes live quadrant edits, undo, axes, QC and theme in both directi
 
 test('opens the full gating strategy, focuses a panel and cascades a child graph', async ({ page }) => {
   await page.getByTestId('theme-toggle').click();
-  await page.getByTestId('exclude-qc').check();
+  await setQcExclusion(page, true);
   const strategy = await pop(page, 'popout-strategy');
   await expect(strategy.locator('.app')).toHaveAttribute('data-theme', 'dark');
   await expect(strategy.getByTestId('exclude-qc')).toBeChecked();
@@ -344,12 +373,13 @@ test('shares an imported FCS dataset with a mini graph without storing event col
     buffer: Buffer.from(bytes),
   });
   await expect(page.getByTestId('fixture-switcher')).toHaveValue('local');
-  const graph = await pop(page, 'popout-mini-0');
+  await page.getByTestId('new-plot-0').click();
+  const graph = await pop(page, 'popout-side-0');
   await expect(graph.getByTestId('gate-count')).toHaveText('12,000');
   await expect(graph.getByLabel('Population', { exact: true }).locator('option')).toHaveCount(1);
   await expect(graph.locator('canvas')).toHaveAttribute(
     'aria-label',
-    (await page.getByTestId('mini-plot').first().locator('canvas').getAttribute('aria-label'))!,
+    (await page.getByTestId('side-plot-0').locator('canvas').getAttribute('aria-label'))!,
   );
   await graph.getByTestId('exclude-qc').check();
   await expect(page.getByTestId('gate-count')).toHaveText('11,100');
@@ -594,7 +624,7 @@ for (const [width, height] of [
 test('persists promoted subsamples, axes, QC, and layout after loading another fixture', async ({ page }) => {
   const id = (key: string) => page.getByTestId(key);
   await page.getByRole('button', { name: /All Events.*12,000/ }).click();
-  await id('exclude-qc').check();
+  await setQcExclusion(page, true);
   await id('tab-highdim').click();
   await id('promote-cluster').click();
   await expect(page.locator('.population.active')).toContainText('frozen');
@@ -620,7 +650,7 @@ test('persists promoted subsamples, axes, QC, and layout after loading another f
     buffer: await readFile(saved),
   });
   await expect(id('gate-count')).toHaveText(count);
-  await expect(id('exclude-qc')).toBeChecked();
+  await expect(id('qc-exclusion-notice')).toBeVisible();
   await expect(id('transform-y')).toHaveValue('log10');
   await id('tab-layout').click();
   await expect(page.getByLabel('Panel 1 title')).toHaveValue('Durable panel');
@@ -661,8 +691,8 @@ test('bridge routes a sample, plot, gate, proposal and nested QC payload to the 
   await expect(id('proposal-modal')).toContainText('Review this range');
   await id('accept-proposals').click();
   await expect(id('gate-review')).toBeVisible();
+  // The QC timeline is no longer shown; the bridge message must still be accepted without errors.
   send!('qc:highlight', { sampleName, qc: { anomalousIntervals: [{ startBin: 3 }] } });
-  await expect(page.getByLabel('QC bin 4', { exact: true })).toHaveClass(/pin/);
   await id('sample-0').click();
   await expect(id('gate-review')).toHaveCount(0);
 });
@@ -741,7 +771,7 @@ test('native file startup and Finder events, vault round trip and installer prev
   await expect(id('gate-count')).toHaveText('240');
   await expect(page.getByLabel('X channel')).toHaveValue('FSC-A');
   await expect(page.getByLabel('Y channel')).toHaveValue('SSC-A');
-  await id('exclude-qc').check();
+  await setQcExclusion(page, true);
   await expect(id('header-save-workspace').locator('.dirtyDot')).toBeVisible();
   // First click simulates user cancelling the OS Save dialog: dirty dot must remain visible
   await id('header-save-workspace').click();
@@ -751,7 +781,7 @@ test('native file startup and Finder events, vault round trip and installer prev
   await expect(id('header-save-workspace').locator('.dirtyDot')).toHaveCount(0);
   await expect(id('sidebar-saved-location')).toContainText('exp1.flowcyto.json');
   // Subsequent Save overwrites in place via save_workspace_to_path without re-opening the Save dialog
-  await id('exclude-qc').uncheck();
+  await setQcExclusion(page, false);
   await expect(id('header-save-workspace').locator('.dirtyDot')).toBeVisible();
   await id('header-save-workspace').click();
   await expect(id('header-save-workspace').locator('.dirtyDot')).toHaveCount(0);
@@ -772,7 +802,7 @@ test('native file startup and Finder events, vault round trip and installer prev
   expect(saveLog[2].args.path).toBe('/projects/exp1/exp1.flowcyto.json');
   expect(saveLog[3].args.initialDir).toBe('/projects/exp1');
   expect(saveLog[3].args.defaultName).toBe('exp1.flowcyto.json');
-  await id('exclude-qc').check();
+  await setQcExclusion(page, true);
   await id('import-migrate').click();
   await page.getByRole('button', { name: 'Save to Vault' }).click();
   await expect(id('migration-modal')).toContainText('Saved workspace');
@@ -781,10 +811,10 @@ test('native file startup and Finder events, vault round trip and installer prev
   await page.getByRole('button', { name: 'Confirm Install' }).click();
   await expect(id('migration-modal')).toContainText('Installed for codex');
   await page.keyboard.press('Escape');
-  await id('exclude-qc').uncheck();
+  await setQcExclusion(page, false);
   await id('import-migrate').click();
   await page.getByRole('button', { name: 'Open from Vault' }).click();
-  await expect(id('exclude-qc')).toBeChecked();
+  await expect(id('qc-exclusion-notice')).toBeVisible();
   await page.evaluate(() =>
     window.dispatchEvent(
       new CustomEvent('flowcyto:open-file', {
@@ -792,7 +822,7 @@ test('native file startup and Finder events, vault round trip and installer prev
       }),
     ),
   );
-  await expect(id('exclude-qc')).not.toBeChecked();
+  await expect(id('qc-exclusion-notice')).toBeHidden();
 });
 
 test('edits polygon vertices, rotates and nudges an ellipse, then drills down', async ({ page }) => {
@@ -864,7 +894,7 @@ test('traps modal focus, restores the trigger and recalls QC-filtered console st
     await page.keyboard.press('Escape');
     await expect(id(trigger)).toBeFocused();
   }
-  await id('exclude-qc').check();
+  await setQcExclusion(page, true);
   await id('repl-toggle').click();
   const input = id('repl-input');
   await input.fill('stats');
@@ -915,7 +945,7 @@ test('web Save and Save As use File System Access picker when supported and hand
   });
   await page.reload();
   const id = (key: string) => page.getByTestId(key);
-  await id('exclude-qc').check();
+  await setQcExclusion(page, true);
   await expect(id('header-save-workspace').locator('.dirtyDot')).toBeVisible();
   // First Save cancels in picker -> dirty dot remains
   await id('header-save-workspace').click();
@@ -925,7 +955,7 @@ test('web Save and Save As use File System Access picker when supported and hand
   await expect(id('header-save-workspace').locator('.dirtyDot')).toHaveCount(0);
   await expect(id('sidebar-saved-location')).toContainText('my-panel.flowcyto.json');
   // Third Save after editing writes straight to the remembered handle without re-prompting
-  await id('exclude-qc').uncheck();
+  await setQcExclusion(page, false);
   await id('header-save-workspace').click();
   await expect(id('header-save-workspace').locator('.dirtyDot')).toHaveCount(0);
   // Save As opens picker again with remembered suggestedName

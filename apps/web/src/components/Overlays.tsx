@@ -88,6 +88,11 @@ export function Overlays() {
       run: () => s.setSidebarCollapsed(!s.sidebarCollapsed),
     },
     { section: 'Actions', label: 'Apply gates to group', run: s.batch },
+    {
+      section: 'Actions',
+      label: s.exclude ? 'Include QC-flagged events' : 'Exclude QC-flagged events',
+      run: () => s.setExclude(!s.exclude),
+    },
     { section: 'Actions', label: 'Export / Publish to Notion', run: () => s.setDialog('notion') },
     { section: 'Actions', label: 'Open AI Agent Hub & Diagnostics', run: () => s.setDialog('agent') },
     { section: 'Actions', label: 'Open Bio/Cyto console', run: () => s.setConsole(true) },

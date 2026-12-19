@@ -85,103 +85,6 @@ const toolLabels: Record<Drawing, string> = {
   range: '1D Range (G)',
 };
 
-function Ribbon() {
-  const s = useStudio(),
-    { qc, highlight, setHighlight } = s;
-  const [hover, setHover] = useState<number>();
-  const [collapsed, setCollapsed] = useState(false);
-  const bin = qc.bins[hover ?? highlight ?? -1];
-  const max = Math.max(...qc.bins.map((b) => b.flowRate), 0.0001);
-  return (
-    <section
-      className={'ribbon card' + (collapsed ? ' collapsed' : '')}
-      title="PeacoQC-style equal-event bins · acquisition time in instrument units"
-    >
-      <div className="row spread">
-        <div className="row">
-          <button
-            type="button"
-            className="flat"
-            aria-label={collapsed ? 'Expand QC timeline' : 'Collapse QC timeline'}
-            onClick={() => setCollapsed(!collapsed)}
-          >
-            <Icon name={collapsed ? 'right' : 'down'} size={13} />
-            <Icon name="pulse" size={14} />
-            <strong>Flow-rate QC</strong>
-          </button>
-          <HelpTip
-            align="left"
-            label="Flow-rate QC"
-            text="PeacoQC-style flow stability audit across acquisition time bins. Check 'Exclude flagged events' to remove clogs or fluidics spikes from all plots, stats, and exports."
-          />
-          <span className={qc.flaggedBinCount ? 'warn' : 'good'}>
-            {qc.flaggedBinCount} / {qc.totalBins} bins flagged
-          </span>
-          <code className="muted" data-testid="qc-summary">
-            {bin
-              ? num(bin.startTime) +
-                '–' +
-                num(bin.endTime) +
-                ' · ' +
-                num(bin.flowRate, 2) +
-                ' events/unit ' +
-                bin.reasons.join(', ')
-              : s.exclude
-                ? 'Analyzing ' +
-                  num(qc.goodEvents) +
-                  ' · ' +
-                  num(Math.max(0, s.data.eventCount - qc.goodEvents)) +
-                  ' excluded (' +
-                  num(qc.goodEventFraction * 100, 1) +
-                  '% retained)'
-                : 'Analyzing all ' +
-                  num(s.data.eventCount) +
-                  ' · ' +
-                  num(Math.max(0, s.data.eventCount - qc.goodEvents)) +
-                  ' flagged (' +
-                  num(qc.goodEventFraction * 100, 1) +
-                  '% clean)'}
-          </code>
-        </div>
-        <label>
-          <input
-            data-testid="exclude-qc"
-            type="checkbox"
-            checked={s.exclude}
-            onChange={(e) => s.setExclude(e.target.checked)}
-          />{' '}
-          Exclude flagged events
-        </label>
-      </div>
-      {!collapsed && (
-        <>
-          <div className="bars" onMouseLeave={() => setHover(undefined)}>
-            {qc.bins.map((b, i) => (
-              <button
-                key={i}
-                title={'Bin ' + (i + 1) + ' · ' + num(b.startTime) + '–' + num(b.endTime)}
-                aria-label={'QC bin ' + (i + 1)}
-                className={(b.flagged ? 'flagged ' : '') + (highlight === i ? 'pin' : '')}
-                onMouseEnter={() => setHover(i)}
-                onClick={() => setHighlight(highlight === i ? undefined : i)}
-              >
-                <i style={{ height: Math.max(5, (b.flowRate / max) * 100) + '%' }} />
-              </button>
-            ))}
-          </div>
-          <div className="row spread">
-            {[0, 0.25, 0.5, 0.75, 1].map((f) => (
-              <code key={f}>
-                {num(qc.bins[Math.round((qc.totalBins - 1) * f)]?.[f === 1 ? 'endTime' : 'startTime'])}
-              </code>
-            ))}
-          </div>
-        </>
-      )}
-    </section>
-  );
-}
-
 function History() {
   const s = useStudio();
   return (
@@ -321,6 +224,16 @@ function WorkspaceHeader({ grid, toggle }: { grid: boolean; toggle: () => void }
         <Breadcrumbs />
       </div>
       <div className="row" style={{ gap: 6 }}>
+        {s.exclude && (
+          <button
+            className="flat qcNotice"
+            data-testid="qc-exclusion-notice"
+            title="This workspace excludes events flagged by flow-rate QC. Click to include all events."
+            onClick={() => s.setExclude(false)}
+          >
+            QC-flagged events excluded · Include all
+          </button>
+        )}
         <History />
         <button
           className="flat"
@@ -560,6 +473,151 @@ function Progression({ grid = false }: { grid?: boolean }) {
   );
 }
 
+// User-built side plots. Each slot is either empty (a dashed "make new plot" box)
+// or a plot of one population on chosen axes. Saved in this browser between visits.
+type SidePlot = { gateId: string; view: View } | null;
+const SIDE_PLOTS_KEY = 'flowcyto.sidePlots.v1';
+const MAX_SIDE_PLOTS = 6;
+function loadSidePlots(): SidePlot[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SIDE_PLOTS_KEY) ?? '[]');
+    if (Array.isArray(raw))
+      return Array.from({ length: MAX_SIDE_PLOTS }, (_, i) => {
+        const p = raw[i];
+        return p && typeof p.gateId === 'string' && p.view && typeof p.view.x === 'string' ? p : null;
+      });
+  } catch {
+    /* Ignore unreadable storage. */
+  }
+  return Array(MAX_SIDE_PLOTS).fill(null);
+}
+function populationDepth(gates: GateNode[], g: GateNode): number {
+  let depth = 0;
+  for (let p = g.parentId; p && depth < 32; depth++) p = gates.find((x) => x.id === p)?.parentId ?? null;
+  return depth;
+}
+function SidePlots({
+  count,
+  slots,
+  setSlot,
+}: {
+  count: number;
+  slots: SidePlot[];
+  setSlot: (i: number, p: SidePlot) => void;
+}) {
+  const s = useStudio();
+  const { gates, data, lut } = s;
+  const channelOk = (name: string) => resolveChannelIndex(data, name) >= 0;
+  return (
+    <div className="progression" data-testid="side-plots">
+      {slots.slice(0, count).map((slot, i) => {
+        if (!slot || !channelOk(slot.view.x) || !channelOk(slot.view.y))
+          return (
+            <button
+              type="button"
+              key={'empty-' + i}
+              className="card mini emptySlot"
+              data-testid={'new-plot-' + i}
+              title="Make a new plot of the selected population on the current axes"
+              onClick={() => {
+                const { zoom: _zoom, ...view } = s.view;
+                setSlot(i, { gateId: s.gateId, view });
+              }}
+            >
+              <span className="emptyPlus" aria-hidden>
+                +
+              </span>
+              <span>Make new plot</span>
+            </button>
+          );
+        const g = gates.find((x) => x.id === slot.gateId);
+        const gateId = g?.id ?? 'root';
+        const name = g?.name ?? 'All Events';
+        const axes = (n: string) => {
+          const ch = data.channels[resolveChannelIndex(data, n)];
+          return ch?.stain?.trim() && ch.stain.trim() !== ch.name ? ch.stain.trim() : n;
+        };
+        const hist = slot.view.type === 'histogram' || slot.view.type === 'ridge';
+        const focus = () => s.select(gateId, gates, slot.view, gateId !== 'root');
+        return (
+          <section
+            key={'plot-' + i}
+            className="card mini userPlot"
+            data-testid={'side-plot-' + i}
+            role="button"
+            tabIndex={0}
+            aria-label={'Open plot of ' + name + ' in the main view'}
+            title="Click to open in the main plot · Double-click to pop out"
+            onKeyDown={(e) => {
+              if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                e.preventDefault();
+                focus();
+              }
+            }}
+            onClick={focus}
+            onDoubleClick={(e) => {
+              e.stopPropagation();
+              s.openPlot(gateId, slot.view);
+            }}
+          >
+            <div className="row plotHeader">
+              <label
+                className="gatedOn"
+                title="Population this plot shows. Click to change."
+                onClick={(e) => e.stopPropagation()}
+                onDoubleClick={(e) => e.stopPropagation()}
+                onKeyDown={(e) => e.stopPropagation()}
+              >
+                <span className="muted">Gated on</span>
+                <select
+                  data-testid={'gated-on-' + i}
+                  aria-label="Gated on population"
+                  value={gateId}
+                  onChange={(e) => setSlot(i, { ...slot, gateId: e.target.value })}
+                >
+                  <option value="root">All Events</option>
+                  {gates.map((x) => (
+                    <option key={x.id} value={x.id}>
+                      {'\u00a0\u00a0'.repeat(populationDepth(gates, x) + 1) + x.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <code className="ml-auto truncate" title={hist ? axes(slot.view.x) : axes(slot.view.x) + ' × ' + axes(slot.view.y)}>
+                {num(s.count(gateId))} events
+              </code>
+              <button
+                className="flat popButton"
+                data-testid={'popout-side-' + i}
+                title="Pop out"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  s.openPlot(gateId, slot.view);
+                }}
+              >
+                <Icon name="popout" size={14} />
+              </button>
+              <button
+                className="flat popButton"
+                data-testid={'remove-plot-' + i}
+                title="Remove this plot"
+                aria-label="Remove this plot"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setSlot(i, null);
+                }}
+              >
+                ×
+              </button>
+            </div>
+            <CytoPlot v={slot.view} gate={g} lut={lut} small subset />
+          </section>
+        );
+      })}
+    </div>
+  );
+}
+
 function Metrics() {
   const s = useStudio();
   const { data, view: v, gate } = s;
@@ -762,6 +820,17 @@ export function CanvasWorkspace() {
   const s = useStudio();
   const { gate, data, view: v, lut, fmo } = s;
   const [grid, setGrid] = useState(false);
+  const [sidePlots, setSidePlots] = useState<SidePlot[]>(loadSidePlots);
+  const setSidePlot = (i: number, p: SidePlot) =>
+    setSidePlots((prev) => {
+      const next = prev.map((x, j) => (j === i ? p : x));
+      try {
+        localStorage.setItem(SIDE_PLOTS_KEY, JSON.stringify(next));
+      } catch {
+        /* Storage full or unavailable: keep in memory only. */
+      }
+      return next;
+    });
   const fmoSamples = useMemo(
     () => s.study.samples.filter((a) => a.role === 'fmo'),
     [s.study.samples],
@@ -852,9 +921,8 @@ export function CanvasWorkspace() {
             <Metrics />
           )}
         </section>
-        {!popout && !s.zen && <Progression grid={grid} />}
+        {!popout && !s.zen && <SidePlots count={grid ? 6 : 4} slots={sidePlots} setSlot={setSidePlot} />}
       </div>
-      {!popout && !s.zen && <Ribbon />}
     </div>
   );
 }

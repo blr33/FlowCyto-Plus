@@ -195,12 +195,15 @@ export function CytoPlot({
   lut,
   small = false,
   fmo,
+  subset = false,
 }: {
   v: View;
   gate?: GateNode;
   lut: ColormapName;
   small?: boolean;
   fmo?: FmoGuide;
+  /** Always plot the events inside `gate` (its subset), never its parent population. */
+  subset?: boolean;
 }) {
   const s = useStudio(),
     { data, light } = s;
@@ -213,7 +216,7 @@ export function CytoPlot({
   const hist = v.type === 'histogram' || v.type === 'ridge';
   const x = data.channels[resolveChannelIndex(data, v.x)],
     y = data.channels[resolveChannelIndex(data, v.y)];
-  const isDrilled = !small && !!s.drilled && !!gate;
+  const isDrilled = !!gate && (subset || (!small && !!s.drilled));
   const compatible = !isDrilled && isGateCompatible(data, gate, v);
   // FlowJo-style plot model:
   // - When viewing a gate on its defining axes (not drilled in), plot its parent population
