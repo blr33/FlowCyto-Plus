@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useState } from 'react';
-import { resolveChannelIndex, type FcsDataset } from '@flowcyto/cyto-core';
-import { useStudio } from '../store/workspaceStore';
+import { useEffect, useMemo, useState, type DragEvent } from 'react';
+import { defaultTransformForChannel, resolveChannelIndex, type FcsDataset } from '@flowcyto/cyto-core';
+import { useStudio, viewFor } from '../store/workspaceStore';
+import { DRAG_GATE, DRAG_SAMPLE } from './WorkspaceTree';
 import type { Layout, Sample, Study, View } from '../store/model';
 import type { FigureConfig } from '../workers/layout';
 import { run } from '../store/compute';
-import { Channel, Icon, save } from './UI';
+import { Icon, save } from './UI';
 
 const JOURNAL_WIDTH_PRESETS = [
   { id: 'single', label: 'Single col (89 mm)', widthMm: 89 },
@@ -46,9 +47,11 @@ function derivePanelTitle(
   view: View,
 ): string {
   const letter = String.fromCharCode(65 + (panelIndex % 26));
-  const descriptor = panel.histogram
-    ? formatChannelDescriptor(sample.data, marker)
-    : plotModeLabel(view.type);
+  const own = panel.view;
+  const hist = own ? own.type === 'histogram' || own.type === 'ridge' : panel.histogram;
+  const descriptor = hist
+    ? formatChannelDescriptor(sample.data, own ? own.x : marker)
+    : plotModeLabel((own ?? view).type);
   const gate = panel.gateId !== 'root' ? sample.gates.find((g) => g.id === panel.gateId) : undefined;
   return `${letter}  ${sample.name} · ${descriptor}${gate ? ` (${gate.name})` : ''}`;
 }
@@ -96,7 +99,8 @@ function sanitizeLayout(
   // If saved layout references channels from a different fixture or has no panels, regenerate cleanly
   const viewValid =
     resolveChannelIndex(activeDs, raw.view.x) >= 0 && resolveChannelIndex(activeDs, raw.view.y) >= 0;
-  if (!viewValid || raw.panels.length === 0) {
+  if (raw.panels.length === 0) return raw;
+  if (!viewValid) {
     return defaults(study, safeIdx, activeView, activeGateId);
   }
 
@@ -104,6 +108,10 @@ function sanitizeLayout(
   const panels = raw.panels.map((p) => {
     const clampedSample = Math.max(0, Math.min(count - 1, p.sample));
     const targetSample = study.samples[clampedSample];
+    if (p.view && resolveChannelIndex(targetSample.data, p.view.x) < 0) {
+      changed = true;
+      return { ...p, sample: clampedSample, view: undefined };
+    }
     const gateLostByRemoval =
       clampedSample !== p.sample && p.gateId !== 'root' && !targetSample.gates.some((g) => g.id === p.gateId);
     const nextGateId = gateLostByRemoval ? 'root' : p.gateId;
@@ -122,6 +130,15 @@ function sanitizeLayout(
   return changed ? { ...raw, marker: nextMarker, panels } : raw;
 }
 
+const DRAG_PANEL = 'application/x-flowcyto-panel';
+const PLOT_TYPES: { id: View['type']; label: string }[] = [
+  { id: 'density', label: 'Density' },
+  { id: 'contour', label: 'Contour' },
+  { id: 'zebra', label: 'Zebra' },
+  { id: 'histogram', label: 'Histogram' },
+];
+type Panel = Layout['panels'][number];
+
 export function LayoutComposer() {
   const s = useStudio(),
     { study, exclude } = s;
@@ -129,6 +146,7 @@ export function LayoutComposer() {
   const [widthPreset, setWidthPreset] = useState<WidthPresetId>('full');
   const [images, set] = useState<string[]>([]);
   const [error, report] = useState('');
+  const [dropAt, setDropAt] = useState<number | 'end' | null>(null);
 
   const studySig = useMemo(
     () =>
@@ -138,32 +156,33 @@ export function LayoutComposer() {
     [study.fixture, study.samples],
   );
 
-  const fallbackLayout = useMemo(() => {
+  // New layouts start empty: the user builds the figure by dragging plots in.
+  const emptyLayout = useMemo<Layout | undefined>(() => {
     if (!study.samples.length) return undefined;
-    return defaults(study, s.index, s.view, s.gateId);
-    // Recompute clean defaults when the study/fixture/sample channels change
+    const base = defaults(study, s.index, s.view, s.gateId);
+    return { ...base, panels: [] };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [studySig]);
 
   const layout = useMemo(() => {
-    if (!study.samples.length || !fallbackLayout) return undefined;
-    return sanitizeLayout(study.layout ?? fallbackLayout, study, s.index, s.view, s.gateId);
-  }, [study, fallbackLayout, s.index, s.view, s.gateId]);
+    if (!study.samples.length || !emptyLayout) return undefined;
+    return sanitizeLayout(study.layout ?? emptyLayout, study, s.index, s.view, s.gateId);
+  }, [study, emptyLayout, s.index, s.view, s.gateId]);
 
-  const widthMm =
-    JOURNAL_WIDTH_PRESETS.find((p) => p.id === widthPreset)?.widthMm ?? 180;
+  const widthMm = JOURNAL_WIDTH_PRESETS.find((p) => p.id === widthPreset)?.widthMm ?? 180;
+  const cols = Math.max(1, Math.min(6, layout?.cols ?? 2));
 
   const exportConfig = useMemo<FigureConfig>(
     () => ({
       widthMm,
       colormap: s.lut,
-      cols: layout && layout.panels.length <= 1 ? 1 : 2,
+      cols: layout && layout.panels.length <= 1 ? 1 : cols,
     }),
-    [widthMm, s.lut, layout?.panels.length],
+    [widthMm, s.lut, layout?.panels.length, cols],
   );
 
   useEffect(() => {
-    if (!layout || !study.samples.length) {
+    if (!layout || !study.samples.length || !layout.panels.length) {
       set([]);
       return;
     }
@@ -199,22 +218,81 @@ export function LayoutComposer() {
     );
   }
 
-  const { panels, overlay, dark, marker } = layout;
+  const { panels, overlay, dark } = layout;
   const update = (patch: Partial<Layout>) => s.setLayout({ ...layout, ...patch });
-  const change = (i: number, patch: Partial<Layout['panels'][number]>) =>
+  const change = (i: number, patch: Partial<Panel>) =>
     update({ panels: panels.map((p, j) => (j === i ? { ...p, ...patch } : p)) });
 
-  function handleMarkerChange(nextMarker: string) {
-    // Also clear any legacy saved titles that had the previous channel name baked into them
-    const nextPanels = panels.map((p) => {
-      if (!p.histogram || !p.title) return p;
-      if (p.title.endsWith(' / ' + marker)) {
-        return { ...p, title: '' };
+  const sampleByName = (name: string) => study.samples.findIndex((x) => x.name === name);
+  const panelView = (p: Panel): View => {
+    const v = p.view ?? (p.histogram ? { ...layout.view, x: layout.marker, type: 'histogram' as const } : layout.view);
+    const { zoom: _z, ...rest } = v;
+    return rest;
+  };
+  const isHist = (v: View) => v.type === 'histogram' || v.type === 'ridge';
+  /** A new panel showing one population of one sample on the axes it was gated on. */
+  const panelFor = (sampleIdx: number, gateId: string): Panel => {
+    const sm = study.samples[sampleIdx];
+    const g = sm.gates.find((x) => x.id === gateId);
+    const { zoom: _z, ...v } = g ? viewFor(sm.data, g) : s.view;
+    return { title: '', sample: sampleIdx, gateId: g ? g.id : 'root', histogram: isHist(v), view: v };
+  };
+  const insert = (at: number, add: Panel[]) => update({ panels: [...panels.slice(0, at), ...add, ...panels.slice(at)] });
+
+  const accepts = (e: DragEvent) =>
+    [DRAG_GATE, DRAG_SAMPLE, DRAG_PANEL].some((t) => e.dataTransfer.types.includes(t));
+  const dragOver = (target: number | 'end') => (e: DragEvent) => {
+    if (!accepts(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = e.dataTransfer.types.includes(DRAG_PANEL) ? 'move' : 'copy';
+    setDropAt(target);
+  };
+  /** Drop on a panel replaces its population or sample, or swaps panels; drop on the end tile adds a panel. */
+  const drop = (target: number | 'end') => (e: DragEvent) => {
+    e.preventDefault();
+    setDropAt(null);
+    const gate = e.dataTransfer.getData(DRAG_GATE);
+    const sampleName = e.dataTransfer.getData(DRAG_SAMPLE);
+    const moved = e.dataTransfer.getData(DRAG_PANEL);
+    if (moved !== '') {
+      const from = Number(moved);
+      if (!Number.isInteger(from) || from === target) return;
+      const next = [...panels];
+      const [p] = next.splice(from, 1);
+      next.splice(target === 'end' ? next.length : target, 0, p);
+      update({ panels: next });
+      return;
+    }
+    if (target === 'end') {
+      if (gate) insert(panels.length, [panelFor(s.index, gate)]);
+      else if (sampleName) {
+        const idx = sampleByName(sampleName);
+        if (idx >= 0) {
+          const has = study.samples[idx].gates.some((g) => g.id === s.gateId);
+          insert(panels.length, [panelFor(idx, has ? s.gateId : 'root')]);
+        }
       }
-      return p;
-    });
-    update({ marker: nextMarker, panels: nextPanels });
-  }
+      return;
+    }
+    const p = panels[target];
+    if (gate) {
+      const sm = study.samples[p.sample];
+      const g = sm.gates.find((x) => x.id === gate);
+      change(target, { gateId: g || gate === 'root' ? gate : p.gateId, title: '' });
+    } else if (sampleName) {
+      const idx = sampleByName(sampleName);
+      if (idx >= 0) change(target, { sample: idx, title: '' });
+    }
+  };
+  /** Copy a panel once for every other biological sample, right after it (one row per population). */
+  const repeatForSamples = (i: number) => {
+    const p = panels[i];
+    const copies = study.samples
+      .map((x, idx) => ({ x, idx }))
+      .filter(({ x, idx }) => x.role === 'sample' && idx !== p.sample)
+      .map(({ idx }) => ({ ...p, sample: idx, title: '' }));
+    insert(i + 1, copies);
+  };
 
   function download(format: 'svg' | 'pdf') {
     void s.task(async () => {
@@ -260,42 +338,40 @@ export function LayoutComposer() {
     });
   }
 
-  const firstSample = study.samples[panels[0].sample] ?? study.samples[0];
-
   return (
-    <div className="page">
+    <div className="page layoutPage">
       <div className="row spread wrap">
         <div>
           <h1>Layout Composer</h1>
           <p className="tabSubtitle">
-            Assemble multi-panel publication figures and export Illustrator/Figma-clean SVG, Vector PDF, or 300 DPI PNG at exact journal widths.
+            Drag populations or samples from the left panel onto the page to build a figure. Export clean SVG, vector PDF, or 300 DPI PNG at journal widths.
           </p>
         </div>
         <div className="row wrap">
           <button
-            onClick={() =>
-              update({
-                panels: [
-                  ...panels,
-                  {
-                    ...panels[0],
-                    sample: Math.max(0, Math.min(study.samples.length - 1, s.index)),
-                    gateId: s.gateId,
-                    // Empty title automatically assigns next sequential panel letter + live channel/gate
-                    title: '',
-                  },
-                ],
-              })
-            }
+            title="Add the plot that is open on the Canvas tab"
+            onClick={() => insert(panels.length, [{ ...panelFor(s.index, s.gateId), view: (({ zoom: _z, ...v }) => v)(s.view), histogram: isHist(s.view) }])}
           >
-            Add panel
+            <Icon name="plus" size={13} /> Add panel
           </button>
-          <button
-            onClick={() => s.setLayout(defaults(study, s.index, s.view, s.gateId))}
-            title="Reset layout panels to active Canvas view and gate"
-          >
-            Reset
+          <button disabled={!panels.length} onClick={() => update({ panels: [] })} title="Remove all panels">
+            Clear
           </button>
+          <label className="row" style={{ gap: 4 }}>
+            <span className="smallText">Columns</span>
+            <select
+              aria-label="Columns"
+              data-testid="layout-cols"
+              value={cols}
+              onChange={(e) => update({ cols: Number(e.target.value) })}
+            >
+              {[1, 2, 3, 4, 5, 6].map((n) => (
+                <option key={n} value={n}>
+                  {n}
+                </option>
+              ))}
+            </select>
+          </label>
           <button onClick={() => update({ dark: !dark })}>{dark ? 'Light Print' : 'Dark Studio'}</button>
           <select
             aria-label="Journal width preset"
@@ -309,15 +385,15 @@ export function LayoutComposer() {
               </option>
             ))}
           </select>
-          <button data-testid="export-png" onClick={downloadPng}>
+          <button data-testid="export-png" disabled={!panels.length} onClick={downloadPng}>
             <Icon name="export" />
             300 DPI PNG
           </button>
-          <button data-testid="export-svg" onClick={() => download('svg')}>
+          <button data-testid="export-svg" disabled={!panels.length} onClick={() => download('svg')}>
             <Icon name="export" />
             Export Vector SVG
           </button>
-          <button data-testid="export-pdf" className="primary" onClick={() => download('pdf')}>
+          <button data-testid="export-pdf" className="primary" disabled={!panels.length} onClick={() => download('pdf')}>
             <Icon name="export" />
             Export PDF
           </button>
@@ -328,34 +404,51 @@ export function LayoutComposer() {
         </div>
       </div>
       <div className="row spread wrap">
-        <p>{exclude ? 'QC retained' : 'All acquired events'} · Choose a population per panel</p>
+        <p className="smallText">
+          Drop a population on the page to add its plot. Drop a population or sample on a plot to change it. Drag a plot by its
+          title bar to move it. {exclude ? 'QC retained.' : 'All acquired events.'}
+        </p>
         {study.samples.filter((x) => x.role === 'sample').length > 1 && (
           <label>
-            <input
-              type="checkbox"
-              checked={overlay}
-              onChange={(e) => update({ overlay: e.target.checked })}
-            />
-            Overlay other sample · dashed, peak normalized
+            <input type="checkbox" checked={overlay} onChange={(e) => update({ overlay: e.target.checked })} />
+            Overlay another sample on histograms · dashed, peak normalized
           </label>
         )}
-        <Channel
-          ds={firstSample.data}
-          value={marker}
-          onChange={handleMarkerChange}
-          axis="Histogram"
-        />
       </div>
       {error && <p role="alert">{error}</p>}
-      <div className={'figure grid gap-3 ' + (panels.length === 1 ? 'grid-cols-1' : 'grid-cols-2')}>
+      <div className="figure layoutGrid" data-testid="layout-grid" style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}>
         {panels.map((p, i) => {
           const label = 'Panel ' + (i + 1) + ' ';
           const sample = study.samples[p.sample] ?? study.samples[0];
-          const autoTitle = derivePanelTitle(i, p, sample, marker, layout.view);
+          const v = panelView(p);
+          const autoTitle = derivePanelTitle(i, p, sample, layout.marker, layout.view);
           const displayTitle = p.title || autoTitle;
+          const channels = sample.data.channels.filter((ch) => !/^time$/i.test(ch.name));
+          const chLabel = (name: string) => formatChannelDescriptor(sample.data, name);
+          const setAxis = (axis: 'x' | 'y', name: string) => {
+            const ch = sample.data.channels[resolveChannelIndex(sample.data, name)];
+            const spec = ch ? defaultTransformForChannel(ch, sample.data.modality) : v[axis === 'x' ? 'tx' : 'ty'];
+            change(i, { view: { ...v, [axis]: name, ['t' + axis]: spec }, title: '' });
+          };
           return (
-            <div key={i} className="min-w-0">
-              <div className="row">
+            <div
+              key={i}
+              className={'layoutPanel card' + (dropAt === i ? ' dropTarget' : '')}
+              data-testid={'layout-panel-' + i}
+              onDragOver={dragOver(i)}
+              onDragLeave={() => setDropAt(null)}
+              onDrop={drop(i)}
+            >
+              <div
+                className="row layoutPanelHead"
+                draggable
+                title="Drag to move this plot"
+                onDragStart={(e) => {
+                  e.dataTransfer.setData(DRAG_PANEL, String(i));
+                  e.dataTransfer.effectAllowed = 'move';
+                }}
+              >
+                <Icon name="grid" size={12} />
                 <input
                   aria-label={label + 'title'}
                   value={displayTitle}
@@ -365,10 +458,31 @@ export function LayoutComposer() {
                     change(i, { title: nextVal === autoTitle ? '' : nextVal });
                   }}
                 />
+                <button
+                  className="flat xBtn"
+                  aria-label={'Remove panel ' + (i + 1)}
+                  title="Remove this plot"
+                  onClick={() => update({ panels: panels.filter((_, j) => i !== j) })}
+                >
+                  ×
+                </button>
+              </div>
+              <div className="row wrap layoutPanelControls">
+                <select
+                  aria-label={label + 'sample'}
+                  value={p.sample}
+                  onChange={(e) => change(i, { sample: Number(e.target.value), title: '' })}
+                >
+                  {study.samples.map((x, idx) => (
+                    <option key={idx} value={idx}>
+                      {x.name}
+                    </option>
+                  ))}
+                </select>
                 <select
                   aria-label={label + 'population'}
                   value={p.gateId}
-                  onChange={(e) => change(i, { gateId: e.target.value })}
+                  onChange={(e) => change(i, { gateId: e.target.value, title: '' })}
                 >
                   <option value="root">All Events</option>
                   {p.gateId !== 'root' && !sample.gates.some((g) => g.id === p.gateId) && (
@@ -382,23 +496,71 @@ export function LayoutComposer() {
                     </option>
                   ))}
                 </select>
-                <button
-                  disabled={panels.length === 1}
-                  aria-label={'Remove panel ' + (i + 1)}
-                  onClick={() => update({ panels: panels.filter((_, j) => i !== j) })}
+                <select
+                  aria-label={label + 'plot type'}
+                  value={isHist(v) ? 'histogram' : v.type}
+                  onChange={(e) => {
+                    const type = e.target.value as View['type'];
+                    change(i, { view: { ...v, type }, histogram: type === 'histogram', title: '' });
+                  }}
                 >
-                  <Icon name="trash" />
+                  {PLOT_TYPES.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.label}
+                    </option>
+                  ))}
+                </select>
+                <select aria-label={label + 'X axis'} value={v.x} onChange={(e) => setAxis('x', e.target.value)}>
+                  {channels.map((ch) => (
+                    <option key={ch.name} value={ch.name}>
+                      X · {chLabel(ch.name)}
+                    </option>
+                  ))}
+                </select>
+                {!isHist(v) && (
+                  <select aria-label={label + 'Y axis'} value={v.y} onChange={(e) => setAxis('y', e.target.value)}>
+                    {channels.map((ch) => (
+                      <option key={ch.name} value={ch.name}>
+                        Y · {chLabel(ch.name)}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <button
+                  className="flat"
+                  data-testid={'repeat-samples-' + i}
+                  title="Add a copy of this plot for every other sample, right after it"
+                  disabled={study.samples.filter((x) => x.role === 'sample').length < 2}
+                  onClick={() => repeatForSamples(i)}
+                >
+                  Repeat for all samples
                 </button>
               </div>
               {images[i] && (
                 <img
                   alt={displayTitle || label}
+                  draggable={false}
                   src={'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(images[i])}
                 />
               )}
             </div>
           );
         })}
+        <button
+          type="button"
+          className={'layoutAdd' + (dropAt === 'end' ? ' dropTarget' : '') + (panels.length ? '' : ' first')}
+          data-testid="layout-drop"
+          onDragOver={dragOver('end')}
+          onDragLeave={() => setDropAt(null)}
+          onDrop={drop('end')}
+          onClick={() => insert(panels.length, [{ ...panelFor(s.index, s.gateId), view: (({ zoom: _z, ...v }) => v)(s.view), histogram: isHist(s.view) }])}
+          title="Drop a population or sample here, or click to add the plot open on the Canvas tab"
+        >
+          <span className="emptyPlus" aria-hidden>
+            +
+          </span>
+          <span>Drop a population or sample here</span>
+        </button>
       </div>
     </div>
   );

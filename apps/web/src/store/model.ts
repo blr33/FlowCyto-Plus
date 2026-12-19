@@ -47,7 +47,10 @@ export type View = {
 };
 export type Derived = { name: string; indices: number[]; ids: number[] };
 export type Layout = {
-  panels: { title: string; sample: number; gateId: string; histogram: boolean }[];
+  /** `view`, when present, gives the panel its own axes, scales and plot type. */
+  panels: { title: string; sample: number; gateId: string; histogram: boolean; view?: View }[];
+  /** Columns in the figure grid (default 2). */
+  cols?: number;
   marker: string;
   overlay: boolean;
   dark: boolean;

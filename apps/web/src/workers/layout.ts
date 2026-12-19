@@ -177,35 +177,39 @@ export function figure(
     return ev.masks.get(id) ?? rootMask;
   }
 
-  const plots = panels.map(({ sample, gateId, histogram, title }, panelIndex): Panel => {
+  const plots = panels.map(({ sample, gateId, histogram: legacyHist, title, view: own }, panelIndex): Panel => {
+    // A panel with its own view uses its own axes and plot type; older layouts share layout.view/marker.
+    const histogram = own ? own.type === 'histogram' || own.type === 'ridge' : legacyHist;
+    const pv: View = own ?? view;
+    const panelMarker = own ? own.x : marker;
     const safeSampleIdx = Math.max(0, Math.min(samples.length - 1, sample));
     const s = samples[safeSampleIdx];
     const ds = s.data;
     const ev = evalSample(s);
     const g = gateId !== 'root' ? s.gates.find((node) => node.id === gateId) : undefined;
 
-    const resolvedMarker = pickSafeChannel(ds, marker, 0);
-    const resolvedX = histogram ? resolvedMarker : pickSafeChannel(ds, view.x, 0);
-    const resolvedY = histogram ? undefined : pickSafeChannel(ds, view.y, 1);
+    const resolvedMarker = pickSafeChannel(ds, panelMarker, 0);
+    const resolvedX = histogram ? resolvedMarker : pickSafeChannel(ds, pv.x, 0);
+    const resolvedY = histogram ? undefined : pickSafeChannel(ds, pv.y, 1);
     const xIdx = resolveChannelIndex(ds, resolvedX);
     const yIdx = resolvedY !== undefined ? resolveChannelIndex(ds, resolvedY) : undefined;
 
     const xTx =
-      !histogram && resolvedX === view.x
-        ? view.tx
+      resolvedX === pv.x && (!histogram || own)
+        ? pv.tx
         : defaultTransformForChannel(ds.channels[xIdx], ds.modality);
     const yTx =
       !histogram && resolvedY !== undefined
-        ? resolvedY === view.y
-          ? view.ty
+        ? resolvedY === pv.y
+          ? pv.ty
           : defaultTransformForChannel(ds.channels[yIdx!], ds.modality)
         : undefined;
 
     const plotType: PlotExportOptions['plotType'] = histogram
       ? 'histogram'
-      : view.type === 'contour'
+      : pv.type === 'contour'
         ? 'contour'
-        : view.type === 'zebra'
+        : pv.type === 'zebra'
           ? 'zebra'
           : 'density';
 
@@ -213,7 +217,7 @@ export function figure(
     const panelLetter = String.fromCharCode(65 + (panelIndex % 26));
     const autoBase =
       `${panelLetter}  ${s.name} · ` +
-      (histogram ? formatChannelDescriptor(ds, resolvedMarker) : plotTypeLabel(view.type));
+      (histogram ? formatChannelDescriptor(ds, resolvedMarker) : plotTypeLabel(pv.type));
     const trimmedTitle = title.trim();
     const resolvedTitle = trimmedTitle
       ? g && !trimmedTitle.includes(g.name)

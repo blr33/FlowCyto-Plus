@@ -113,8 +113,8 @@ export function restoreStudio(
   if (remaining.size) throw Error('Unexpected samples. Include only the original event files.');
   if (layout) {
     layout.view = parseView(layout.view);
+    for (const p of layout.panels) if (p.view) p.view = parseView(p.view);
     if (
-      !layout.panels.length ||
       layout.panels.some(
         (p) => !samples[p.sample] || typeof p.title !== 'string' || typeof p.gateId !== 'string',
       )

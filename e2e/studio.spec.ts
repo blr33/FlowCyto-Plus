@@ -249,7 +249,7 @@ test('runs Bio/Cyto commands and opens the migration wizard via Cmd+K', async ({
   await expect(page.getByTestId('migration-modal')).toBeHidden();
 });
 
-test('switches themes and exports the four-panel Light Print layout', async ({ page }) => {
+test('switches themes and exports a two-panel Light Print layout', async ({ page }) => {
   const app = page.locator('.app');
   await expect(app).toHaveAttribute('data-theme', 'light');
   await expect(page.getByTestId('ai-propose-gates')).toHaveText('Auto-Gate');
@@ -258,8 +258,11 @@ test('switches themes and exports the four-panel Light Print layout', async ({ p
   await page.getByTestId('theme-toggle').click();
   await expect(app).toHaveAttribute('data-theme', 'light');
   await page.getByTestId('tab-layout').click();
-  await expect(page.getByRole('main').getByRole('img')).toHaveCount(4);
-  await page.getByLabel(/Overlay other sample/).check();
+  await expect(page.getByTestId('export-svg')).toBeDisabled();
+  await page.getByRole('button', { name: 'Add panel' }).click();
+  await page.getByTestId('gate-ai_t_cells').dragTo(page.getByTestId('layout-drop'));
+  await expect(page.getByRole('main').getByRole('img')).toHaveCount(2);
+  await page.getByLabel(/Overlay another sample/).check();
   for (const format of ['svg', 'pdf']) {
     const download = page.waitForEvent('download');
     await page.getByTestId('export-' + format).click();
@@ -653,9 +656,10 @@ test('persists promoted subsamples, axes, QC, and layout after loading another f
   await id('scale-y').click();
   await id('transform-y').selectOption('log10');
   await id('tab-layout').click();
+  await page.getByRole('button', { name: 'Add panel' }).click();
   await page.getByLabel('Panel 1 title').fill('Durable panel');
   await page.getByRole('button', { name: 'Add panel' }).click();
-  await expect(page.getByLabel('Panel 5 title')).toBeVisible();
+  await expect(page.getByLabel('Panel 2 title')).toBeVisible();
   await id('tab-stats').click();
   const pending = page.waitForEvent('download');
   await page.getByRole('button', { name: '.flowcyto.json', exact: true }).click();
@@ -674,7 +678,7 @@ test('persists promoted subsamples, axes, QC, and layout after loading another f
   await expect(id('transform-y')).toHaveValue('log10');
   await id('tab-layout').click();
   await expect(page.getByLabel('Panel 1 title')).toHaveValue('Durable panel');
-  await expect(page.getByLabel('Panel 5 title')).toBeVisible();
+  await expect(page.getByLabel('Panel 2 title')).toBeVisible();
 });
 
 test('bridge routes a sample, plot, gate, proposal and nested QC payload to the correct sample', async ({

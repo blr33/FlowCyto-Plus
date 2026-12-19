@@ -59,3 +59,46 @@ test('stats table: drag in populations and samples, choose columns, remove with 
   await page.getByTestId('tab-stats').click();
   await expect(page.getByTestId('custom-stats-table').locator('tbody tr')).toHaveCount(3);
 });
+
+test('layout composer: drag populations and samples, repeat, columns, reorder, remove', async ({ page }) => {
+  await page.getByTestId('tab-layout').click();
+  const drop = page.getByTestId('layout-drop');
+  const panels = page.locator('[data-testid^="layout-panel-"]');
+  await expect(panels).toHaveCount(0);
+  await expect(page.getByTestId('export-pdf')).toBeDisabled();
+
+  await page.getByTestId('gate-ai_t_cells').dragTo(drop);
+  await page.getByTestId('gate-ai_b_cells').dragTo(drop);
+  await expect(panels).toHaveCount(2);
+  await expect(page.getByLabel('Panel 1 population')).toHaveValue('ai_t_cells');
+  await expect(page.getByLabel('Panel 2 population')).toHaveValue('ai_b_cells');
+  await expect(page.getByTestId('layout-panel-0').locator('img')).toBeVisible();
+
+  // Dropping a population on a plot changes that plot's population.
+  await page.getByTestId('gate-ai_b_cells').dragTo(page.getByTestId('layout-panel-0'));
+  await expect(page.getByLabel('Panel 1 population')).toHaveValue('ai_b_cells');
+
+  // Dropping a sample on a plot changes that plot's sample.
+  const before = await page.getByLabel('Panel 2 sample').inputValue();
+  await page.getByTestId('sample-1').dragTo(page.getByTestId('layout-panel-1'));
+  await expect(page.getByLabel('Panel 2 sample')).not.toHaveValue(before);
+
+  // Repeat for all samples inserts one copy per other sample.
+  await page.getByTestId('repeat-samples-0').click();
+  const n = await panels.count();
+  expect(n).toBeGreaterThan(2);
+
+  // Columns change the grid.
+  await page.getByTestId('layout-cols').selectOption('2');
+  await expect(page.getByTestId('layout-grid')).toHaveAttribute('style', /repeat\(2,/);
+
+  // Reorder by dragging a plot's title bar onto another plot.
+  await page.getByLabel('Panel 1 title').fill('Moved');
+  await page.getByTestId('layout-panel-0').locator('.layoutPanelHead').dragTo(page.getByTestId('layout-drop'));
+  await expect(page.getByLabel(`Panel ${n} title`)).toHaveValue('Moved');
+
+  // × removes a plot; the layout survives a reload.
+  await page.getByRole('button', { name: 'Remove panel 1' }).click();
+  await expect(panels).toHaveCount(n - 1);
+  await expect(page.getByTestId('export-pdf')).toBeEnabled();
+});

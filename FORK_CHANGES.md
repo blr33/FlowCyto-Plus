@@ -5,6 +5,21 @@ maintained by [blr33](https://github.com/blr33). It is not the official FlowCyto
 Everything below differs from the upstream project, newest first.
 Upstream base: commit `203c558` (FlowCyto v0.1.10).
 
+## 2026-12-19 · Layout composer rebuilt around drag and drop
+
+- **Start from an empty page.** The Layout tab no longer fills in four fixed plots. Drag any
+  population (or All Events) from the left panel onto the dashed "Drop a population or sample here"
+  tile to add its plot, or click the tile or **Add panel** to add the plot open on the Canvas tab.
+- **Drop to change a plot.** Drop a population on an existing plot to change its population; drop a
+  sample on it to show the same plot for that sample.
+- **Edit each plot in place.** Every plot has menus for sample, population, plot type (density,
+  contour, zebra, histogram), X axis and Y axis, an editable title, and a × to remove it.
+- **Repeat for all samples** copies a plot once for every other sample, placed right after it, so a
+  row compares the same population across samples.
+- **Rearrange.** Drag a plot by its title bar onto another plot or the end tile to move it. Choose
+  1 to 6 columns. **Clear** removes every plot. Exports (PNG, SVG, PDF) follow the chosen plots,
+  axes, plot types and column count.
+
 ## 2026-12-18 · Sidebar layout, side-plot labels, custom stats table
 
 - **Populations above Samples.** The Populations list now sits at the top of the left panel in a

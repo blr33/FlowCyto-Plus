@@ -3020,3 +3020,101 @@ input[type='number'],
 .autoStats > summary h2 {
   display: inline;
 }
+
+/* Layout composer */
+.layoutGrid {
+  display: grid;
+  gap: 12px;
+  align-items: start;
+}
+.layoutPanel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  min-width: 0;
+  border: 1.5px solid var(--line);
+  transition: border-color 0.1s ease, background 0.1s ease;
+}
+.layoutPanel img {
+  width: 100%;
+  height: auto;
+}
+.layoutPanelHead {
+  gap: 6px;
+  cursor: grab;
+}
+.layoutPanelHead input {
+  flex: 1;
+  min-width: 0;
+}
+.layoutPanelControls {
+  gap: 4px;
+}
+.layoutPanelControls select {
+  max-width: 100%;
+  min-width: 0;
+  flex: 1 1 120px;
+  font-size: 11px;
+}
+.layoutPanelControls button {
+  font-size: 11px;
+}
+.layoutAdd {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 160px;
+  border: 1.5px dashed var(--line);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--mute);
+  font-size: 12px;
+  cursor: pointer;
+}
+.layoutAdd.first {
+  min-height: 320px;
+  grid-column: 1 / -1;
+}
+.layoutAdd:hover {
+  border-color: var(--ink);
+  color: var(--ink);
+}
+.dropTarget {
+  border-color: var(--ink) !important;
+  background: color-mix(in srgb, var(--ink) 5%, transparent);
+}
+/* Layout composer panels: override the older .figure .row rules. */
+.figure.layoutGrid {
+  width: min(100%, 1240px);
+}
+.figure .layoutPanelHead {
+  flex-wrap: nowrap;
+}
+.figure .layoutPanelHead > svg {
+  flex: 0 0 auto;
+}
+.figure .layoutPanelHead input {
+  flex: 1 1 auto;
+  font-weight: 600;
+}
+.figure .layoutPanelHead .xBtn {
+  flex: 0 0 auto;
+}
+.figure .layoutPanelControls {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+}
+.figure .layoutPanelControls > * {
+  flex: none;
+  width: 100%;
+  min-width: 0;
+}
+.figure .layoutPanelControls button {
+  grid-column: 1 / -1;
+  justify-self: start;
+  width: auto;
+}
