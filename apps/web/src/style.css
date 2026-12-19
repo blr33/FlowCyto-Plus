@@ -3199,3 +3199,33 @@ input[type='number'],
 .sampleRowWrap.dropAfter {
   box-shadow: inset 0 -2px 0 var(--ink);
 }
+/* Quick table (fork). */
+.quickTh {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  white-space: nowrap;
+}
+.quickThChannel {
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--mute);
+  text-align: right;
+  white-space: nowrap;
+}
+.quickTableControls {
+  gap: 12px;
+  margin-bottom: 8px;
+}
+.quickTh > button {
+  flex: none;
+  width: auto;
+  padding-inline: 2px;
+}
+th:first-child .quickTh {
+  justify-content: flex-start;
+}
+th .quickTh > button.flat {
+  margin-left: 0;
+}

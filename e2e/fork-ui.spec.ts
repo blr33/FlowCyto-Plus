@@ -119,3 +119,25 @@ test('samples can be reordered by dragging; plots stay with their sample', async
   await expect(page.getByLabel('Panel 1 sample')).toHaveValue('1');
   await expect(page.getByLabel('Panel 1 title')).toHaveValue(/Healthy Donor 1/);
 });
+
+test('quick table: names its channel, columns can be removed and added back', async ({ page }) => {
+  await page.getByTestId('tab-stats').click();
+  await expect(page.getByLabel('Marker channel')).toHaveCount(0);
+  const quick = page.getByTestId('auto-stats');
+  await quick.locator('summary').click();
+  await expect(quick.locator('summary')).toContainText('Quick table: Healthy Donor 1');
+  const table = page.getByTestId('stats-table');
+  const channel = quick.getByLabel('Channel channel');
+  const chosen = await channel.inputValue();
+  await expect(table.locator('thead th').filter({ hasText: 'MFI' }).first()).toContainText(chosen);
+  // Default columns: Population, Count, % Parent, % Total, MFI, Median.
+  await expect(table.locator('thead th')).toHaveCount(6);
+  await expect(table.locator('thead')).not.toContainText('gMFI');
+  await table.getByRole('button', { name: 'Remove column % Total' }).click();
+  await expect(table.locator('thead th')).toHaveCount(5);
+  await page.getByTestId('quick-add-col').selectOption('gMFI');
+  await expect(table.locator('thead')).toContainText('gMFI');
+  // The Marker picker returns at the top only for the Batch Group Table.
+  await page.getByRole('button', { name: 'Batch Group Table' }).click();
+  await expect(page.getByLabel('Marker channel')).toBeVisible();
+});

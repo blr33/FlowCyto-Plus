@@ -1,5 +1,5 @@
 import type { jobs } from '../workers/engine';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import * as c from '@flowcyto/cyto-core';
 import { useStudio } from '../store/workspaceStore';
 import { run, useResult } from '../store/compute';
@@ -7,6 +7,11 @@ import { run, useResult } from '../store/compute';
 import { Channel, Icon, num, save } from './UI';
 import { StatsTable } from './StatsTable';
 
+const QUICK_HIDDEN_KEY = 'flowcyto.quickTable.hidden.v1';
+/** Shown only when added back from the Quick table's "Add back" menu. */
+const DEFAULT_HIDDEN = ['gMFI', 'rSD', 'CV%', 'rCV%', 'Stain Index'];
+/** Columns from MFI onward are computed on the chosen channel. */
+const FIRST_CHANNEL_COL = 4;
 const headers = [
   'Population',
   'Count',
@@ -159,6 +164,27 @@ export function StatsAndAssaysView() {
         sort.d * (sort.i ? Number(a[sort.i]) - Number(b[sort.i]) : String(a[0]).localeCompare(String(b[0]))),
     );
   const [batch, toggle] = useState(false);
+  // Quick table: columns the user removed (by header name), kept between visits.
+  const [hidden, setHidden] = useState<string[]>(() => {
+    try {
+      const stored = localStorage.getItem(QUICK_HIDDEN_KEY);
+      if (stored == null) return DEFAULT_HIDDEN;
+      const v = JSON.parse(stored);
+      return Array.isArray(v) ? v.filter((x) => typeof x === 'string') : DEFAULT_HIDDEN;
+    } catch {
+      return DEFAULT_HIDDEN;
+    }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem(QUICK_HIDDEN_KEY, JSON.stringify(hidden));
+    } catch {
+      /* storage unavailable */
+    }
+  }, [hidden]);
+  const shown = headers.map((_, i) => i).filter((i) => i === 0 || !hidden.includes(headers[i]));
+  const chMeta = data.channels.find((ch) => ch.name === activeChannel);
+  const chLabel = chMeta ? (chMeta.stain && chMeta.stain !== chMeta.name ? chMeta.stain + ' · ' : '') + chMeta.name : activeChannel;
   const group = useResult(
     async () => (batch ? run('groupStats', study.samples, activeChannel, s.exclude) : undefined),
     [batch, study.samples, activeChannel, s.exclude],
@@ -223,7 +249,7 @@ export function StatsAndAssaysView() {
         <button aria-pressed={batch} className={batch ? 'active' : ''} onClick={() => toggle(!batch)}>
           Batch Group Table
         </button>
-        <Channel ds={data} value={activeChannel} onChange={set} axis="Marker" />
+        {batch && <Channel ds={data} value={activeChannel} onChange={set} axis="Marker" />}
       </div>
       {batch ? (
         <section className="card blockPanel">
@@ -301,7 +327,7 @@ export function StatsAndAssaysView() {
             </button>
           </div>
           <p className="smallText">
-            Export scope: <strong>CSV / Prism</strong> export active sample (% Parent &amp; MFI,{' '}
+            Export scope: <strong>CSV / Prism</strong> export active sample (% Parent &amp; MFI on the Quick table channel,{' '}
             {s.exclude ? 'QC-filtered' : 'all events'}) · <strong>FlowJo .wsp</strong> exports active sample gates
             + FCS reference · Switch to <strong>Batch Group Table</strong> for multi-sample CSV/Prism tables.
           </p>
@@ -311,36 +337,67 @@ export function StatsAndAssaysView() {
               <Assays {...value} />
               <details className="card blockPanel autoStats" data-testid="auto-stats">
                 <summary>
-                  <h2>
-                    All populations, {s.sample.name} · {num(s.count())} events (automatic)
-                  </h2>
+                  <h2>Quick table: {s.sample.name}</h2>
                 </summary>
                 <p>
-                  Stain index uses the rest of each parent as the negative reference. CSV and Prism use the
-                  displayed QC filter. Event and workspace exports retain all events.
+                  Summarizes every population in the selected sample ({num(s.count())} events). Intensity
+                  columns (MFI, Median and the others you add back) are measured on the channel chosen here.
+                  {!hidden.includes('Stain Index') && ' Stain index uses the rest of each parent as the negative reference.'}
                 </p>
+                <div className="row wrap quickTableControls">
+                  <Channel ds={data} value={activeChannel} onChange={set} axis="Channel" />
+                  {hidden.length > 0 && (
+                    <label className="row" style={{ gap: 4 }}>
+                      <span className="smallText">Add back</span>
+                      <select
+                        data-testid="quick-add-col"
+                        value=""
+                        onChange={(e) => e.target.value && setHidden(hidden.filter((h) => h !== e.target.value))}
+                      >
+                        <option value="">Choose a column…</option>
+                        {headers
+                          .filter((h) => hidden.includes(h))
+                          .map((h) => (
+                            <option key={h} value={h}>
+                              {h}
+                            </option>
+                          ))}
+                      </select>
+                    </label>
+                  )}
+                </div>
                 <div className="tableScroll">
                   <table data-testid="stats-table">
                     <thead>
                       <tr>
-                        {headers.map((name, i) => (
+                        {shown.map((i) => (
                           <th key={i}>
-                            <button
-                              className="flat"
-                              onClick={() => order({ i, d: sort.i === i ? -sort.d : 1 })}
-                            >
-                              {name}
-                              {i === sort.i ? (sort.d > 0 ? ' ↑' : ' ↓') : ''}
-                            </button>
+                            <div className="quickTh">
+                              <button className="flat" onClick={() => order({ i, d: sort.i === i ? -sort.d : 1 })}>
+                                {headers[i]}
+                                {i === sort.i ? (sort.d > 0 ? ' ↑' : ' ↓') : ''}
+                              </button>
+                              {i > 0 && (
+                                <button
+                                  className="flat xBtn"
+                                  aria-label={'Remove column ' + headers[i]}
+                                  title={'Remove ' + headers[i]}
+                                  onClick={() => setHidden([...hidden, headers[i]])}
+                                >
+                                  ×
+                                </button>
+                              )}
+                            </div>
+                            {i >= FIRST_CHANNEL_COL && <div className="quickThChannel">{chLabel}</div>}
                           </th>
                         ))}
                       </tr>
                     </thead>
                     <tbody>
-                      {table.map((row, i) => (
-                        <tr key={i}>
-                          {row.map((v, j) => (
-                            <td key={j}>{typeof v === 'string' ? v : num(v, j === 1 ? 0 : 2)}</td>
+                      {table.map((row, r) => (
+                        <tr key={r}>
+                          {shown.map((j) => (
+                            <td key={j}>{typeof row[j] === 'string' ? row[j] : num(row[j] as number, j === 1 ? 0 : 2)}</td>
                           ))}
                         </tr>
                       ))}

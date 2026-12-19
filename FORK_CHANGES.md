@@ -5,6 +5,17 @@ maintained by [blr33](https://github.com/blr33). It is not the official FlowCyto
 Everything below differs from the upstream project, newest first.
 Upstream base: commit `203c558` (FlowCyto v0.1.10).
 
+## 2026-12-19 · Quick table
+
+- The automatic "All populations" table on the Stats Table tab is now the **Quick table: <sample>**,
+  with one line explaining that it summarizes every population in the selected sample.
+- Its channel picker sits inside the table, and the channel is printed under each intensity column
+  (MFI, Median, ...), so it is clear what the MFI is measured on. The "Marker" picker at the top of
+  the tab now appears only for the Batch Group Table.
+- Columns can be removed with × and added back from an "Add back" menu; the choice is remembered.
+  By default it shows Count, % Parent, % Total, MFI and Median; gMFI, rSD, CV%, rCV% and Stain Index
+  are hidden but can be added back.
+
 ## 2026-12-19 · Tab order
 
 - Top bar tabs now read Canvas, Layout, Stats Table, Compensation, High-Dim. The "Stats & Assays"
