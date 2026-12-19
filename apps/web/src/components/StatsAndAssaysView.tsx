@@ -314,7 +314,7 @@ export function StatsAndAssaysView() {
                 'R flowCore': 'Download runnable R flowCore script referencing the active sample FCS',
                 'FlowJo .wsp': 'Export FlowJo XML workspace for active sample gates + FCS filename reference',
                 'Gating-ML 2.0': 'Export ISAC Gating-ML 2.0 XML gates + transforms',
-                '.flowcyto.json': 'Save full FlowCyto workspace (all samples, gates, transforms, layouts)',
+                '.flowcyto.json': 'Save full FlowCyto-Plus workspace (all samples, gates, transforms, layouts)',
               };
               return (
                 <button key={k} title={scopeTitle[k]} disabled={!value} onClick={() => s.task(fn)}>

@@ -114,7 +114,7 @@ export function AgentHubModal({ close }: { close: () => void }) {
       });
       setPreviewReports(null);
       setConnectedAppLabel(selectedMeta.label);
-      s.notify(`Connected FlowCyto to ${selectedMeta.label} — restart it to activate`);
+      s.notify(`Connected FlowCyto-Plus to ${selectedMeta.label} — restart it to activate`);
     } catch (e) {
       setConnectError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -189,7 +189,7 @@ export function AgentHubModal({ close }: { close: () => void }) {
   async function copyWebPrompt() {
     const snap = buildContextSnapshot();
     const text = [
-      `I am analyzing a ${snap.modality} flow cytometry sample ("${snap.activeSample}", ${num(snap.events)} events, QC ${snap.qcCleanPct}% clean) in FlowCyto.`,
+      `I am analyzing a ${snap.modality} flow cytometry sample ("${snap.activeSample}", ${num(snap.events)} events, QC ${snap.qcCleanPct}% clean) in FlowCyto-Plus.`,
       `Please review my channel panel and gating hierarchy below, flag any potential compensation/gating issues, and suggest next populations or statistical checks:`,
       '',
       '```json',
@@ -202,15 +202,15 @@ export function AgentHubModal({ close }: { close: () => void }) {
   const starterPrompts = [
     {
       title: 'QC & propose gates',
-      text: `Use FlowCyto MCP to inspect "${s.sample.name}", run flow-rate QC and panel diagnostics, and propose a step-by-step gating strategy with plots.`,
+      text: `Use FlowCyto-Plus MCP to inspect "${s.sample.name}", run flow-rate QC and panel diagnostics, and propose a step-by-step gating strategy with plots.`,
     },
     {
       title: 'Compare cohorts',
-      text: `Use FlowCyto MCP to compare my baseline vs. treatment samples, report percentage-point shifts and p-values, and highlight any QC or spillover warnings.`,
+      text: `Use FlowCyto-Plus MCP to compare my baseline vs. treatment samples, report percentage-point shifts and p-values, and highlight any QC or spillover warnings.`,
     },
     {
       title: 'Draft Notion ELN report',
-      text: `Use FlowCyto MCP to summarize all gated populations in "${s.sample.name}" and prepare a Notion Electronic Lab Notebook report with key findings.`,
+      text: `Use FlowCyto-Plus MCP to summarize all gated populations in "${s.sample.name}" and prepare a Notion Electronic Lab Notebook report with key findings.`,
     },
   ];
 
@@ -225,7 +225,7 @@ export function AgentHubModal({ close }: { close: () => void }) {
           </span>
         </div>
         <p className="smallText" style={{ margin: 0 }}>
-          FlowCyto never asks for your AI password or API key. It links directly to the AI app you already pay for
+          FlowCyto-Plus never asks for your AI password or API key. It links directly to the AI app you already pay for
           so your assistant can inspect plots, run QC, propose gates, and draft reports locally on your data.
         </p>
       </div>
@@ -240,7 +240,7 @@ export function AgentHubModal({ close }: { close: () => void }) {
                 title={
                   platformInfo.nodeAvailable
                     ? `Node.js detected at ${platformInfo.nodePath}`
-                    : 'Node.js is needed for Claude/Cursor/Codex to launch FlowCyto MCP'
+                    : 'Node.js is needed for Claude/Cursor/Codex to launch FlowCyto-Plus MCP'
                 }
               >
                 {platformInfo.nodeAvailable ? '✓ Node.js ready' : 'Node.js required (nodejs.org)'}
@@ -250,7 +250,7 @@ export function AgentHubModal({ close }: { close: () => void }) {
           {platformInfo && !platformInfo.nodeAvailable && (
             <div className="warnBanner" role="note">
               <strong>One quick prerequisite:</strong> install the free LTS version of <strong>Node.js</strong> from{' '}
-              <code>nodejs.org</code> so your AI app can launch FlowCyto&apos;s bundled MCP server locally.
+              <code>nodejs.org</code> so your AI app can launch FlowCyto-Plus&apos;s bundled MCP server locally.
             </div>
           )}
           <div className="aiAppGrid" role="radiogroup" aria-label="Choose AI app">
@@ -276,7 +276,7 @@ export function AgentHubModal({ close }: { close: () => void }) {
           </div>
 
           <div className="row spread wrap" style={{ marginTop: 4 }}>
-            <strong>Step 2 · Link FlowCyto&apos;s 25-tool MCP server</strong>
+            <strong>Step 2 · Link FlowCyto-Plus&apos;s 25-tool MCP server</strong>
             <button
               type="button"
               className="primary"
@@ -372,7 +372,7 @@ export function AgentHubModal({ close }: { close: () => void }) {
           <div className="agentCard">
             <strong>Option 2 · 1-Click Live AI Control (Desktop App)</strong>
             <span className="smallText">
-              The free FlowCyto Desktop app bundles the 25-tool MCP server and links directly to Claude Desktop,
+              The free FlowCyto-Plus Desktop app bundles the 25-tool MCP server and links directly to Claude Desktop,
               ChatGPT, Codex, Cursor, and Gemini in 2 clicks — with live plot sync and vision PNGs.
             </span>
             <a className="aiDownloadLink" href="./download/" target="_blank" rel="noreferrer">

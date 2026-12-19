@@ -249,7 +249,7 @@ function Studio() {
                     <Icon name="sidebar" size={15} />
                   </button>
                   <BrandGlyph />
-                  <span>FlowCyto</span>
+                  <span>FlowCyto-Plus</span>
                 </div>
                 <nav className="row" aria-label="Primary navigation">
                   {(Object.keys(tabs) as Tab[]).map((k) => (
@@ -485,7 +485,7 @@ class StudioErrorBoundary extends Component<
         this.state.error instanceof Error ? this.state.error.message : String(this.state.error);
       return (
         <div className="loading errorScreen" role="alert">
-          <p>FlowCyto encountered a rendering error: {message}</p>
+          <p>FlowCyto-Plus encountered a rendering error: {message}</p>
           <button
             type="button"
             className="primary"
@@ -507,7 +507,7 @@ const root = createRoot(document.getElementById('root')!);
 root.render(
   <div className="loading">
     <img src="./flowcyto-icon.svg" width="42" alt="" />
-    Opening FlowCyto…
+    Opening FlowCyto-Plus…
   </div>,
 );
 start()

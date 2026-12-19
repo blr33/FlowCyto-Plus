@@ -275,7 +275,7 @@ function migrate(
             workspace = c.parseWorkspaceJson(content);
             workspaceFileName = baseName;
           } catch {
-            throw Error(`"${baseName}" is not a valid FlowCyto workspace file.`);
+            throw Error(`"${baseName}" is not a valid FlowCyto-Plus workspace file.`);
           }
         } else {
           const report = c.migrateWorkspace({
@@ -936,7 +936,7 @@ function notionReport(
     }
   }
 
-  const title = options.title?.trim() || `${ws.name || ds.sampleName} · FlowCyto Report`;
+  const title = options.title?.trim() || `${ws.name || ds.sampleName} · FlowCyto-Plus Report`;
   const hasAppliedComp = !!study.comp && ds !== sample.raw;
   const correctionSummary = study.model
     ? `${study.model.method.toUpperCase()} spectral unmixing`

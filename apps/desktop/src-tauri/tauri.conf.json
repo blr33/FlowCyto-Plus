@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "FlowCyto",
+  "productName": "FlowCyto-Plus",
   "version": "0.1.10",
   "identifier": "org.flowcyto.desktop",
   "build": {
@@ -14,7 +14,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "FlowCyto",
+        "title": "FlowCyto-Plus",
         "width": 1440,
         "height": 900,
         "minWidth": 960,
@@ -33,7 +33,7 @@
     "targets": "all",
     "category": "Medical",
     "shortDescription": "Open-source, local-first, AI-native flow cytometry workbench",
-    "longDescription": "FlowCyto is a local-first, cross-platform scientific workbench for conventional, spectral, and mass cytometry with deterministic QC, compensation, unmixing, hierarchical gating, dimensionality reduction, Notion ELN integration, and AI-native CLI/MCP integration.",
+    "longDescription": "FlowCyto-Plus is a local-first, cross-platform scientific workbench for conventional, spectral, and mass cytometry with deterministic QC, compensation, unmixing, hierarchical gating, dimensionality reduction, Notion ELN integration, and AI-native CLI/MCP integration.",
     "resources": [
       "resources/*"
     ],
@@ -72,8 +72,8 @@
       },
       {
         "ext": ["flowcyto"],
-        "name": "FlowCyto Workspace",
-        "description": "FlowCyto JSON cytometry workspace",
+        "name": "FlowCyto-Plus Workspace",
+        "description": "FlowCyto-Plus JSON cytometry workspace",
         "mimeType": "application/vnd.flowcyto.workspace+json",
         "role": "Editor",
         "rank": "Owner",

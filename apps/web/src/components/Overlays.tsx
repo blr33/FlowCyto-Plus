@@ -480,7 +480,7 @@ export function Overlays() {
         close={close}
       >
         <p className="importLead">
-          Built-in example studies for learning FlowCyto. Opening one replaces
+          Built-in example studies for learning FlowCyto-Plus. Opening one replaces
           what is on screen, so save your own project first.
         </p>
         <div className="demoGrid">
@@ -886,7 +886,7 @@ export function AiConsoleDrawer() {
               type="button"
               className="updateBadge flat"
               data-testid="desktop-update-badge"
-              title={`Open FlowCyto download page to update from v${APP_VERSION} to ${updateInfo.version}`}
+              title={`Open FlowCyto-Plus download page to update from v${APP_VERSION} to ${updateInfo.version}`}
               onClick={() => void openDownloadPage()}
             >
               Update available: {updateInfo.version}

@@ -215,7 +215,7 @@ function inferFileFilter(
   const lower = name.toLowerCase();
   if (lower.endsWith('.flowcyto.json')) {
     return {
-      filterName: 'FlowCyto Workspace',
+      filterName: 'FlowCyto-Plus Workspace',
       extensions: ['json'],
       accept: { 'application/json': ['.flowcyto.json', '.json'] },
     };

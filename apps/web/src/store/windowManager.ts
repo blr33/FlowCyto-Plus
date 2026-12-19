@@ -384,7 +384,7 @@ export async function openWindow(
   if (native) await native.core.invoke('open_plot_window', { label, title, query, width, height });
   else {
     const win = window.open('?' + query, label, 'width=' + width + ',height=' + height + ',resizable=yes');
-    if (!win) throw Error('Allow pop-up windows for FlowCyto to open the graph.');
+    if (!win) throw Error('Allow pop-up windows for FlowCyto-Plus to open the graph.');
     opened.set(label, win);
   }
 }

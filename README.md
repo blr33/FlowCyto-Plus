@@ -1,25 +1,20 @@
-> [!IMPORTANT]
-> **This is a fork of [FlowCyto](https://github.com/jameshyojaelee/FlowCyto) by jameshyojaelee, maintained by [blr33](https://github.com/blr33).**
-> It adds zoom for gating plots, user-built side plots, a custom drag-and-drop statistics table, a reorganized sidebar, and a simpler canvas without the Flow-rate QC panel.
-> See **[FORK_CHANGES.md](FORK_CHANGES.md)** for the full log of changes.
-> **[Download this fork for Mac (.dmg)](https://github.com/blr33/FlowCyto-Plus/releases/latest/download/FlowCyto-macOS.dmg)** · [all releases of this fork](https://github.com/blr33/FlowCyto-Plus/releases).
-> Windows, Linux, and Web Studio links below are the *original* FlowCyto, without this fork's changes.
-
 <div align="center">
-  <img src="assets/flowcyto-icon.svg" alt="FlowCyto" width="96" height="96" />
+  <a href="https://github.com/blr33/FlowCyto-Plus/releases/latest/download/FlowCyto-Plus-macOS.dmg"><img src="assets/btn-download-plus.svg" alt="Download FlowCyto-Plus for Mac" height="48" /></a>
+  <br/>
+  <sub><a href="https://github.com/blr33/FlowCyto-Plus/releases">All FlowCyto-Plus releases</a> · <a href="FORK_CHANGES.md">What's new in FlowCyto-Plus</a></sub>
+
+  <img src="assets/flowcyto-icon.svg" alt="FlowCyto-Plus" width="96" height="96" />
   <h1>FlowCyto-Plus</h1>
   <p><strong>Open-source, local-first, AI-native flow, spectral, and mass cytometry workbench.</strong><br/>
   A modern MIT-licensed alternative to FlowJo, FCS Express, Cytobank, and OMIQ — built on one deterministic scientific engine across Desktop, Web, CLI, and MCP.</p>
+</div>
 
-  <p>
-    <a href="https://github.com/blr33/FlowCyto-Plus/releases/latest/download/FlowCyto-macOS.dmg"><img src="assets/btn-download.svg" alt="Download this fork for Mac" height="40" /></a>&nbsp;&nbsp;
-    <a href="#cli--ai-agent-quickstart"><img src="assets/btn-cli.svg" alt="Install CLI & MCP" height="40" /></a>
-  </p>
+> [!NOTE]
+> **FlowCyto-Plus is a fork of [FlowCyto](https://github.com/jameshyojaelee/FlowCyto) by jameshyojaelee, maintained by [blr33](https://github.com/blr33).**
+> It adds gating-plot zoom, a clean start screen, a drag-and-drop layout editor with overlaid histograms, a custom statistics table, sample groups and keywords, and more.
+> See **[FORK_CHANGES.md](FORK_CHANGES.md)** for the full log. FlowCyto-Plus is built for Mac only; the Windows, Linux, and Web Studio links below are the *original* FlowCyto, without these changes.
 
-  <p>
-    <sub>This fork: <a href="https://github.com/blr33/FlowCyto-Plus/releases/latest/download/FlowCyto-macOS.dmg"><strong>Mac (.dmg)</strong></a> · <a href="https://github.com/blr33/FlowCyto-Plus/releases">All releases of this fork</a><br/>Original FlowCyto (without this fork's changes): <a href="https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-Windows-Setup.exe">Windows (.exe)</a> · <a href="https://jameshyojaelee.github.io/FlowCyto/download/#linux">Linux (.deb / .AppImage)</a> · <a href="https://jameshyojaelee.github.io/FlowCyto/">Web Studio</a> · <a href="https://github.com/jameshyojaelee/FlowCyto/releases/latest">Original releases</a></sub>
-  </p>
-
+<div align="center">
   <p>
     <img src="https://img.shields.io/badge/license-MIT-0284c7.svg" alt="MIT License" />
     <img src="https://img.shields.io/badge/FCS-2.0%20%7C%203.0%20%7C%203.1%20%7C%203.2-0d9488.svg" alt="FCS 2.0-3.2" />
@@ -33,17 +28,17 @@
 ## Workbench in Action
 
 <div align="center">
-  <img src="assets/flowcyto-launch-reel.webp" alt="FlowCyto Launch Reel — Multi-Gate Drill-Down, UMAP/FlowSOM Explorer, Light/Dark Themes, AI Agent Hub, and Notion ELN" width="100%" />
+  <img src="assets/flowcyto-launch-reel.webp" alt="FlowCyto-Plus Launch Reel — Multi-Gate Drill-Down, UMAP/FlowSOM Explorer, Light/Dark Themes, AI Agent Hub, and Notion ELN" width="100%" />
 </div>
 
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="assets/screenshot-light.png" alt="FlowCyto Light Mode" width="100%" /><br/>
+      <img src="assets/screenshot-light.png" alt="FlowCyto-Plus Light Mode" width="100%" /><br/>
       <sub><strong>Light Mode (Default)</strong> — Native scientific paper canvas, FlowJo-style pop-out windows, vector SVG &amp; PDF 1.4 export</sub>
     </td>
     <td width="50%" align="center">
-      <img src="assets/screenshot-dark.png" alt="FlowCyto Dark Graphite" width="100%" /><br/>
+      <img src="assets/screenshot-dark.png" alt="FlowCyto-Plus Dark Graphite" width="100%" /><br/>
       <sub><strong>Dark Graphite</strong> — Neutral high-contrast studio mode with live gating DAG, FMO &amp; PeacoQC ribbon</sub>
     </td>
   </tr>
@@ -67,7 +62,7 @@
 
 | Platform | 1-Click Download / Launch | First-Time Install Guide |
 | :--- | :--- | :--- |
-| **Mac** (Apple Silicon &amp; Intel) · **this fork** | [**FlowCyto-macOS.dmg**](https://github.com/blr33/FlowCyto-Plus/releases/latest/download/FlowCyto-macOS.dmg) | Drag **FlowCyto** to **Applications**; on macOS Sequoia allow once in **System Settings → Privacy &amp; Security → Open Anyway** (or run `xattr -dr com.apple.quarantine /Applications/FlowCyto.app`) *(unsigned open-source app)* |
+| **Mac** (Apple Silicon &amp; Intel) · **FlowCyto-Plus** | [**FlowCyto-Plus-macOS.dmg**](https://github.com/blr33/FlowCyto-Plus/releases/latest/download/FlowCyto-Plus-macOS.dmg) | Drag **FlowCyto-Plus** to **Applications**; on macOS Sequoia allow once in **System Settings → Privacy &amp; Security → Open Anyway** (or run `xattr -dr com.apple.quarantine /Applications/FlowCyto-Plus.app`) *(unsigned open-source app)* |
 | **Windows** (10 / 11 64-bit) · *original FlowCyto* | [**FlowCyto-Windows-Setup.exe**](https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-Windows-Setup.exe) | Run the installer *(if Windows SmartScreen prompts, click **More info → Run anyway**)* · [Enterprise `.msi`](https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-Windows.msi) |
 | **Linux** (x64 &amp; ARM64) · *original FlowCyto* | [**Ubuntu / Debian `.deb`**](https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-Linux-x64.deb) · [**`.AppImage`**](https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-Linux-x64.AppImage) | `sudo apt install ./FlowCyto-Linux-x64.deb` (for `.AppImage` on Ubuntu 24.04 install `libfuse2t64` or pass `--appimage-extract-and-run`) · [Fedora `.rpm`](https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-Linux-x64.rpm) · [ARM64 `.deb`](https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-Linux-arm64.deb) · [ARM64 `.rpm`](https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-Linux-arm64.rpm) *(NVIDIA DMA-BUF guard built in)* |
 | **Browser** (Zero Install) · *original FlowCyto* | [**Open FlowCyto Web Studio**](https://jameshyojaelee.github.io/FlowCyto/) | Runs 100% locally inside Chrome, Safari, Edge, or Firefox — your `.fcs` files never leave your computer |
@@ -82,7 +77,7 @@ Every scientific operation lives once in `@flowcyto/cyto-core` and runs identica
 
 > **Setup (Node.js ≥ 20):** The CLI and MCP server (`@flowcyto/cli`, `@flowcyto/mcp-server`) are not yet published as an unscoped `npx flowcyto` npm package. Install from source in two commands (or use the Desktop app):
 > ```bash
-> git clone https://github.com/jameshyojaelee/FlowCyto.git && cd FlowCyto
+> git clone https://github.com/blr33/FlowCyto-Plus.git && cd FlowCyto-Plus
 > npm install && npm run build && npm link -w @flowcyto/cli -w @flowcyto/mcp-server
 > ```
 > You can also run without global linking via `./node_modules/.bin/flowcyto`.
@@ -148,7 +143,7 @@ When the **Desktop App** or **local Web Studio** (`npm run dev:web` at `http://l
 ## Monorepo Architecture
 
 ```text
-FlowCyto/
+FlowCyto-Plus/
 ├── packages/
 │   ├── cyto-data/        # Fluorophore spectra, instrument presets, marker ontologies, template packs, synthetic FCS fixtures
 │   ├── cyto-core/        # Zero-DOM pure-TS columnar Float32Array engine, codecs (inc. Notion ELN), agentic diagnostics/cohort analysis, 20-tool Zod registry
@@ -168,13 +163,13 @@ npm run build        # Builds cyto-data, cyto-core, mcp-server, cli, and web
 npm run typecheck    # Strict TypeScript checks across all 5 TS workspaces
 npm test             # Full Vitest suite (unit, codec roundtrips, numerical accuracy, CLI & MCP E2E)
 npm run test:rust    # Cargo unit & security tests for Tauri desktop vault and WS bridge
-npm run dev:web      # Launch local FlowCyto Studio at http://localhost:5173
+npm run dev:web      # Launch local FlowCyto-Plus Studio at http://localhost:5173
 ```
 
 ## Trademarks & Research Use Only (RUO)
 
-- **Research Use Only (RUO):** FlowCyto is open-source scientific software intended strictly for **Research Use Only**. It is not a medical device and is not cleared, approved, or intended for clinical diagnosis, therapeutic decision-making, or patient care.
-- **Trademarks & Non-Affiliation:** FlowJo®, BD LSRFortessa™, and BD FACSymphony™ are trademarks of Becton, Dickinson and Company; GraphPad Prism® is a trademark of GraphPad Software, LLC; Cytek® Aurora is a trademark of Cytek Biosciences, Inc.; Sony ID7000™ is a trademark of Sony Biotechnology Inc.; CyTOF® and Helios™ are trademarks of Standard BioTools Inc.; LEGENDplex™ is a trademark of BioLegend, Inc.; FCS Express™ and OMIQ™ are trademarks of De Novo Software / Dotmatics; Cytobank® and CytoFLEX™ are trademarks of Beckman Coulter, Inc.; Notion® is a trademark of Notion Labs, Inc. All other product and company names are trademarks of their respective owners. FlowCyto is an independent MIT-licensed project and is not affiliated with, sponsored by, or endorsed by any of these organizations.
+- **Research Use Only (RUO):** FlowCyto-Plus is open-source scientific software intended strictly for **Research Use Only**. It is not a medical device and is not cleared, approved, or intended for clinical diagnosis, therapeutic decision-making, or patient care.
+- **Trademarks & Non-Affiliation:** FlowJo®, BD LSRFortessa™, and BD FACSymphony™ are trademarks of Becton, Dickinson and Company; GraphPad Prism® is a trademark of GraphPad Software, LLC; Cytek® Aurora is a trademark of Cytek Biosciences, Inc.; Sony ID7000™ is a trademark of Sony Biotechnology Inc.; CyTOF® and Helios™ are trademarks of Standard BioTools Inc.; LEGENDplex™ is a trademark of BioLegend, Inc.; FCS Express™ and OMIQ™ are trademarks of De Novo Software / Dotmatics; Cytobank® and CytoFLEX™ are trademarks of Beckman Coulter, Inc.; Notion® is a trademark of Notion Labs, Inc. All other product and company names are trademarks of their respective owners. FlowCyto-Plus (like the original FlowCyto) is an independent MIT-licensed project and is not affiliated with, sponsored by, or endorsed by any of these organizations.
 
 ## License
 

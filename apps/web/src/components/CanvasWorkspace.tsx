@@ -138,7 +138,7 @@ function WindowHeader() {
       (popout === 'strategy' ? 'Gating Strategy' : (s.gate?.name ?? 'All Events')) +
       ' · ' +
       s.sample.name +
-      ' · FlowCyto';
+      ' · FlowCyto-Plus';
   }, [s.sample.name, s.gate?.name]);
   return (
     <div className="row windowHeader wrap">

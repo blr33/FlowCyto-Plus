@@ -1267,7 +1267,7 @@ pub mod commands {
             .take(200)
             .collect();
         let safe_title = if clean_title.trim().is_empty() {
-            "FlowCyto Plot".to_string()
+            "FlowCyto-Plus Plot".to_string()
         } else {
             clean_title
         };
@@ -1318,7 +1318,7 @@ pub mod commands {
         require_main_window(&window)?;
         tauri::async_runtime::spawn_blocking(|| {
             const RELEASE_API: &str =
-                "https://api.github.com/repos/jameshyojaelee/FlowCyto/releases/latest";
+                "https://api.github.com/repos/blr33/FlowCyto-Plus/releases/latest";
             let mut cmd = std::process::Command::new("curl");
             cmd.args([
                 "-fsSL",
@@ -1327,7 +1327,7 @@ pub mod commands {
                 "-H",
                 "Accept: application/vnd.github+json",
                 "-H",
-                "User-Agent: FlowCyto-Desktop",
+                "User-Agent: FlowCyto-Plus-Desktop",
                 RELEASE_API,
             ]);
             #[cfg(target_os = "windows")]
@@ -1361,7 +1361,7 @@ pub mod commands {
     #[tauri::command]
     pub fn open_download_page(window: tauri::WebviewWindow) -> Result<(), String> {
         require_main_window(&window)?;
-        const DOWNLOAD_URL: &str = "https://jameshyojaelee.github.io/FlowCyto/download/";
+        const DOWNLOAD_URL: &str = "https://github.com/blr33/FlowCyto-Plus/releases/latest";
         #[cfg(target_os = "macos")]
         let status = std::process::Command::new("open").arg(DOWNLOAD_URL).spawn();
         #[cfg(target_os = "windows")]

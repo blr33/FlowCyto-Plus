@@ -1,9 +1,18 @@
-# Changes in this fork
+# FlowCyto-Plus: changes from FlowCyto
 
-This repository is a fork of [jameshyojaelee/FlowCyto](https://github.com/jameshyojaelee/FlowCyto),
+FlowCyto-Plus is a fork of [jameshyojaelee/FlowCyto](https://github.com/jameshyojaelee/FlowCyto),
 maintained by [blr33](https://github.com/blr33). It is not the official FlowCyto release.
 Everything below differs from the upstream project, newest first.
 Upstream base: commit `203c558` (FlowCyto v0.1.10).
+
+## 2026-12-19 · Named FlowCyto-Plus everywhere
+
+- The app, its window, menus, messages, the Mac app bundle (FlowCyto-Plus.app), the disk image
+  (FlowCyto-Plus-macOS.dmg) and the documentation now use the name FlowCyto-Plus. Credit to the
+  original FlowCyto stays in the README and this log. Saved files keep the .flowcyto.json format.
+- The README opens with the FlowCyto-Plus download button.
+- The in-app update check and download page now point to FlowCyto-Plus releases instead of the
+  original FlowCyto's, so it never offers to replace FlowCyto-Plus with the original.
 
 ## 2026-12-19 · Sample groups, keyword columns, batch report
 
@@ -55,7 +64,7 @@ Upstream base: commit `203c558` (FlowCyto v0.1.10).
 
 ## 2026-12-19 · Clean start screen and Tutorial menu
 
-- **No demo on launch.** FlowCyto now opens to a plain "New project" screen with one upload area for
+- **No demo on launch.** FlowCyto-Plus now opens to a plain "New project" screen with one upload area for
   your data (.fcs, .lmd, .acs, a saved .flowcyto.json, or a FlowJo .wsp with its .fcs files).
 - **Tutorial menu.** The built-in example datasets moved out of the new-project screen into a
   **Tutorial** button in the top bar (also on the start screen and in the command palette).

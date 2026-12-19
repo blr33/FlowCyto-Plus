@@ -23,7 +23,7 @@ export function Welcome() {
     <div className="welcome" data-testid="welcome">
       <div className="welcomeTop row">
         <div className="brand row">
-          <span>FlowCyto</span>
+          <span>FlowCyto-Plus</span>
         </div>
         <div className="row ml-auto">
           <button

@@ -23,7 +23,7 @@ export function NotionModal({ close }: { close: () => void }) {
   const s = useStudio();
   const [targetType, setTargetType] = useState<'parentPageId' | 'databaseId' | 'appendToPageId'>('parentPageId');
   const [targetId, setTargetId] = useState('');
-  const [title, setTitle] = useState(() => `${s.study.workspace.name || s.sample.name} · FlowCyto Report`);
+  const [title, setTitle] = useState(() => `${s.study.workspace.name || s.sample.name} · FlowCyto-Plus Report`);
   const [includeDiagnostics, setIncludeDiagnostics] = useState(true);
   const [includeComparison, setIncludeComparison] = useState(true);
   const [notes, setNotes] = useState('');
