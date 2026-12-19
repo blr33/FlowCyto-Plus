@@ -3261,3 +3261,8 @@ th .quickTh > button.flat {
 .figure .layerOffset input[type='range'] {
   flex: 1;
 }
+.sampleRowWrap.dropCopy {
+  outline: 1.5px dashed var(--ink);
+  outline-offset: -1px;
+  border-radius: 6px;
+}

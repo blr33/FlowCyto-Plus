@@ -5,6 +5,13 @@ maintained by [blr33](https://github.com/blr33). It is not the official FlowCyto
 Everything below differs from the upstream project, newest first.
 Upstream base: commit `203c558` (FlowCyto v0.1.10).
 
+## 2026-12-19 · Copy a gate to one sample
+
+- Drag a population from the Populations list onto another sample in the Samples list to copy that
+  gate there, together with its parent gates and everything under it. Matching gates on that sample
+  are replaced; its other gates stay. Undo reverses it. ("Apply Gates to Group" still copies the
+  whole tree to every sample.)
+
 ## 2026-12-19 · Overlaid histograms in the layout editor
 
 - Set a layout plot's type to Histogram, then drag more populations (or samples) onto it: each one is

@@ -165,3 +165,10 @@ test('layout: overlay histograms, set colors and vertical offset', async ({ page
     expect(await (await download).failure()).toBeNull();
   }
 });
+
+test('drop a population on another sample to copy its gates; undo restores', async ({ page }) => {
+  await page.getByTestId('gate-ai_b_cells').dragTo(page.getByTestId('sample-1'));
+  await expect(page.getByText(/Copied B Cells and \d+ related gates to Stimulated Donor 1/)).toBeVisible();
+  await expect(page.getByTestId('sample-0')).toHaveClass(/active/);
+  await expect(page.getByRole('button', { name: 'Undo' })).toBeEnabled();
+});

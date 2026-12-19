@@ -21,7 +21,7 @@ export function WorkspaceTree() {
   const s = useStudio(),
     { study, index, gates } = s;
   const [controls, setControls] = useState(true);
-  const [sampleDrop, setSampleDrop] = useState<{ i: number; after: boolean } | null>(null);
+  const [sampleDrop, setSampleDrop] = useState<{ i: number; after: boolean; copy?: boolean } | null>(null);
   const group = study.samples.filter((x) => x.role === 'sample');
   const isLocal = study.fixture === 'local';
   // Control samples (FMO, unstained, single stain) and sample-type editing appear only on the
@@ -242,10 +242,22 @@ export function WorkspaceTree() {
                         <div
                           className={
                             'sampleRowWrap' +
-                            (sampleDrop?.i === i ? (sampleDrop.after ? ' dropAfter' : ' dropBefore') : '')
+                            (sampleDrop?.i === i
+                              ? sampleDrop.copy
+                                ? ' dropCopy'
+                                : sampleDrop.after
+                                  ? ' dropAfter'
+                                  : ' dropBefore'
+                              : '')
                           }
                           key={i}
                           onDragOver={(e) => {
+                            if (e.dataTransfer.types.includes(DRAG_GATE) && i !== index) {
+                              e.preventDefault();
+                              e.dataTransfer.dropEffect = 'copy';
+                              if (sampleDrop?.i !== i || !sampleDrop.copy) setSampleDrop({ i, after: false, copy: true });
+                              return;
+                            }
                             if (!e.dataTransfer.types.includes(DRAG_SAMPLE_INDEX)) return;
                             e.preventDefault();
                             e.dataTransfer.dropEffect = 'move';
@@ -257,6 +269,13 @@ export function WorkspaceTree() {
                             if (!e.currentTarget.contains(e.relatedTarget as Node)) setSampleDrop(null);
                           }}
                           onDrop={(e) => {
+                            const gateDropped = e.dataTransfer.getData(DRAG_GATE);
+                            if (gateDropped) {
+                              e.preventDefault();
+                              setSampleDrop(null);
+                              s.copyGateTo(gateDropped, i);
+                              return;
+                            }
                             const raw = e.dataTransfer.getData(DRAG_SAMPLE_INDEX);
                             setSampleDrop(null);
                             if (raw === '') return;
@@ -270,7 +289,7 @@ export function WorkspaceTree() {
                           }}
                         >
                           <button
-                            title={a.raw.sampleName + ' · QC ' + (a.qc.passed ? 'PASS' : 'WARN') + ' · drag to reorder'}
+                            title={a.raw.sampleName + ' · QC ' + (a.qc.passed ? 'PASS' : 'WARN') + ' · drag to reorder · drop a population here to copy its gates'}
                             data-testid={'sample-' + i}
                             draggable
                             onDragStart={(e) => {

@@ -862,6 +862,40 @@ export function useWorkspace() {
           (countSamples === 1 ? '' : 's'),
       );
     });
+  /**
+   * Copy one gate to another sample (fork): its parent gates, the gate, and everything under it.
+   * Gates with the same id on the target are replaced; the rest of the target's gates stay. Undoable.
+   */
+  const copyGateTo = (gateId: string, targetIndex: number) => {
+    const target = study.samples[targetIndex];
+    if (!target || targetIndex === index || gateId === 'root') return;
+    const byId = new Map(gates.map((g) => [g.id, g]));
+    const keep = new Set<string>();
+    for (let g = byId.get(gateId); g; g = g.parentId ? byId.get(g.parentId) : undefined) keep.add(g.id);
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const g of gates)
+        if (!keep.has(g.id) && g.parentId && keep.has(g.parentId)) {
+          keep.add(g.id);
+          grew = true;
+        }
+    }
+    const branch = gates.filter((g) => keep.has(g.id));
+    const adapted = c.applyGateTemplate(target.data, branch);
+    if (adapted.skippedSteps.length) {
+      notify('Cannot copy to ' + target.name + ': it is missing channels these gates use.', 'error');
+      return;
+    }
+    const prior = trees();
+    const lists = study.samples.map((sm, i) =>
+      i === targetIndex ? [...sm.gates.filter((g) => !keep.has(g.id)), ...adapted.gates] : sm.gates,
+    );
+    if (!write(lists)) return;
+    remember(prior);
+    const name = byId.get(gateId)?.name ?? 'gate';
+    notify('Copied ' + name + (branch.length > 1 ? ' and ' + (branch.length - 1) + ' related gates' : '') + ' to ' + target.name);
+  };
   const useTemplate = (id: string) =>
     task(async () => {
       const origin = study;
@@ -1324,6 +1358,7 @@ export function useWorkspace() {
       : null,
     removeSample,
     moveSample,
+    copyGateTo,
     setSampleRole,
     importMode,
     setImportMode,
