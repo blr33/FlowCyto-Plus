@@ -5,6 +5,11 @@ maintained by [blr33](https://github.com/blr33). It is not the official FlowCyto
 Everything below differs from the upstream project, newest first.
 Upstream base: commit `203c558` (FlowCyto v0.1.10).
 
+## 2026-12-18 · Download button for this fork
+
+- The README's download button and Mac links now point to this fork's own releases.
+  Windows, Linux, and Web Studio links are marked as the original FlowCyto.
+
 ## 2026-12-18 · Side plots and simpler canvas
 
 - **Removed the Flow-rate QC panel** from the bottom of the main window.
@@ -27,8 +32,10 @@ Upstream base: commit `203c558` (FlowCyto v0.1.10).
 
 ## Build
 
-- `.github/workflows/macos-build.yml` builds a universal macOS installer (`.dmg`) and attaches it
-  to the workflow run. Run it from the **Actions** tab. The app is unsigned: on first launch,
+- `.github/workflows/macos-build.yml` builds a universal macOS installer (`.dmg`). Every push to
+  `main` publishes it as this fork's latest
+  [GitHub Release](https://github.com/blr33/FlowCyto/releases/latest), which the README's
+  download button links to. It can also be run by hand from the **Actions** tab. The app is unsigned: on first launch,
   allow it under **System Settings → Privacy & Security → Open Anyway**.
 
 - `.github/workflows/pages.yml` (GitHub Pages deploy) only runs in the upstream repository,

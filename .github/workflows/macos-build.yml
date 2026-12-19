@@ -1,6 +1,8 @@
 name: macOS installer (blr33 fork)
 
-# Builds only the macOS universal .dmg and attaches it to the run as a downloadable artifact.
+# Builds the macOS universal .dmg, attaches it to the run, and on pushes to main
+# publishes it as this fork's latest GitHub Release (asset FlowCyto-macOS.dmg),
+# which the README's download button points to.
 on:
   workflow_dispatch:
   push:
@@ -8,7 +10,11 @@ on:
       - main
 
 permissions:
-  contents: read
+  contents: write
+
+concurrency:
+  group: macos-release
+  cancel-in-progress: false
 
 jobs:
   macos-dmg:
@@ -71,3 +77,28 @@ jobs:
           path: release-artifacts/*.dmg
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish release for this fork
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          PKG_VER=$(node -p "require('./package.json').version")
+          TAG="fork-v${PKG_VER}-build.${GITHUB_RUN_NUMBER}"
+          cp release-artifacts/*.dmg FlowCyto-macOS.dmg
+          shasum -a 256 FlowCyto-macOS.dmg > SHA256SUMS.txt
+          {
+            echo "Mac build of blr33's fork of [FlowCyto](https://github.com/jameshyojaelee/FlowCyto), from commit ${GITHUB_SHA::7}."
+            echo
+            echo "Install: open the .dmg, drag FlowCyto to Applications. The app is unsigned; on first launch allow it in System Settings → Privacy & Security → Open Anyway."
+            echo
+            cat FORK_CHANGES.md
+          } > release-notes.md
+          gh release create "$TAG" FlowCyto-macOS.dmg SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "FlowCyto (blr33 fork) ${PKG_VER} · build ${GITHUB_RUN_NUMBER}" \
+            --notes-file release-notes.md \
+            --latest
