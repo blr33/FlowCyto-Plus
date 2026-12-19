@@ -585,6 +585,41 @@ export function useWorkspace() {
     });
     notify('Removed ' + removedName);
   };
+  /** Move a sample to a new position, keeping views, layout panels and the active sample attached to the same sample. */
+  const moveSample = (from: number, to: number) => {
+    const n = study.samples.length;
+    if (from === to || !study.samples[from] || to < 0 || to >= n) return;
+    const order = study.samples.map((_, i) => i);
+    const [moved] = order.splice(from, 1);
+    order.splice(to, 0, moved);
+    const newIndexOf = new Map(order.map((oldIdx, newIdx) => [oldIdx, newIdx]));
+    const remap = (i: number) => newIndexOf.get(i) ?? i;
+    const samples = order.map((oldIdx) => study.samples[oldIdx]);
+    let views: Study['views'] = study.views;
+    if (study.views) {
+      views = {};
+      for (const [k, v] of Object.entries(study.views)) {
+        try {
+          const parsed = JSON.parse(k);
+          if (Array.isArray(parsed) && typeof parsed[0] === 'number' && typeof parsed[1] === 'string') {
+            views[viewKey(remap(parsed[0]), parsed[1])] = v;
+            continue;
+          }
+        } catch {
+          /* Preserve non-tuple keys. */
+        }
+        views[k] = v;
+      }
+    }
+    const layout: Study['layout'] = study.layout && {
+      ...study.layout,
+      panels: study.layout.panels.map((p) => ({ ...p, sample: remap(p.sample) })),
+    };
+    const nextStudy: Study = { ...study, samples, views, layout };
+    if (!update({ study: nextStudy, dirty: true })) return;
+    setHistory({ past: [], future: [] });
+    setFocus({ index: remap(index), gateId, view, drilled: !!drilled });
+  };
   useEffect(() => {
     if (!shared.dirty || popout) return;
     const warn = (e: BeforeUnloadEvent) => {
@@ -1274,6 +1309,7 @@ export function useWorkspace() {
       ? { name: savedTarget.name, path: savedTarget.path, directory: savedTarget.directory }
       : null,
     removeSample,
+    moveSample,
     setSampleRole,
     importMode,
     setImportMode,

@@ -14,11 +14,14 @@ const ROLE_LABEL: Record<NonNullable<Sample['role']>, string> = {
 /** Drag-and-drop types used to drop samples and populations into the Stats table editor. */
 export const DRAG_GATE = 'application/x-flowcyto-gate';
 export const DRAG_SAMPLE = 'application/x-flowcyto-sample';
+/** Position of a dragged sample in the Samples list, used to reorder samples. */
+export const DRAG_SAMPLE_INDEX = 'application/x-flowcyto-sample-index';
 
 export function WorkspaceTree() {
   const s = useStudio(),
     { study, index, gates } = s;
   const [controls, setControls] = useState(true);
+  const [sampleDrop, setSampleDrop] = useState<{ i: number; after: boolean } | null>(null);
   const group = study.samples.filter((x) => x.role === 'sample');
   const isLocal = study.fixture === 'local';
   // Control samples (FMO, unstained, single stain) and sample-type editing appear only on the
@@ -236,14 +239,44 @@ export function WorkspaceTree() {
                   study.samples.map(
                     (a, i) =>
                       control === (a.role !== 'sample') && (
-                        <div className="sampleRowWrap" key={i}>
+                        <div
+                          className={
+                            'sampleRowWrap' +
+                            (sampleDrop?.i === i ? (sampleDrop.after ? ' dropAfter' : ' dropBefore') : '')
+                          }
+                          key={i}
+                          onDragOver={(e) => {
+                            if (!e.dataTransfer.types.includes(DRAG_SAMPLE_INDEX)) return;
+                            e.preventDefault();
+                            e.dataTransfer.dropEffect = 'move';
+                            const r = e.currentTarget.getBoundingClientRect();
+                            const after = e.clientY > r.top + r.height / 2;
+                            if (sampleDrop?.i !== i || sampleDrop.after !== after) setSampleDrop({ i, after });
+                          }}
+                          onDragLeave={(e) => {
+                            if (!e.currentTarget.contains(e.relatedTarget as Node)) setSampleDrop(null);
+                          }}
+                          onDrop={(e) => {
+                            const raw = e.dataTransfer.getData(DRAG_SAMPLE_INDEX);
+                            setSampleDrop(null);
+                            if (raw === '') return;
+                            e.preventDefault();
+                            const from = Number(raw);
+                            const r = e.currentTarget.getBoundingClientRect();
+                            const after = e.clientY > r.top + r.height / 2;
+                            let to = i + (after ? 1 : 0);
+                            if (from < to) to -= 1;
+                            s.moveSample(from, to);
+                          }}
+                        >
                           <button
-                            title={a.raw.sampleName + ' · QC ' + (a.qc.passed ? 'PASS' : 'WARN')}
+                            title={a.raw.sampleName + ' · QC ' + (a.qc.passed ? 'PASS' : 'WARN') + ' · drag to reorder'}
                             data-testid={'sample-' + i}
                             draggable
                             onDragStart={(e) => {
                               e.dataTransfer.setData(DRAG_SAMPLE, a.name);
-                              e.dataTransfer.effectAllowed = 'copy';
+                              e.dataTransfer.setData(DRAG_SAMPLE_INDEX, String(i));
+                              e.dataTransfer.effectAllowed = 'copyMove';
                             }}
                             aria-current={index === i ? 'true' : undefined}
                             className={'sample ' + (index === i ? 'active' : '')}

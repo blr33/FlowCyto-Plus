@@ -3192,3 +3192,10 @@ input[type='number'],
   padding: 5px 8px;
   margin-bottom: 6px;
 }
+/* Sample reorder drop indicator. */
+.sampleRowWrap.dropBefore {
+  box-shadow: inset 0 2px 0 var(--ink);
+}
+.sampleRowWrap.dropAfter {
+  box-shadow: inset 0 -2px 0 var(--ink);
+}

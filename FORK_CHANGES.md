@@ -5,6 +5,13 @@ maintained by [blr33](https://github.com/blr33). It is not the official FlowCyto
 Everything below differs from the upstream project, newest first.
 Upstream base: commit `203c558` (FlowCyto v0.1.10).
 
+## 2026-12-19 · Reorder samples by dragging
+
+- Drag a sample up or down in the Samples list to change the order; a line shows where it will land.
+  Plots on the Layout tab, saved axes, and the selected sample stay attached to the same sample, and
+  the new order is saved with the workspace. Dragging a sample onto the Layout or Stats tab still
+  adds it there as before.
+
 ## 2026-12-19 · Clean start screen and Tutorial menu
 
 - **No demo on launch.** FlowCyto now opens to a plain "New project" screen with one upload area for

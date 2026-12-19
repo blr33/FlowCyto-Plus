@@ -102,3 +102,20 @@ test('layout composer: drag populations and samples, repeat, columns, reorder, r
   await expect(panels).toHaveCount(n - 1);
   await expect(page.getByTestId('export-pdf')).toBeEnabled();
 });
+
+test('samples can be reordered by dragging; plots stay with their sample', async ({ page }) => {
+  await expect(page.getByTestId('sample-0')).toContainText('Healthy Donor 1');
+  await expect(page.getByTestId('sample-1')).toContainText('Stimulated Donor 1');
+  await expect(page.getByTestId('sample-0')).toHaveClass(/active/);
+  // A layout panel for Healthy Donor 1 should follow it to its new position.
+  await page.getByTestId('tab-layout').click();
+  await page.getByTestId('gate-ai_t_cells').dragTo(page.getByTestId('layout-drop'));
+  await expect(page.getByLabel('Panel 1 sample')).toHaveValue('0');
+  // Drop Stimulated Donor 1 on the top edge of Healthy Donor 1.
+  await page.getByTestId('sample-1').dragTo(page.getByTestId('sample-0'), { targetPosition: { x: 30, y: 3 } });
+  await expect(page.getByTestId('sample-0')).toContainText('Stimulated Donor 1');
+  await expect(page.getByTestId('sample-1')).toContainText('Healthy Donor 1');
+  await expect(page.getByTestId('sample-1')).toHaveClass(/active/);
+  await expect(page.getByLabel('Panel 1 sample')).toHaveValue('1');
+  await expect(page.getByLabel('Panel 1 title')).toHaveValue(/Healthy Donor 1/);
+});
