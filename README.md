@@ -7,7 +7,7 @@
 
 <div align="center">
   <img src="assets/flowcyto-icon.svg" alt="FlowCyto" width="96" height="96" />
-  <h1>FlowCyto</h1>
+  <h1>FlowCyto-Plus</h1>
   <p><strong>Open-source, local-first, AI-native flow, spectral, and mass cytometry workbench.</strong><br/>
   A modern MIT-licensed alternative to FlowJo, FCS Express, Cytobank, and OMIQ — built on one deterministic scientific engine across Desktop, Web, CLI, and MCP.</p>
 
